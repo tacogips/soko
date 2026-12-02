@@ -71,9 +71,14 @@ Upgrade `soko-client`'s `HyperTransport`, `SokoClientBuilder`, and `soko-client`
   - `presign_url` with `https://` endpoint -> returns `https://...` URL with valid SigV4 query params.
   - CLI `run_cli` with `--ca-cert <path>` and `SOKO_CA_CERT` env var against mock HTTPS server -> exits `0`; invalid CA path -> exits non-zero.
   - Non-`http`/`https` scheme (e.g. `ftp://...`) -> rejected with `ClientError::InvalidUri`.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-client` -> all existing + `tls_http2` tests pass.
-  - `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-client --all-targets -- -D warnings` -> exit 0.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-client-tls-h2 CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-client-tls-h2 RUSTC_WRAPPER= cargo nextest run -p soko-client` -> all existing + `tls_http2` tests pass.
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-client-tls-h2 CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-client-tls-h2 RUSTC_WRAPPER= cargo clippy -p soko-client --all-targets -- -D warnings` -> exit 0.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-client-tls-h2 CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-client-tls-h2 RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/` and parallel Wave 2 workers never contend on build locks.
 
 ---
 

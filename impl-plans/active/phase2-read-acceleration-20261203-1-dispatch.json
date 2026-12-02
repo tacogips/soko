@@ -63,6 +63,10 @@
       {
         "decision": "P2-PLAN-DEPS & STORAGE-API-CONTRACTS: Lock tower-service = 0.3 in root Cargo.toml + soko-client, promote tempfile to soko-server [dependencies], keep rustls on ring (no aws-lc-rs), preserve 3-arg read_slice_single_block alongside read_slice_single_block_with_reader, and use single-open io.openat_read streaming fallback in copy_object under the 2-FD WriteMaintenancePermit.",
         "rationale": "Enables clean Wave 2 parallel compilation with zero Cargo.toml/Cargo.lock conflicts and maintains backward compatibility with existing Phase 1 storage tests."
+      },
+      {
+        "decision": "Amendment 2026-12-03 round 1: Authorize external per-plan Cargo build directories (/tmp/soko-p2-<plan>) and disable RUSTC_WRAPPER via mise exec -- env while keeping artifactRoots: [] and CARGO_HOME at ~/.cargo.",
+        "rationale": "Unblocks phase2-foundation and all 9 downstream pending plans from the generated-output ownership blocker on target/ and .mise/cache/sccache/, preventing repo-local build/cache writes and Wave 2 build-lock contention."
       }
     ],
     "intentionalTradeoffs": [
@@ -150,8 +154,8 @@
         "cargo check --workspace --all-targets and platform_io_phase2 tests pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true mise exec -- cargo check --workspace --all-targets",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test platform_io_phase2"
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-foundation RUSTC_WRAPPER= cargo check --workspace --all-targets",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-foundation RUSTC_WRAPPER= cargo nextest run -p soko-storage --test platform_io_phase2"
       ]
     },
     {
@@ -176,8 +180,8 @@
         "cargo nextest run -p soko-client and cargo clippy -p soko-client --all-targets -- -D warnings pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-client",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-client --all-targets -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-client-tls-h2 CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-client-tls-h2 RUSTC_WRAPPER= cargo nextest run -p soko-client",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-client-tls-h2 CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-client-tls-h2 RUSTC_WRAPPER= cargo clippy -p soko-client --all-targets -- -D warnings"
       ]
     },
     {
@@ -202,8 +206,8 @@
         "All fd_cache_and_budget tests (including 1-disk-worker saturation regression) and clippy pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test fd_cache_and_budget",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --test fd_cache_and_budget --lib -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-fd-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-fd-cache RUSTC_WRAPPER= cargo nextest run -p soko-storage --test fd_cache_and_budget",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-fd-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-fd-cache RUSTC_WRAPPER= cargo clippy -p soko-storage --test fd_cache_and_budget --lib -- -D warnings"
       ]
     },
     {
@@ -226,8 +230,8 @@
         "All packed_codec_unit tests and clippy pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test packed_codec_unit",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --test packed_codec_unit --lib -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-packed-core CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-packed-core RUSTC_WRAPPER= cargo nextest run -p soko-storage --test packed_codec_unit",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-packed-core CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-packed-core RUSTC_WRAPPER= cargo clippy -p soko-storage --test packed_codec_unit --lib -- -D warnings"
       ]
     },
     {
@@ -250,8 +254,8 @@
         "Unit tests in config.rs and tests/config_and_tls.rs pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --lib --test config_and_tls",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test config_and_tls --lib -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-tls-config CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-tls-config RUSTC_WRAPPER= cargo nextest run -p soko-server --lib --test config_and_tls",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-tls-config CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-tls-config RUSTC_WRAPPER= cargo clippy -p soko-server --test config_and_tls --lib -- -D warnings"
       ]
     },
     {
@@ -273,8 +277,8 @@
         "All sendfile_framing tests and clippy pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --test sendfile_framing",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test sendfile_framing --lib -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-sendfile CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-sendfile RUSTC_WRAPPER= cargo nextest run -p soko-server --test sendfile_framing",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-sendfile CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-sendfile RUSTC_WRAPPER= cargo clippy -p soko-server --test sendfile_framing --lib -- -D warnings"
       ]
     },
     {
@@ -295,8 +299,8 @@
         "All derivatives_codec tests and clippy pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --test derivatives_codec",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test derivatives_codec --lib -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-derivatives-codec CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-derivatives-codec RUSTC_WRAPPER= cargo nextest run -p soko-server --test derivatives_codec",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-derivatives-codec CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-derivatives-codec RUSTC_WRAPPER= cargo clippy -p soko-server --test derivatives_codec --lib -- -D warnings"
       ]
     },
     {
@@ -330,8 +334,8 @@
         "cargo nextest run -p soko-storage and cargo clippy -p soko-storage --all-targets -- -D warnings pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --all-targets -- -D warnings"
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-engine-integration CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-engine-integration RUSTC_WRAPPER= cargo nextest run -p soko-storage",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-engine-integration CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-engine-integration RUSTC_WRAPPER= cargo clippy -p soko-storage --all-targets -- -D warnings"
       ]
     },
     {
@@ -363,8 +367,8 @@
         "cargo nextest run -p soko-server and cargo clippy -p soko-server --all-targets -- -D warnings pass cleanly."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-wiring CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-wiring RUSTC_WRAPPER= cargo nextest run -p soko-server",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-wiring CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-wiring RUSTC_WRAPPER= cargo clippy -p soko-server --all-targets -- -D warnings",
         "wc -l crates/soko-server/src/*.rs | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
       ]
     },
@@ -389,9 +393,9 @@
         "Every Rust source file under crates/*/src/ is under 1000 lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true mise exec -- cargo build --workspace",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --workspace",
-        "CARGO_TERM_QUIET=true mise run fmt-check && CARGO_TERM_QUIET=true mise run clippy",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER= cargo build --workspace",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER= cargo nextest run --workspace",
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt --all -- --check && CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER= cargo clippy --workspace --all-targets -- -D warnings",
         "for proof in verification/*.lean; do mise exec -- lean -DwarningAsError=true -- \"$proof\" || exit $?; done",
         "find crates -path '*/src/*.rs' -exec wc -l {} + | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
       ]

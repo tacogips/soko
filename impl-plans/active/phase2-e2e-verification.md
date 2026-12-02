@@ -61,12 +61,17 @@ Add comprehensive end-to-end tests exercising the complete Phase 2 stack (`soko-
 ---
 
 ## Verification Commands and Required Evidence
-- `CARGO_TERM_QUIET=true mise exec -- cargo build --workspace` -> exit 0.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --workspace` -> exit 0, all unit, fault/recovery, and Phase 1 + Phase 2 E2E tests pass.
-- `CARGO_TERM_QUIET=true mise run fmt-check` -> exit 0.
-- `CARGO_TERM_QUIET=true mise run clippy` -> exit 0 (zero warnings).
+- `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER= cargo build --workspace` -> exit 0.
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER= cargo nextest run --workspace` -> exit 0, all unit, fault/recovery, and Phase 1 + Phase 2 E2E tests pass.
+- `CARGO_TERM_QUIET=true mise exec -- cargo fmt --all -- --check` -> exit 0.
+- `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER= cargo clippy --workspace --all-targets -- -D warnings` -> exit 0 (zero warnings).
 - `for proof in verification/*.lean; do mise exec -- lean -DwarningAsError=true -- "$proof" || exit $?; done` -> exit 0 for all 6 Lean modules (`Smoke.lean`, `ByteRange.lean`, `StorageEngine.lean`, `Conditional.lean`, `AuthCapability.lean`, `ClientRangePlan.lean`).
 - Line-count check: `wc -l crates/*/src/*.rs` -> every Rust source file strictly under 1000 lines.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-e2e-verification CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-e2e-verification RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/`.
 
 ---
 

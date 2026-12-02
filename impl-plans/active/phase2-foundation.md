@@ -104,9 +104,14 @@ Lock all Phase 2 workspace dependencies, freeze shared metadata/config/error dat
   - `preallocate(fd, 65536)` succeeds and leaves logical file length `0`.
   - `clone_file_into_tmp` clones a file into `tmp/` with identical bytes and independent mutation (copy-on-write on APFS / `FICLONE` or `copy_file_range` on Linux).
   - `openat_segment_rw` + `pwrite_all` + `ftruncate_file` round-trip bytes and exact lengths.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true mise exec -- cargo check --workspace --all-targets` -> exit 0.
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test platform_io_phase2` -> all pass.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-foundation RUSTC_WRAPPER= cargo check --workspace --all-targets` -> exit 0.
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-foundation RUSTC_WRAPPER= cargo nextest run -p soko-storage --test platform_io_phase2` -> all pass.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (Blocker: generated build/cache outputs `target/`, `.mise/cache/sccache/`)**: Explicitly authorize external per-plan build and cache locations outside the repository rather than writing into `target/` or `.mise/cache/sccache/`. Run every Cargo command via `mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-foundation RUSTC_WRAPPER= cargo ...` (keeping `CARGO_HOME` at `~/.cargo` per `AGENTS.md`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`). Disabling `RUSTC_WRAPPER` avoids invoking `sccache` against repo-local `.mise/cache/sccache/` and avoids spawning an orphan daemon, leaving `target/` and `.mise/cache/sccache/` completely untouched.
 
 ---
 

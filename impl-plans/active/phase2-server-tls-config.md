@@ -84,9 +84,14 @@ Extend `ServerConfig` (and TOML `[derivatives]` parsing/validation) with all Pha
   - Invalid configs rejected: `tls_cert` alone, `tls_key` alone, `segment_max_bytes = 0`, `compact_dead_ratio = 0.0` / `1.5` / `NaN`, invalid `zero_copy = "maybe"`, empty `derivatives.prefix`, invalid `derivatives.target_bucket`, `thumbnail_sizes` empty / `0` / `4097` / 9 sizes.
   - `build_tls_acceptor`: valid `rcgen` PEM cert+key loads and completes TLS handshake with `tokio-rustls` client advertising ALPN `h2` (verifies `h2` negotiated) and `http/1.1` (verifies `http/1.1` negotiated); corrupt/missing PEM fails with clear error.
   - `normalize_request_host`: HTTP/2 URI with `:authority` and no `host` synthesizes single `host`; matching `host` + `:authority` succeeds; conflicting `host` vs `:authority` returns `400 InvalidRequest`; duplicate `host` headers return `400 InvalidRequest`.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --lib --test config_and_tls` -> all pass.
-  - `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test config_and_tls --lib -- -D warnings` -> exit 0.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-tls-config CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-tls-config RUSTC_WRAPPER= cargo nextest run -p soko-server --lib --test config_and_tls` -> all pass.
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-tls-config CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-tls-config RUSTC_WRAPPER= cargo clippy -p soko-server --test config_and_tls --lib -- -D warnings` -> exit 0.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-server-tls-config CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-tls-config RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/` and parallel Wave 2 workers never contend on build locks.
 
 ---
 

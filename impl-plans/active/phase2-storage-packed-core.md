@@ -90,9 +90,14 @@ Implement the self-contained Packed Object Storage binary record format (`SKP1` 
   - `should_rotate_segment`: empty segment (`committed_len == 0`) never rotates even if `record_bytes > segment_max_bytes`; non-empty segment rotates when exceeding `segment_max_bytes`.
   - `is_segment_eligible`: validates `min_dead_ratio` bounds (`0.0`, `-0.1`, `1.1`, `NaN` -> `InvalidArgument`), `Retired` excluded, `--force` selects any `dead > 0`, `Active` requires `seal_active || force`.
   - `stream_copy_packed_record`: copies valid packed record (including 0-byte) to a new segment preserving original `generation` and passing `verify_packed_record`; rejects corrupted source record.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test packed_codec_unit` -> all pass.
-  - `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --test packed_codec_unit --lib -- -D warnings` -> exit 0.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-packed-core CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-packed-core RUSTC_WRAPPER= cargo nextest run -p soko-storage --test packed_codec_unit` -> all pass.
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-packed-core CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-packed-core RUSTC_WRAPPER= cargo clippy -p soko-storage --test packed_codec_unit --lib -- -D warnings` -> exit 0.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-storage-packed-core CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-packed-core RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/` and parallel Wave 2 workers never contend on build locks.
 
 ---
 

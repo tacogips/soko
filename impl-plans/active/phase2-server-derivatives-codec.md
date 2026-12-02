@@ -80,9 +80,14 @@ Implement the pure media-generation and security-policy core of the optional non
   - `is_recursive_source` and `derivative_target`: dedicated bucket vs reserved prefix, recursion guard on `target_bucket`, `prefix`, and `existing_derived = true`, and >1024-byte key returns `None`.
   - `check_dedicated_bucket_audience_containment`: public dst + private src -> `false`; key with `can_read` scoped to `[dst]` only -> `false`; key with `can_read` scoped to `[src, dst]` or `All` -> `true`; non-read key scoped to `[dst]` -> `true`.
   - `authorize_cross_bucket_provenance`: ordinary object -> `true`; same-bucket derivative -> `true`; cross-bucket with missing src bucket / zero `bucket_id` / mismatched recreated `bucket_id` / revoked key scope -> `false`; cross-bucket with matching live `bucket_id` and permitted key or `src_public_read` -> `true`.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --test derivatives_codec` -> all pass.
-  - `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test derivatives_codec --lib -- -D warnings` -> exit 0.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-derivatives-codec CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-derivatives-codec RUSTC_WRAPPER= cargo nextest run -p soko-server --test derivatives_codec` -> all pass.
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-server-derivatives-codec CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-derivatives-codec RUSTC_WRAPPER= cargo clippy -p soko-server --test derivatives_codec --lib -- -D warnings` -> exit 0.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-server-derivatives-codec CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-server-derivatives-codec RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/` and parallel Wave 2 workers never contend on build locks.
 
 ---
 

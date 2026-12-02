@@ -115,9 +115,14 @@ Wire `moka` FD caching + off-pool `FdPermit` / `WriteMaintenancePool` admission,
   - Fast `CopyObject` clone (same-FS single-part Blob) + streaming fallback (multipart ETag, packed source, packed destination).
   - `list_objects_v2_filtered`: hidden cross-bucket derivatives omitted BEFORE delimiter `CommonPrefixes` and `next_continuation_token` pagination.
 - Update `crates/soko-storage/tests/engine_core.rs` and `crates/soko-storage/tests/list_copy_verify.rs` where needed for Phase 2 behavior.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage` -> all tests pass.
-  - `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --all-targets -- -D warnings` -> exit 0.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-engine-integration CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-engine-integration RUSTC_WRAPPER= cargo nextest run -p soko-storage` -> all tests pass.
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-engine-integration CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-engine-integration RUSTC_WRAPPER= cargo clippy -p soko-storage --all-targets -- -D warnings` -> exit 0.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-storage-engine-integration CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-engine-integration RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/`.
 
 ---
 

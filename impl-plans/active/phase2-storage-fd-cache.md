@@ -75,9 +75,14 @@ Upgrade `soko-storage`'s `FdBudget`, `FdProvider`, and `StagedBlobWriter` to del
   - `FdProvider` with `fd_cache_size == 0`: direct-open works and caps live FDs at `max_concurrent_reads`.
   - **Deterministic 1-disk-worker FD saturation regression (`P2-FD-POOL-PROGRESS`)**: build a single-thread Tokio blocking pool (`max_blocking_threads(1)`), `max_concurrent_reads = 1`, test BOTH `fd_cache_size = 0` and `fd_cache_size = 1`: schedule 2 concurrent large chunked reads where reader 2 attempts open while reader 1 holds the sole permit and queues chunk reads on the 1-thread blocking pool -> assert reader 1 completes, reader 2 makes bounded progress (completes after release or gets `SlowDown` on tight timeout), and live open FDs never exceed the budget ceiling.
   - `StagedBlobWriter::new_with_pinned_dirs`: holds `Arc<PinnedDirs>` without duplicating directory FDs and invokes `preallocate` on mock `PlatformIo` when `expected_len > 0`.
-- Verification commands:
-  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test fd_cache_and_budget` -> all pass.
-  - `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --test fd_cache_and_budget --lib -- -D warnings` -> exit 0.
+- Verification commands (using authorized external build/cache locations outside the repo):
+  - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-fd-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-fd-cache RUSTC_WRAPPER= cargo nextest run -p soko-storage --test fd_cache_and_budget` -> all pass.
+  - `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p2-storage-fd-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-fd-cache RUSTC_WRAPPER= cargo clippy -p soko-storage --test fd_cache_and_budget --lib -- -D warnings` -> exit 0.
+
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+- **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-storage-fd-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-fd-cache RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/` and parallel Wave 2 workers never contend on build locks.
 
 ---
 
