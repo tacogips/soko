@@ -89,31 +89,31 @@ run = "mise tasks ls"
 
 [tasks.build]
 description = "Build the binary"
-run = "cargo build"
+run = "cargo build --workspace"
 
 [tasks.build-release]
 description = "Build the release binary"
-run = "cargo build --release"
+run = "cargo build --workspace --release"
 
 [tasks.run]
 description = "Run the application"
-run = "cargo run"
+run = "cargo run --bin soko"
 
 [tasks.test]
 description = "Run tests with nextest"
-run = "cargo nextest run"
+run = "cargo nextest run --workspace"
 
 [tasks.test-verbose]
 description = "Run tests with verbose output"
-run = "cargo nextest run --no-capture"
+run = "cargo nextest run --workspace --no-capture"
 
 [tasks.test-cargo]
-description = "Run tests with cargo test"
-run = "cargo test"
+description = "Run tests with cargo test --workspace"
+run = "cargo test --workspace"
 
 [tasks.check]
-description = "Run cargo check"
-run = "cargo check"
+description = "Run cargo check --workspace"
+run = "cargo check --workspace"
 
 [tasks.check-pkg]
 description = "Fast type-check for a single workspace package (skips codegen and linking)"
@@ -146,15 +146,15 @@ run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Z
 
 [tasks.clippy]
 description = "Run clippy"
-run = "cargo clippy --all-targets -- -D warnings"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
 
 [tasks.fmt]
 description = "Format code"
-run = "cargo fmt"
+run = "cargo fmt --all"
 
 [tasks.fmt-check]
 description = "Check code formatting"
-run = "cargo fmt -- --check"
+run = "cargo fmt --all -- --check"
 
 [tasks.lint]
 description = "Run all lints"

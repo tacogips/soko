@@ -1,7 +1,7 @@
 # Phase 1 End-to-End Integration & Workspace Verification Plan
 
 **Plan ID**: `phase1-e2e-integration`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md`, `design-docs/specs/command.md`, `design-docs/specs/design-soko-client.md`, `design-docs/specs/design-storage-engine.md`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -87,10 +87,10 @@ All Cargo/`mise` build/test/lint commands for this plan MUST set:
 - **Decision**: Authorized per-plan `artifactRoots` (and matching `writePaths`) at `target/plans/phase1-e2e-integration` and `.mise/cache/sccache-plans/phase1-e2e-integration`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on all Cargo/`mise` commands.
 
 ### Completion Criteria
-- [ ] `crates/soko-server/Cargo.toml` dev-dependency on `soko-client` added and `Cargo.lock` updated cleanly.
-- [ ] `e2e_sdk.rs` and `e2e_cli.rs` implemented (< 1000 lines each) and passing.
-- [ ] All 5 workspace acceptance gates pass with exit code `0`.
-- [ ] Progress log updated.
+- [x] `crates/soko-server/Cargo.toml` dev-dependency on `soko-client` added and `Cargo.lock` updated cleanly.
+- [x] `e2e_sdk.rs` and `e2e_cli.rs` implemented (< 1000 lines each) and passing.
+- [x] All 5 workspace acceptance gates pass with exit code `0`.
+- [x] Progress log updated.
 
 ---
 
@@ -98,9 +98,9 @@ All Cargo/`mise` build/test/lint commands for this plan MUST set:
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Server dev-dep wiring | `crates/soko-server/Cargo.toml`, `Cargo.lock` | NOT_STARTED | `e2e_sdk.rs`, `e2e_cli.rs` |
-| E2E SDK integration | `crates/soko-server/tests/e2e_sdk.rs` | NOT_STARTED | `e2e_sdk.rs` |
-| E2E CLI integration | `crates/soko-server/tests/e2e_cli.rs` | NOT_STARTED | `e2e_cli.rs` |
+| Server dev-dep wiring | `crates/soko-server/Cargo.toml`, `Cargo.lock` | IMPLEMENTED | `e2e_sdk.rs`, `e2e_cli.rs` |
+| E2E SDK integration | `crates/soko-server/tests/e2e_sdk.rs` | IMPLEMENTED | `e2e_sdk.rs` |
+| E2E CLI integration | `crates/soko-server/tests/e2e_cli.rs` | IMPLEMENTED | `e2e_cli.rs` |
 
 ---
 
@@ -112,6 +112,12 @@ All Cargo/`mise` build/test/lint commands for this plan MUST set:
 **Blockers**: None
 **Notes**: Ready for Wave 4 execution after `phase1-server` and `phase1-client`.
 
+### Session: 2026-12-02 — integration implementation
+**Tasks Completed**: Added local client dev-dependency and initial live SDK and CLI suites. Workspace build and 125 tests passed on the initial snapshot.
+**Tasks In Progress**: Formal review and workflow finalization.
+**Verification**: Final workspace build, nextest (128 passed), fmt-check, clippy, line audit, and six Lean proofs passed. Logs: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-e2e-integration/` (final5 and lean-elan). SDK and CLI tests contain 793 and 243 lines respectively.
+**Blockers**: None.
+
 ## Related Plans
-- **Depends On**: `impl-plans/active/phase1-server.md`, `impl-plans/active/phase1-client.md`
+- **Depends On**: `impl-plans/completed/phase1-server.md`, `impl-plans/completed/phase1-client.md`
 - **Next**: None (completes Phase 1 Core Read-Optimized MVP)

@@ -1,7 +1,7 @@
 # Phase 1 `soko-storage` Engine Implementation Plan
 
 **Plan ID**: `phase1-storage`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-storage-engine.md`, `verification/StorageEngine.lean`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -229,23 +229,23 @@ All Cargo/`mise` commands for this plan MUST set:
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Config & errors | `crates/soko-storage/src/config.rs` | NOT_STARTED | `storage_core.rs` |
-| Metadata & redb schema | `crates/soko-storage/src/meta.rs` | NOT_STARTED | `storage_core.rs` |
-| PlatformIo | `crates/soko-storage/src/platform.rs` | NOT_STARTED | `multipart_and_recovery.rs` |
-| Pinned DirFDs & FdProvider | `crates/soko-storage/src/fd.rs` | NOT_STARTED | `storage_core.rs` |
-| Reader leases | `crates/soko-storage/src/lease.rs` | NOT_STARTED | `storage_core.rs` |
-| Read/write blob ops | `crates/soko-storage/src/io_ops.rs` | NOT_STARTED | `storage_core.rs` |
-| Multipart state machine | `crates/soko-storage/src/multipart.rs` | NOT_STARTED | `multipart_and_recovery.rs` |
-| Engine, recovery, GC, verify | `crates/soko-storage/src/engine.rs`, `crates/soko-storage/src/lib.rs` | NOT_STARTED | `storage_core.rs`, `multipart_and_recovery.rs` |
+| Config & errors | `crates/soko-storage/src/config.rs` | IMPLEMENTED | `storage_core.rs` |
+| Metadata & redb schema | `crates/soko-storage/src/meta.rs` | IMPLEMENTED | `storage_core.rs` |
+| PlatformIo | `crates/soko-storage/src/platform.rs` | IMPLEMENTED | `multipart_and_recovery.rs` |
+| Pinned DirFDs & FdProvider | `crates/soko-storage/src/fd.rs` | IMPLEMENTED | `storage_core.rs` |
+| Reader leases | `crates/soko-storage/src/lease.rs` | IMPLEMENTED | `storage_core.rs` |
+| Read/write blob ops | `crates/soko-storage/src/io_ops.rs` | IMPLEMENTED | `storage_core.rs` |
+| Multipart state machine | `crates/soko-storage/src/multipart.rs` | IMPLEMENTED | `multipart_and_recovery.rs` |
+| Engine, recovery, GC, verify | `crates/soko-storage/src/engine.rs`, `crates/soko-storage/src/lib.rs` | IMPLEMENTED | `storage_core.rs`, `multipart_and_recovery.rs` |
 
 ---
 
 ## Completion Criteria
-- [ ] All modules implemented under 1000 lines each.
-- [ ] `DESIGN-001`, `DESIGN-002`, `DESIGN-006`, and `StorageEngine.lean` boundary invariants verified by automated tests.
-- [ ] `packed_threshold_bytes > 0` rejected cleanly while `ObjectLocation::Packed`, `FdProvider`, and `PlatformIo::copy_file_seam` seams remain intact.
-- [ ] `cargo nextest run -p soko-storage` and `cargo clippy -p soko-storage --all-targets -- -D warnings` pass.
-- [ ] Progress log updated.
+- [x] All modules implemented under 1000 lines each.
+- [x] `DESIGN-001`, `DESIGN-002`, `DESIGN-006`, and `StorageEngine.lean` boundary invariants verified by automated tests.
+- [x] `packed_threshold_bytes > 0` rejected cleanly while `ObjectLocation::Packed`, `FdProvider`, and `PlatformIo::copy_file_seam` seams remain intact.
+- [x] `cargo nextest run -p soko-storage` and `cargo clippy -p soko-storage --all-targets -- -D warnings` pass.
+- [x] Progress log updated.
 
 ---
 
@@ -257,6 +257,22 @@ All Cargo/`mise` commands for this plan MUST set:
 **Blockers**: None
 **Notes**: Ready for Wave 2 parallel execution alongside `phase1-s3-core`.
 
+### Session: 2026-12-02 (implementation)
+**Tasks Completed**: Storage engine, multipart recovery and durability, reader leases, platform I/O, GC, and regression tests.
+**Verification**: Package nextest passed 24 tests; package Clippy and formatting checks passed. Logs: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-storage/checker-v3-{nextest,clippy,fmt}.log`.
+**Tasks In Progress**: Formal integrity and adversarial review remain pending.
+**Blockers**: None identified.
+
+### Session: 2026-12-02 (test-integrity revisions)
+**Tasks Completed**: Strengthened lease reclamation, multipart rollback and reconciliation, restart abort, and bucket deletion assertions (STORAGE-TI-001 through STORAGE-TI-005).
+**Verification**: Package nextest passed 24 tests (one reported leaky); Clippy and formatting checks passed. Logs: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-storage/revision-ti-{nextest,clippy,fmt}.log`.
+**Tasks In Progress**: Independent review of revisions.
+
+### Session: 2026-12-02 (adversarial revisions)
+**Tasks Completed**: Fixed uncertain multipart commit index reconciliation and pre-commit transaction rollback (STORAGE-ADV-001 and STORAGE-ADV-002), with real-redb fault regression tests.
+**Verification**: Package nextest passed 27 tests; package Clippy and formatting checks passed. Logs: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-storage/adv-v2-{nextest,clippy,fmt}.log`.
+**Tasks In Progress**: Independent review of revisions.
+
 ## Related Plans
-- **Depends On**: `impl-plans/active/phase1-workspace-foundation.md`
-- **Next**: `impl-plans/active/phase1-server.md`
+- **Depends On**: `impl-plans/completed/phase1-workspace-foundation.md`
+- **Next**: `impl-plans/completed/phase1-server.md`

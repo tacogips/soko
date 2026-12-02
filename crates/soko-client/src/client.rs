@@ -1,0 +1,558 @@
+//! S3 operations, signing and local capability checks.
+use crate::transport::{
+    AsyncTransport, ClientError, HyperTransport, TransportRequest, TransportResponse,
+};
+use bytes::Bytes;
+use http::Method;
+use sha2::{Digest, Sha256};
+use soko_s3_core::{
+    auth::check_client_guardrail,
+    protocol::{GetObjectMeta, S3Protocol},
+    sigv4::{self, PayloadHashMode},
+    types::{
+        AddressingMode, BucketName, Capabilities, Credentials, EndpointConfig, HttpRequestHead,
+        ObjectKey, RetryClass, S3Op, Timestamp, classify_retry,
+    },
+    xml::{parse_error_xml, parse_head_error},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub struct SokoClientBuilder {
+    endpoint: EndpointConfig,
+    credentials: Option<Credentials>,
+    caps: Capabilities,
+    concurrency: usize,
+    max_retries: u32,
+    transport: Option<Arc<dyn AsyncTransport>>,
+    clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+}
+impl SokoClientBuilder {
+    pub fn new(endpoint: EndpointConfig) -> Self {
+        Self {
+            endpoint,
+            credentials: None,
+            caps: Capabilities {
+                can_read: true,
+                can_write: true,
+                can_delete: true,
+                can_list: true,
+                can_admin: true,
+            },
+            concurrency: 8,
+            max_retries: 3,
+            transport: None,
+            clock: Arc::new(|| {
+                Timestamp(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        .try_into()
+                        .unwrap_or(i64::MAX),
+                )
+            }),
+        }
+    }
+    #[must_use]
+    pub fn credentials(mut self, creds: Credentials) -> Self {
+        self.credentials = Some(creds);
+        self
+    }
+    #[must_use]
+    pub fn capabilities(mut self, caps: Capabilities) -> Self {
+        self.caps = caps;
+        self
+    }
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.caps = Capabilities {
+            can_read: true,
+            ..Capabilities::default()
+        };
+        self
+    }
+    #[must_use]
+    pub fn concurrency(mut self, n: usize) -> Self {
+        self.concurrency = n.clamp(1, 64);
+        self
+    }
+    #[must_use]
+    pub fn max_retries(mut self, n: u32) -> Self {
+        self.max_retries = n;
+        self
+    }
+    #[must_use]
+    pub fn transport(mut self, transport: Arc<dyn AsyncTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+    #[must_use]
+    pub fn clock(mut self, clock: Arc<dyn Fn() -> Timestamp + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+    pub fn build(self) -> Result<SokoClient, ClientError> {
+        let uri: http::Uri = self
+            .endpoint
+            .endpoint_url
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| ClientError::InvalidUri(e.to_string()))?;
+        if uri.scheme_str() != Some("http") || uri.authority().is_none() || uri.query().is_some() {
+            return Err(ClientError::InvalidUri(
+                "expected HTTP endpoint without query".into(),
+            ));
+        }
+        Ok(SokoClient {
+            endpoint: self.endpoint,
+            credentials: self.credentials,
+            caps: self.caps,
+            concurrency: self.concurrency,
+            max_retries: self.max_retries,
+            transport: self
+                .transport
+                .unwrap_or_else(|| Arc::new(HyperTransport::new(self.concurrency))),
+            clock: self.clock,
+        })
+    }
+}
+#[derive(Clone)]
+pub struct SokoClient {
+    pub(crate) endpoint: EndpointConfig,
+    credentials: Option<Credentials>,
+    caps: Capabilities,
+    pub(crate) concurrency: usize,
+    max_retries: u32,
+    transport: Arc<dyn AsyncTransport>,
+    clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+}
+impl SokoClient {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn request(
+        &self,
+        op: S3Op,
+        method: Method,
+        bucket: Option<&BucketName>,
+        key: Option<&ObjectKey>,
+        query: &str,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> Result<TransportResponse, ClientError> {
+        if !check_client_guardrail(self.caps, op) {
+            return Err(ClientError::CapabilityDenied(op));
+        }
+        let endpoint: http::Uri = self
+            .endpoint
+            .endpoint_url
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| ClientError::InvalidUri(e.to_string()))?;
+        let authority = endpoint
+            .authority()
+            .ok_or_else(|| ClientError::InvalidUri("missing authority".into()))?
+            .as_str();
+        let host = match (self.endpoint.addressing, bucket) {
+            (AddressingMode::VirtualHost, Some(bucket)) => format!("{bucket}.{authority}"),
+            _ => authority.to_string(),
+        };
+        let mut path = endpoint.path().trim_end_matches('/').to_string();
+        if self.endpoint.addressing == AddressingMode::PathStyle
+            && let Some(bucket) = bucket
+        {
+            path.push('/');
+            path.push_str(bucket.as_str());
+        }
+        if let Some(key) = key {
+            path.push('/');
+            path.push_str(&percent_encode(key.as_str().as_bytes(), true));
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(query);
+        }
+        let uri = format!("http://{host}{path}");
+        let mut attempt = 0;
+        loop {
+            let mut head = HttpRequestHead {
+                method: method.clone(),
+                uri: uri.clone(),
+                headers: headers.clone(),
+            };
+            head.headers.push(("host".into(), host.clone()));
+            if let Some(creds) = &self.credentials {
+                let hash = hex::encode(Sha256::digest(&body));
+                sigv4::sign_request(
+                    &mut head,
+                    creds,
+                    &self.endpoint.region,
+                    &PayloadHashMode::ExactSha256(hash),
+                    (self.clock)(),
+                )?;
+            }
+            let response = self
+                .transport
+                .send(TransportRequest {
+                    head,
+                    body: body.clone(),
+                })
+                .await;
+            match response {
+                Ok(response) if (200..300).contains(&response.head.status) => return Ok(response),
+                Ok(response) if response.head.status == 304 => {
+                    return Err(ClientError::NotModified304);
+                }
+                Ok(response) => {
+                    let status = response.head.status;
+                    let error = if method == Method::HEAD {
+                        parse_head_error(&response.head, None, None)
+                    } else {
+                        let (head, bytes) = response.bytes().await?;
+                        parse_error_xml(status, std::str::from_utf8(&bytes).unwrap_or(""))
+                            .unwrap_or_else(|_| parse_head_error(&head, None, None))
+                    };
+                    if attempt >= self.max_retries
+                        || classify_retry(status, Some(&error.code)) != RetryClass::Retryable
+                    {
+                        return Err(ClientError::S3(error));
+                    }
+                }
+                Err(error) => {
+                    if attempt >= self.max_retries {
+                        return Err(error);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(
+                50u64.saturating_mul(1u64 << attempt.min(6)),
+            ))
+            .await;
+            attempt += 1;
+        }
+    }
+    pub async fn head_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<GetObjectMeta, ClientError> {
+        let response = self
+            .request(
+                S3Op::HeadObject,
+                Method::HEAD,
+                Some(bucket),
+                Some(key),
+                "",
+                vec![],
+                Bytes::new(),
+            )
+            .await?;
+        S3Protocol::new(self.endpoint.clone(), None)
+            .parse_head_response(&response.head)
+            .map_err(ClientError::S3)
+    }
+    pub async fn get_object_stream(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<TransportResponse, ClientError> {
+        self.request(
+            S3Op::GetObject,
+            Method::GET,
+            Some(bucket),
+            Some(key),
+            "",
+            vec![],
+            Bytes::new(),
+        )
+        .await
+    }
+    pub async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<Bytes, ClientError> {
+        Ok(self.get_object_stream(bucket, key).await?.bytes().await?.1)
+    }
+    pub async fn put_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        body: Bytes,
+    ) -> Result<(), ClientError> {
+        self.request(
+            S3Op::PutObject,
+            Method::PUT,
+            Some(bucket),
+            Some(key),
+            "",
+            vec![],
+            body,
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn delete_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<(), ClientError> {
+        self.request(
+            S3Op::DeleteObject,
+            Method::DELETE,
+            Some(bucket),
+            Some(key),
+            "",
+            vec![],
+            Bytes::new(),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn head_bucket(&self, bucket: &BucketName) -> Result<(), ClientError> {
+        self.request(
+            S3Op::HeadBucket,
+            Method::HEAD,
+            Some(bucket),
+            None,
+            "",
+            vec![],
+            Bytes::new(),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn create_bucket(&self, bucket: &BucketName) -> Result<(), ClientError> {
+        self.request(
+            S3Op::CreateBucket,
+            Method::PUT,
+            Some(bucket),
+            None,
+            "",
+            vec![],
+            Bytes::new(),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn delete_bucket(&self, bucket: &BucketName) -> Result<(), ClientError> {
+        self.request(
+            S3Op::DeleteBucket,
+            Method::DELETE,
+            Some(bucket),
+            None,
+            "",
+            vec![],
+            Bytes::new(),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn list_buckets(&self) -> Result<Bytes, ClientError> {
+        Ok(self
+            .request(
+                S3Op::ListBuckets,
+                Method::GET,
+                None,
+                None,
+                "",
+                vec![],
+                Bytes::new(),
+            )
+            .await?
+            .bytes()
+            .await?
+            .1)
+    }
+    pub async fn list_objects_v2(
+        &self,
+        bucket: &BucketName,
+        prefix: &str,
+    ) -> Result<Bytes, ClientError> {
+        let q = format!(
+            "list-type=2&prefix={}",
+            percent_encode(prefix.as_bytes(), false)
+        );
+        Ok(self
+            .request(
+                S3Op::ListObjects,
+                Method::GET,
+                Some(bucket),
+                None,
+                &q,
+                vec![],
+                Bytes::new(),
+            )
+            .await?
+            .bytes()
+            .await?
+            .1)
+    }
+    pub async fn delete_objects(
+        &self,
+        bucket: &BucketName,
+        keys: Vec<String>,
+    ) -> Result<Bytes, ClientError> {
+        use base64::Engine;
+        use md5::Md5;
+        let xml = soko_s3_core::xml::encode_delete_objects_request_xml(
+            &soko_s3_core::xml::DeleteObjectsRequest { keys, quiet: false },
+        )?;
+        let body = Bytes::from(xml);
+        let md5 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&body));
+        Ok(self
+            .request(
+                S3Op::DeleteObject,
+                Method::POST,
+                Some(bucket),
+                None,
+                "delete",
+                vec![("content-md5".into(), md5)],
+                body,
+            )
+            .await?
+            .bytes()
+            .await?
+            .1)
+    }
+    pub async fn copy_object(
+        &self,
+        src_bucket: &BucketName,
+        src_key: &ObjectKey,
+        dst_bucket: &BucketName,
+        dst_key: &ObjectKey,
+    ) -> Result<Bytes, ClientError> {
+        if !check_client_guardrail(self.caps, S3Op::GetObject) {
+            return Err(ClientError::CapabilityDenied(S3Op::GetObject));
+        }
+        let source = format!(
+            "/{}/{}",
+            src_bucket,
+            percent_encode(src_key.as_str().as_bytes(), true)
+        );
+        Ok(self
+            .request(
+                S3Op::CopyObject,
+                Method::PUT,
+                Some(dst_bucket),
+                Some(dst_key),
+                "",
+                vec![("x-amz-copy-source".into(), source)],
+                Bytes::new(),
+            )
+            .await?
+            .bytes()
+            .await?
+            .1)
+    }
+    pub fn presign_url(
+        &self,
+        method: Method,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        expires: u64,
+    ) -> Result<String, ClientError> {
+        let op = match method {
+            Method::GET => S3Op::GetObject,
+            Method::HEAD => S3Op::HeadObject,
+            Method::PUT => S3Op::PutObject,
+            Method::DELETE => S3Op::DeleteObject,
+            _ => return Err(ClientError::InvalidUri("unsupported method".into())),
+        };
+        if !check_client_guardrail(self.caps, op) {
+            return Err(ClientError::CapabilityDenied(op));
+        }
+        let creds = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| ClientError::InvalidUri("credentials required".into()))?;
+        Ok(sigv4::presign_url(
+            &self.endpoint,
+            creds,
+            method,
+            bucket,
+            key,
+            expires,
+            (self.clock)(),
+        )?)
+    }
+}
+
+/// Read-only facade exposing no write methods.
+#[derive(Clone)]
+pub struct ReadOnlyClient(SokoClient);
+impl ReadOnlyClient {
+    pub fn new(client: SokoClient) -> Self {
+        Self(client)
+    }
+    pub async fn head_bucket(&self, bucket: &BucketName) -> Result<(), ClientError> {
+        self.0.head_bucket(bucket).await
+    }
+    pub async fn head_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<GetObjectMeta, ClientError> {
+        self.0.head_object(bucket, key).await
+    }
+    pub async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<Bytes, ClientError> {
+        self.0.get_object(bucket, key).await
+    }
+    pub async fn get_object_stream(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<TransportResponse, ClientError> {
+        self.0.get_object_stream(bucket, key).await
+    }
+    pub async fn download_file(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        dest: &std::path::Path,
+        options: &crate::download::DownloadOptions,
+    ) -> Result<crate::download::DownloadOutcome, ClientError> {
+        self.0.download_file(bucket, key, dest, options).await
+    }
+    pub async fn open_reader(
+        &self,
+        bucket: BucketName,
+        key: ObjectKey,
+        config: soko_s3_core::range_plan::CoalesceConfig,
+    ) -> Result<crate::reader::AsyncObjectReader, ClientError> {
+        crate::reader::AsyncObjectReader::open(self.0.clone(), bucket, key, config).await
+    }
+    pub fn presign_get(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        expires: u64,
+    ) -> Result<String, ClientError> {
+        self.0.presign_url(Method::GET, bucket, key, expires)
+    }
+}
+
+/// Encode a URI component using the SigV4 unreserved character set.
+pub(crate) fn percent_encode(value: &[u8], preserve_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut result = String::with_capacity(value.len());
+    for &byte in value {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            || (preserve_slash && byte == b'/')
+        {
+            result.push(char::from(byte));
+        } else {
+            result.push('%');
+            result.push(char::from(HEX[usize::from(byte >> 4)]));
+            result.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    result
+}

@@ -1,0 +1,45 @@
+[package]
+name = "soko-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "soko_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soko"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+soko-s3-core = { path = "../soko-s3-core" }
+soko-storage = { path = "../soko-storage" }
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+md-5.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+time.workspace = true
+serde_json.workspace = true
+soko-client = { path = "../soko-client" }

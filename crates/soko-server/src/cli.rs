@@ -1,0 +1,274 @@
+//! Command line interface for the server and storage maintenance.
+
+use crate::{
+    config::{ServerConfig, parse_capabilities},
+    server::start_server,
+};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+use soko_s3_core::types::BucketName;
+use soko_storage::{StorageConfig, StorageEngine, SyncMode};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+#[derive(Parser)]
+#[command(name = "soko")]
+struct Cli {
+    #[arg(long, global = true, env = "SOKO_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    Serve(Box<ServeArgs>),
+    Bucket {
+        #[command(subcommand)]
+        command: BucketCommand,
+    },
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    Gc,
+    Verify,
+    Compact,
+}
+#[derive(Subcommand)]
+enum BucketCommand {
+    Create { name: String },
+    List,
+    Delete { name: String },
+}
+#[derive(Subcommand)]
+enum KeyCommand {
+    Generate {
+        #[arg(long, default_value = "read,write,delete,list,admin")]
+        caps: String,
+        #[arg(long)]
+        buckets: Option<String>,
+    },
+}
+#[derive(Args)]
+struct ServeArgs {
+    #[arg(long, env = "SOKO_LISTEN")]
+    listen: Option<SocketAddr>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long = "domain")]
+    domains: Vec<String>,
+    #[arg(long, env = "SOKO_REGION")]
+    region: Option<String>,
+    #[arg(long)]
+    fd_cache_size: Option<usize>,
+    #[arg(long)]
+    inline_read_threshold: Option<u64>,
+    #[arg(long)]
+    worker_threads: Option<usize>,
+    #[arg(long)]
+    disk_io_threads: Option<usize>,
+    #[arg(long)]
+    cold_write_threshold: Option<u64>,
+    #[arg(long)]
+    allow_unsigned_payload: bool,
+    #[arg(long)]
+    packed_threshold: Option<u64>,
+    #[arg(long, value_parser = ["auto", "off"])]
+    zero_copy: Option<String>,
+    #[arg(long, value_parser = ["strict", "barrier", "relaxed"])]
+    sync_mode: Option<String>,
+    #[arg(long)]
+    public_read: bool,
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+    #[arg(long, value_parser = ["error", "warn", "info", "debug", "trace"])]
+    log_level: Option<String>,
+}
+#[derive(Serialize)]
+struct GeneratedKey {
+    access_key_id: String,
+    secret_access_key: String,
+    caps: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buckets: Option<Vec<String>>,
+}
+#[derive(Serialize)]
+struct GeneratedKeys {
+    keys: Vec<GeneratedKey>,
+}
+
+/// Parses arguments and runs the selected command, returning its process exit code.
+pub fn main() -> i32 {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            return code;
+        }
+    };
+    match run(cli) {
+        Ok(()) => 0,
+        Err((code, error)) => {
+            eprintln!("{error:#}");
+            code
+        }
+    }
+}
+
+type CliResult = Result<(), (i32, anyhow::Error)>;
+fn invalid(error: impl Into<anyhow::Error>) -> (i32, anyhow::Error) {
+    (2, error.into())
+}
+fn runtime(error: impl Into<anyhow::Error>) -> (i32, anyhow::Error) {
+    (1, error.into())
+}
+fn run(cli: Cli) -> CliResult {
+    match cli.command {
+        Command::Compact => Err(invalid(anyhow::anyhow!(
+            "compact is unsupported in phase 1"
+        ))),
+        Command::Key {
+            command: KeyCommand::Generate { caps, buckets },
+        } => {
+            let caps = caps.split(',').map(str::to_owned).collect::<Vec<_>>();
+            parse_capabilities(&caps).map_err(invalid)?;
+            let buckets =
+                buckets.map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>());
+            if let Some(values) = &buckets {
+                for name in values {
+                    if name != "*" {
+                        BucketName::new(name).map_err(invalid)?;
+                    }
+                }
+            }
+            let mut id = [0u8; 16];
+            let mut secret = [0u8; 32];
+            getrandom::fill(&mut id).map_err(|e| runtime(anyhow::anyhow!(e.to_string())))?;
+            getrandom::fill(&mut secret).map_err(|e| runtime(anyhow::anyhow!(e.to_string())))?;
+            let keys = GeneratedKeys {
+                keys: vec![GeneratedKey {
+                    access_key_id: hex::encode(id),
+                    secret_access_key: hex::encode(secret),
+                    caps,
+                    buckets,
+                }],
+            };
+            println!("{}", toml::to_string(&keys).map_err(runtime)?);
+            Ok(())
+        }
+        Command::Serve(args) => serve(cli.data_dir, *args),
+        command => {
+            let data_dir = cli.data_dir.unwrap_or_else(|| PathBuf::from("./data"));
+            let engine = StorageEngine::open(StorageConfig::new(data_dir)).map_err(runtime)?;
+            match command {
+                Command::Bucket {
+                    command: BucketCommand::Create { name },
+                } => {
+                    BucketName::new(&name).map_err(invalid)?;
+                    engine.create_bucket(&name, false).map_err(runtime)?;
+                }
+                Command::Bucket {
+                    command: BucketCommand::Delete { name },
+                } => {
+                    BucketName::new(&name).map_err(invalid)?;
+                    engine.delete_bucket(&name).map_err(runtime)?;
+                }
+                Command::Bucket {
+                    command: BucketCommand::List,
+                } => {
+                    for (name, _) in engine.list_buckets().map_err(runtime)? {
+                        println!("{name}");
+                    }
+                }
+                Command::Gc => {
+                    engine.run_gc().map_err(runtime)?;
+                }
+                Command::Verify => {
+                    engine.verify_integrity().map_err(runtime)?;
+                }
+                _ => return Err(runtime(anyhow::anyhow!("invalid command"))),
+            }
+            Ok(())
+        }
+    }
+}
+
+fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
+    if args.tls_cert.is_some() || args.tls_key.is_some() {
+        return Err(invalid(anyhow::anyhow!(
+            "built-in TLS is unsupported in phase 1"
+        )));
+    }
+    let mut config = match args.config {
+        Some(path) => ServerConfig::from_toml(&std::fs::read_to_string(path).map_err(invalid)?)
+            .map_err(invalid)?,
+        None => ServerConfig::default(),
+    };
+    config.load_environment_bootstrap_key();
+    if let Some(value) = data_dir {
+        config.data_dir = value;
+    }
+    if let Some(value) = args.listen {
+        config.listen = value;
+    }
+    if let Some(value) = args.region {
+        config.region = value;
+    }
+    if !args.domains.is_empty() {
+        config.virtual_host_domains = args.domains;
+    }
+    if let Some(value) = args.fd_cache_size {
+        config.fd_cache_size = value;
+    }
+    if let Some(value) = args.inline_read_threshold {
+        config.inline_read_threshold = value;
+    }
+    if let Some(value) = args.worker_threads {
+        config.worker_threads = value;
+    }
+    if let Some(value) = args.disk_io_threads {
+        config.disk_io_threads = value;
+    }
+    if let Some(value) = args.cold_write_threshold {
+        config.cold_write_threshold = value;
+    }
+    if let Some(value) = args.packed_threshold {
+        config.packed_threshold = value;
+    }
+    if let Some(value) = args.sync_mode {
+        config.sync_mode = match value.as_str() {
+            "strict" => SyncMode::Strict,
+            "barrier" => SyncMode::Barrier,
+            "relaxed" => SyncMode::Relaxed,
+            _ => return Err(invalid(anyhow::anyhow!("invalid sync mode"))),
+        };
+    }
+    if args.public_read {
+        config.public_read = true;
+    }
+    if args.allow_unsigned_payload {
+        config.allow_unsigned_payload = true;
+    }
+    config.validate().map_err(invalid)?;
+    let mut storage = StorageConfig::new(config.data_dir.clone());
+    storage.sync_mode = config.sync_mode;
+    storage.inline_read_threshold = config.inline_read_threshold;
+    storage.cold_write_threshold = config.cold_write_threshold;
+    storage.packed_threshold_bytes = config.packed_threshold;
+    storage.fd_cache_size = config.fd_cache_size;
+    let engine = Arc::new(StorageEngine::open(storage).map_err(runtime)?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(config.worker_threads)
+        .max_blocking_threads(config.disk_io_threads)
+        .enable_all()
+        .build()
+        .map_err(runtime)?;
+    rt.block_on(async move {
+        let server = start_server(config, engine).await?;
+        tokio::signal::ctrl_c().await?;
+        server.shutdown().await
+    })
+    .map_err(runtime)
+}

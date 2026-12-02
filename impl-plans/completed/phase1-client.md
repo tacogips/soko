@@ -1,7 +1,7 @@
 # Phase 1 `soko-client` Async SDK & CLI Implementation Plan
 
 **Plan ID**: `phase1-client`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-soko-client.md#layer-2-soko-client-async-sdk`, `design-docs/specs/command.md#soko-client-client-cli`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -186,22 +186,22 @@ All Cargo/`mise` commands for this plan MUST set:
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Transport | `crates/soko-client/src/transport.rs` | NOT_STARTED | `sdk_mock_transport.rs` |
-| Client & guardrails | `crates/soko-client/src/client.rs` | NOT_STARTED | `sdk_mock_transport.rs` |
-| Parallel downloader | `crates/soko-client/src/download.rs` | NOT_STARTED | `sdk_mock_transport.rs` |
-| AsyncObjectReader | `crates/soko-client/src/reader.rs` | NOT_STARTED | `sdk_mock_transport.rs` |
-| Multipart uploader | `crates/soko-client/src/upload.rs` | NOT_STARTED | `sdk_mock_transport.rs` |
-| Conditional cache | `crates/soko-client/src/cache.rs` | NOT_STARTED | `sdk_mock_transport.rs` |
-| CLI subcommands | `crates/soko-client/src/cli.rs` | NOT_STARTED | `client_cli.rs` |
-| Facade & entry | `crates/soko-client/src/lib.rs`, `crates/soko-client/src/main.rs` | NOT_STARTED | `client_cli.rs` |
+| Transport | `crates/soko-client/src/transport.rs` | IMPLEMENTED; package checks passed | `sdk_mock_transport.rs` |
+| Client & guardrails | `crates/soko-client/src/client.rs` | IMPLEMENTED; package checks passed | `sdk_mock_transport.rs` |
+| Parallel downloader | `crates/soko-client/src/download.rs` | IMPLEMENTED; package checks passed | `sdk_mock_transport.rs` |
+| AsyncObjectReader | `crates/soko-client/src/reader.rs` | IMPLEMENTED; package checks passed | `sdk_mock_transport.rs` |
+| Multipart uploader | `crates/soko-client/src/upload.rs` | IMPLEMENTED; package checks passed | `sdk_mock_transport.rs` |
+| Conditional cache | `crates/soko-client/src/cache.rs` | IMPLEMENTED; package checks passed | `sdk_mock_transport.rs` |
+| CLI subcommands | `crates/soko-client/src/cli.rs` | IMPLEMENTED; package checks passed | `client_cli.rs` |
+| Facade & entry | `crates/soko-client/src/lib.rs`, `crates/soko-client/src/main.rs` | IMPLEMENTED; package checks passed | `client_cli.rs` |
 
 ---
 
 ## Completion Criteria
-- [ ] All modules implemented under 1000 lines each.
-- [ ] All SDK read/write/cache/guardrail APIs and all 10 `soko-client` CLI subcommands tested and passing.
-- [ ] `cargo nextest run -p soko-client` and `cargo clippy -p soko-client --all-targets -- -D warnings` pass.
-- [ ] Progress log updated.
+- [x] All modules implemented under 1000 lines each.
+- [x] All SDK read/write/cache/guardrail APIs and all 10 `soko-client` CLI subcommands tested and passing.
+- [x] `cargo nextest run -p soko-client` and `cargo clippy -p soko-client --all-targets -- -D warnings` pass.
+- [x] Progress log updated.
 
 ---
 
@@ -213,6 +213,17 @@ All Cargo/`mise` commands for this plan MUST set:
 **Blockers**: None
 **Notes**: Ready for Wave 3 parallel execution alongside `phase1-server`.
 
+### Session: 2026-12-02 (implementation)
+**Tasks Completed**: Implemented SDK transport, client operations, download, reader, multipart upload, cache, CLI, and package tests.
+**Tasks In Progress**: Formal reviews and integration are downstream.
+**Blockers**: None identified.
+**Notes**: Final package run passed 21 tests, clippy, and formatting; see `nextest-integration-9.log`, `clippy-integration-9.log`, and `fmt-integration-9.log` under `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-client/`. Earlier runs intermittently reported leaked output handles without an identified source; the last two runs reported none.
+
+### Session: 2026-12-02 (CLIENT-ADV-001 repair)
+**Tasks Completed**: Validate ranged response headers before reading, bound body frames in the shared transport helper, and preserve only 412 and validator mismatch download retries. Added four streaming-body regression tests.
+**Verification**: `adv001-nextest-rerun.log` passed 25 tests without skips or reported leaks; `adv001-final-clippy.log` and `adv001-final-fmt.log` passed. An earlier unchanged-source run reported one intermittent leaky test in `adv001-final-nextest.log`. Logs are under `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-client/`.
+**Next**: Independent review of the repair and downstream integration.
+
 ## Related Plans
-- **Depends On**: `impl-plans/active/phase1-s3-core.md`
-- **Next**: `impl-plans/active/phase1-e2e-integration.md`
+- **Depends On**: `impl-plans/completed/phase1-s3-core.md`
+- **Next**: `impl-plans/completed/phase1-e2e-integration.md`

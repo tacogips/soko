@@ -1,18 +1,49 @@
-[package]
-name = "soko"
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A Rust project"
-
-homepage = "https://github.com/tacogips/soko"
-repository = "https://github.com/tacogips/soko"
 license = "MIT"
-readme = "README.md"
+repository = "https://github.com/tacogips/soko"
+homepage = "https://github.com/tacogips/soko"
 
-[dependencies]
-# Add your dependencies here
+[workspace.lints.cargo]
+# Scaffold dependencies are intentionally reserved for the following implementation waves.
+unused_dependencies = "allow"
 
-[dev-dependencies]
+[workspace.dependencies]
+bytes = "1"
+http = "1"
+hmac = "0.12"
+sha2 = "0.10"
+md-5 = "0.10"
+subtle = "2"
+hex = "0.4"
+base64 = "0.22"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+quick-xml = "0.38"
+thiserror = "2"
+anyhow = "1"
+redb = "3"
+dashmap = "6"
+rustix = { version = "1", features = ["fs", "process"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ciborium = "0.2"
+getrandom = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "signal", "sync", "time"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1"] }
+http-body-util = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+proptest = "1"
+tempfile = "3"
 
 [profile.dev]
 # Keep line numbers for backtraces while cutting debug info size and link time.
@@ -29,10 +60,3 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-[[bin]]
-name = "soko"
-path = "src/main.rs"
-
-[lib]
-name = "soko"
-path = "src/lib.rs"

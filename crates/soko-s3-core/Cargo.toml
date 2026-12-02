@@ -1,0 +1,25 @@
+[package]
+name = "soko-s3-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+subtle.workspace = true
+hex.workspace = true
+base64.workspace = true
+time.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

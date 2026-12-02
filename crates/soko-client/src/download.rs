@@ -1,0 +1,332 @@
+//! Atomic downloads with pinned range validation.
+use crate::{ClientError, SokoClient, transport::read_validated_range_body};
+use bytes::Bytes;
+use http::Method;
+use http_body_util::BodyExt;
+use soko_s3_core::{
+    range::{RangeSpec, resolve_range},
+    range_plan::{ChunkExpectation, plan_range_chunks, validate_range_chunk},
+    types::{BucketName, ObjectKey, S3Op},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Debug, Clone)]
+pub struct DownloadOptions {
+    pub range: Option<RangeSpec>,
+    pub chunk_size: u64,
+    pub parallel_threshold: u64,
+    pub concurrency: usize,
+    pub if_none_match: Option<String>,
+    pub retry_on_etag_change: bool,
+    pub max_retries: u32,
+}
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            range: None,
+            chunk_size: 4 * 1024 * 1024,
+            parallel_threshold: 8 * 1024 * 1024,
+            concurrency: 8,
+            if_none_match: None,
+            retry_on_etag_change: true,
+            max_retries: 3,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Downloaded,
+    NotModified,
+}
+
+fn temp_path(dest: &Path) -> Result<PathBuf, ClientError> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|e| ClientError::Transport(e.to_string()))?;
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(format!(".soko-part-{}", hex::encode(random)));
+    Ok(PathBuf::from(name))
+}
+
+struct StagingCleanup(PathBuf);
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct DownloadWorkerError {
+    error: ClientError,
+    retryable: bool,
+}
+
+impl From<ClientError> for DownloadWorkerError {
+    fn from(error: ClientError) -> Self {
+        let retryable = matches!(&error, ClientError::S3(e) if e.status == 412);
+        Self { error, retryable }
+    }
+}
+
+impl From<std::io::Error> for DownloadWorkerError {
+    fn from(error: std::io::Error) -> Self {
+        ClientError::from(error).into()
+    }
+}
+
+impl SokoClient {
+    pub async fn download_file(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        dest: &Path,
+        options: &DownloadOptions,
+    ) -> Result<DownloadOutcome, ClientError> {
+        if options.chunk_size == 0 {
+            return Err(ClientError::ChunkValidation(
+                "chunk size must be positive".into(),
+            ));
+        }
+        for attempt in 0..=options.max_retries {
+            let mut headers = Vec::new();
+            if let Some(tag) = &options.if_none_match {
+                headers.push(("if-none-match".into(), tag.clone()));
+            }
+            let response = self
+                .request(
+                    S3Op::HeadObject,
+                    Method::HEAD,
+                    Some(bucket),
+                    Some(key),
+                    "",
+                    headers,
+                    Bytes::new(),
+                )
+                .await;
+            let response = match response {
+                Ok(v) => v,
+                Err(ClientError::NotModified304) => return Ok(DownloadOutcome::NotModified),
+                Err(e) => return Err(e),
+            };
+            let (head, _) = response.bytes().await?;
+            let header = |name: &str| {
+                head.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            };
+            let size: u64 = header("content-length")
+                .ok_or_else(|| ClientError::ChunkValidation("missing content-length".into()))?
+                .parse()
+                .map_err(|_| ClientError::ChunkValidation("invalid content-length".into()))?;
+            let etag = soko_s3_core::types::ETag::parse(
+                header("etag")
+                    .ok_or_else(|| ClientError::ChunkValidation("missing ETag".into()))?,
+            )?;
+            if etag.weak {
+                return Err(ClientError::ChunkValidation("weak ETag".into()));
+            }
+            let (first, last, length) = if let Some(spec) = options.range {
+                let r = resolve_range(spec, size).ok_or_else(|| {
+                    ClientError::S3(soko_s3_core::types::S3Error {
+                        status: 416,
+                        code: "InvalidRange".into(),
+                        message: "unsatisfiable range".into(),
+                        resource: None,
+                        request_id: None,
+                    })
+                })?;
+                (
+                    r.first,
+                    r.last,
+                    r.length().ok_or_else(|| {
+                        ClientError::ChunkValidation("invalid range length".into())
+                    })?,
+                )
+            } else {
+                (0, size.saturating_sub(1), size)
+            };
+            let staging = temp_path(dest)?;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)?;
+            let _cleanup = StagingCleanup(staging.clone());
+            file.set_len(length)?;
+            let file = Arc::new(file);
+            let parallel = length > options.parallel_threshold || options.range.is_some();
+            let chunks = if parallel {
+                plan_range_chunks(first, last, options.chunk_size)
+            } else {
+                vec![soko_s3_core::range_plan::Chunk { first, last }]
+            };
+            let mut pending = chunks.into_iter();
+            let mut workers = tokio::task::JoinSet::new();
+            let mut failed = None;
+            loop {
+                while workers.len() < options.concurrency.clamp(1, 64) {
+                    let Some(chunk) = pending.next() else { break };
+                    let client = self.clone();
+                    let bucket = bucket.clone();
+                    let key = key.clone();
+                    let etag = etag.clone();
+                    let file = Arc::clone(&file);
+                    workers.spawn(async move {
+                        let mut headers = vec![("if-match".into(), etag.to_string())];
+                        if parallel {
+                            headers.push((
+                                "range".into(),
+                                format!("bytes={}-{}", chunk.first, chunk.last),
+                            ));
+                        }
+                        let response = client
+                            .request(
+                                S3Op::GetObject,
+                                Method::GET,
+                                Some(&bucket),
+                                Some(&key),
+                                "",
+                                headers,
+                                Bytes::new(),
+                            )
+                            .await?;
+                        if !parallel {
+                            let response_tag = response
+                                .head
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+                                .and_then(|(_, v)| soko_s3_core::types::ETag::parse(v).ok());
+                            if response.head.status != 200 {
+                                return Err(ClientError::ChunkValidation(
+                                    "invalid full response status".into(),
+                                )
+                                .into());
+                            }
+                            if !response_tag.is_some_and(|tag| tag.strong_eq(&etag)) {
+                                return Err(DownloadWorkerError {
+                                    error: ClientError::ChunkValidation(
+                                        "invalid full response ETag".into(),
+                                    ),
+                                    retryable: true,
+                                });
+                            }
+                            let mut stream = response.body;
+                            let mut offset = 0_u64;
+                            while let Some(frame) = stream.frame().await {
+                                if let Ok(data) = frame?.into_data() {
+                                    let end = offset
+                                        .checked_add(data.len() as u64)
+                                        .filter(|&n| n <= size)
+                                        .ok_or_else(|| {
+                                            ClientError::ChunkValidation(
+                                                "full response too long".into(),
+                                            )
+                                        })?;
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::FileExt;
+                                        let mut written = 0;
+                                        while written < data.len() {
+                                            let n = file.write_at(
+                                                &data[written..],
+                                                offset + written as u64,
+                                            )?;
+                                            if n == 0 {
+                                                return Err(std::io::Error::from(
+                                                    std::io::ErrorKind::WriteZero,
+                                                )
+                                                .into());
+                                            }
+                                            written += n;
+                                        }
+                                    }
+                                    offset = end;
+                                }
+                            }
+                            if offset != size {
+                                return Err(ClientError::ChunkValidation(
+                                    "full response too short".into(),
+                                )
+                                .into());
+                            }
+                            return Ok::<_, DownloadWorkerError>(());
+                        }
+                        if response.head.status != 206 {
+                            return Err(ClientError::ChunkValidation(
+                                "range response status is not 206".into(),
+                            )
+                            .into());
+                        }
+                        let expectation = ChunkExpectation {
+                            first: chunk.first,
+                            last: chunk.last,
+                            total_size: size,
+                            etag,
+                        };
+                        let expected_len = chunk.length().ok_or_else(|| {
+                            ClientError::ChunkValidation("invalid range length".into())
+                        })?;
+                        validate_range_chunk(&response.head, &expectation, expected_len).map_err(
+                            |e| DownloadWorkerError {
+                                error: ClientError::ChunkValidation(format!("{e:?}")),
+                                retryable: true,
+                            },
+                        )?;
+                        let body = read_validated_range_body(response, &expectation).await?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::FileExt;
+                            let mut written = 0;
+                            while written < body.len() {
+                                let n = file.write_at(
+                                    &body[written..],
+                                    chunk.first - first + written as u64,
+                                )?;
+                                if n == 0 {
+                                    return Err(std::io::Error::from(
+                                        std::io::ErrorKind::WriteZero,
+                                    )
+                                    .into());
+                                }
+                                written += n;
+                            }
+                        }
+                        Ok::<_, DownloadWorkerError>(())
+                    });
+                }
+                match workers.join_next().await {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(e))) => {
+                        failed = Some(e);
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        failed = Some(ClientError::Transport(e.to_string()).into());
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if let Some(error) = failed {
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                drop(file);
+                let _ = std::fs::remove_file(&staging);
+                if error.retryable && options.retry_on_etag_change && attempt < options.max_retries
+                {
+                    continue;
+                }
+                return Err(error.error);
+            }
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(staging, dest)?;
+            return Ok(DownloadOutcome::Downloaded);
+        }
+        Err(ClientError::ChunkValidation(
+            "download retry exhausted".into(),
+        ))
+    }
+}

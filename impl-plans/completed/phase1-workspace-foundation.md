@@ -1,7 +1,7 @@
 # Phase 1 Workspace Foundation Implementation Plan
 
 **Plan ID**: `phase1-workspace-foundation`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md#workspace-structure`, `design-docs/specs/command.md`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -98,12 +98,12 @@ Convert the single-crate `soko` starter repository (currently `Cargo.toml` + pla
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Workspace root | `Cargo.toml`, `Cargo.lock` | NOT_STARTED | - |
-| Task config | `mise.toml` | NOT_STARTED | - |
-| Core scaffold | `crates/soko-s3-core/Cargo.toml`, `crates/soko-s3-core/src/lib.rs` | NOT_STARTED | - |
-| Storage scaffold | `crates/soko-storage/Cargo.toml`, `crates/soko-storage/src/lib.rs` | NOT_STARTED | - |
-| Server scaffold | `crates/soko-server/Cargo.toml`, `crates/soko-server/src/lib.rs`, `crates/soko-server/src/main.rs` | NOT_STARTED | - |
-| Client scaffold | `crates/soko-client/Cargo.toml`, `crates/soko-client/src/lib.rs`, `crates/soko-client/src/main.rs` | NOT_STARTED | - |
+| Workspace root | `Cargo.toml`, `Cargo.lock` | IMPLEMENTED | check, fmt, clippy passed |
+| Task config | `mise.toml` | IMPLEMENTED | check, fmt, clippy passed |
+| Core scaffold | `crates/soko-s3-core/Cargo.toml`, `crates/soko-s3-core/src/lib.rs` | IMPLEMENTED | check, fmt, clippy passed |
+| Storage scaffold | `crates/soko-storage/Cargo.toml`, `crates/soko-storage/src/lib.rs` | IMPLEMENTED | check, fmt, clippy passed |
+| Server scaffold | `crates/soko-server/Cargo.toml`, `crates/soko-server/src/lib.rs`, `crates/soko-server/src/main.rs` | IMPLEMENTED | check, fmt, clippy passed |
+| Client scaffold | `crates/soko-client/Cargo.toml`, `crates/soko-client/src/lib.rs`, `crates/soko-client/src/main.rs` | IMPLEMENTED | check, fmt, clippy passed |
 
 ---
 
@@ -119,12 +119,12 @@ All Cargo and `mise` build/lint commands for this plan MUST set:
 4. `test ! -e src/lib.rs && test ! -e src/main.rs` -> exits `0`.
 
 ### Completion Criteria
-- [ ] Root `Cargo.toml` is a pure virtual workspace with `resolver = "3"` and edition 2024.
-- [ ] Placeholder `src/lib.rs` and `src/main.rs` removed.
-- [ ] `mise.toml` tasks aligned (`run` invokes `cargo run --bin soko`).
-- [ ] All four crates compile cleanly and `Cargo.lock` is generated.
-- [ ] `soko-s3-core` has zero async runtime dependencies.
-- [ ] Progress log updated.
+- [x] Root `Cargo.toml` is a pure virtual workspace with `resolver = "3"` and edition 2024.
+- [x] Placeholder `src/lib.rs` and `src/main.rs` removed.
+- [x] `mise.toml` tasks aligned (`run` invokes `cargo run --bin soko`).
+- [x] All four crates compile cleanly and `Cargo.lock` is generated.
+- [x] `soko-s3-core` has zero async runtime dependencies.
+- [x] Progress log updated.
 
 ## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 1)
 
@@ -141,6 +141,11 @@ All Cargo and `mise` build/lint commands for this plan MUST set:
 **Blockers**: None
 **Notes**: Ready for Wave 1 execution.
 
+### Session: 2026-12-02 — workspace implementation
+**Tasks Completed**: Virtual workspace, four crate scaffolds, pinned shared dependencies and lockfile, workspace task alignment, and placeholder removal.
+**Verification**: Assigned workspace check, async-free dependency tree, formatting, Clippy, and placeholder checks passed. Logs are in `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-workspace-foundation/`.
+**Notes**: Cargo unused-dependency warnings are allowed for the deliberately predeclared scaffolds. Formal review and finalization remain downstream.
+
 ## Related Plans
-- **Next**: `impl-plans/active/phase1-s3-core.md`, `impl-plans/active/phase1-storage.md`
+- **Next**: `impl-plans/completed/phase1-s3-core.md`, `impl-plans/completed/phase1-storage.md`
 - **Depends On**: None

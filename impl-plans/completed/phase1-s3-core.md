@@ -1,7 +1,7 @@
 # Phase 1 `soko-s3-core` (Sans I/O Protocol Core) Implementation Plan
 
 **Plan ID**: `phase1-s3-core`
-**Status**: In Progress
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md#layer-breakdown`, `design-docs/specs/design-soko-client.md#layer-1-soko-s3-core-sans-io`, `design-docs/specs/design-storage-engine.md#http-boundary-range--conditional-evaluation`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -279,23 +279,23 @@ All Cargo/`mise` commands for this plan MUST set:
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Domain & HTTP types | `crates/soko-s3-core/src/types.rs` | IN_PROGRESS | `protocol_invariants.rs` |
-| Range parser/resolver | `crates/soko-s3-core/src/range.rs` | IN_PROGRESS | `protocol_invariants.rs` |
-| Conditionals & If-Range | `crates/soko-s3-core/src/conditional.rs` | IN_PROGRESS | `protocol_invariants.rs` |
-| Auth & routing | `crates/soko-s3-core/src/auth.rs` | IN_PROGRESS | `protocol_invariants.rs` |
-| SigV4 & presign | `crates/soko-s3-core/src/sigv4.rs` | IN_PROGRESS | `sigv4_and_xml.rs` |
-| XML & HEAD errors | `crates/soko-s3-core/src/xml.rs` | IN_PROGRESS | `sigv4_and_xml.rs` |
-| Client range planning | `crates/soko-s3-core/src/range_plan.rs` | IN_PROGRESS | `protocol_invariants.rs` |
-| Crate facade | `crates/soko-s3-core/src/lib.rs` | IN_PROGRESS | `protocol_invariants.rs`, `sigv4_and_xml.rs` |
+| Domain & HTTP types | `crates/soko-s3-core/src/types.rs` | IMPLEMENTED | `protocol_invariants.rs` |
+| Range parser/resolver | `crates/soko-s3-core/src/range.rs` | IMPLEMENTED | `protocol_invariants.rs` |
+| Conditionals & If-Range | `crates/soko-s3-core/src/conditional.rs` | IMPLEMENTED | `protocol_invariants.rs` |
+| Auth & routing | `crates/soko-s3-core/src/auth.rs` | IMPLEMENTED | `protocol_invariants.rs` |
+| SigV4 & presign | `crates/soko-s3-core/src/sigv4.rs` | IMPLEMENTED | `sigv4_and_xml.rs` |
+| XML & HEAD errors | `crates/soko-s3-core/src/xml.rs` | IMPLEMENTED | `sigv4_and_xml.rs` |
+| Client range planning | `crates/soko-s3-core/src/range_plan.rs` | IMPLEMENTED | `protocol_invariants.rs` |
+| Crate facade | `crates/soko-s3-core/src/lib.rs` | IMPLEMENTED | `protocol_invariants.rs`, `sigv4_and_xml.rs` |
 
 ---
 
 ## Completion Criteria
-- [ ] All 8 modules implemented under 1000 lines each with `#![forbid(unsafe_code)]`.
-- [ ] Zero async runtime dependencies in `crates/soko-s3-core`.
-- [ ] All Lean boundary invariants and `DESIGN-003`, `DESIGN-004`, `DESIGN-005` contracts tested and passing.
-- [ ] `cargo nextest run -p soko-s3-core` and `cargo clippy -p soko-s3-core --all-targets -- -D warnings` pass.
-- [ ] Progress log updated.
+- [x] All 8 modules implemented under 1000 lines each with `#![forbid(unsafe_code)]`.
+- [x] Zero async runtime dependencies in `crates/soko-s3-core`.
+- [x] All Lean boundary invariants and `DESIGN-003`, `DESIGN-004`, `DESIGN-005` contracts tested and passing.
+- [x] `cargo nextest run -p soko-s3-core` and `cargo clippy -p soko-s3-core --all-targets -- -D warnings` pass.
+- [x] Progress log updated.
 
 ---
 
@@ -318,6 +318,24 @@ All Cargo/`mise` commands for this plan MUST set:
 **Blockers**: XML 1.0 cannot represent all control characters permitted by the ObjectKey contract. XML 1.1 or URL encoding requires an explicit interoperable design decision; current serializers can emit invalid XML for such keys.
 **Notes**: Package nextest passed 24 tests, clippy and formatting checks passed on this partial tree. Inclusive full-u64 range length requires an API decision: current checked length returns Option<u64>, while the plan describes u64. Neither check resolves the XML contradiction.
 
+### Session: 2026-12-02 (round 2 amendment)
+**Tasks Completed**: XML 1.0 key and list query validation, fallible data encoders, sanitized error encoding, strict XML decoding and checked range boundary regression coverage. Package nextest passed 29 tests; package clippy and formatting checks passed.
+**Tasks In Progress**: Confirm all specifically enumerated SigV4 and Lean boundary test cases in the plan are covered; formal reviews and downstream integration remain separate workflow steps.
+**Notes**: The earlier XML and range contract blockers were resolved by the round 2 amendment. Evidence is under `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-s3-core/`.
+
+### Session: 2026-12-02 (coverage continuation)
+**Tasks Completed**: Added AWS-published canonical request and string-to-sign assertions, presigned and header clock boundaries, range property and conditional edge cases, and invalid XML tests for every parser. Package nextest passed 33 tests; Clippy and formatting passed.
+**Tasks In Progress**: Independently sourced AWS UTF-8 path and session-token vectors remain to be confirmed; the invariant-test completion criterion remains open.
+**Notes**: Initial new-test compilation and Clippy failures were corrected; complete logs are preserved in the plan-local evidence directory.
+
+### Session: 2026-12-02 (AWS fixture completion)
+**Tasks Completed**: Added independently published AWS UTF-8 path and session-token canonical request, string-to-sign and signature fixtures. Package nextest passed 34 tests; Clippy and formatting passed.
+**Notes**: Implementation is ready for independent review; formal review and downstream integration are pending.
+
+### Session: 2026-12-02 (adversarial review repairs)
+**Tasks Completed**: Bounded XML nesting, classified transient S3 codes and HTTP 408 for retries, and corrected case-insensitive virtual-host domain matching. Added focused regression tests; package nextest passed 40 tests, and Clippy and formatting passed.
+**Notes**: Independent re-review of the repairs remains pending. Logs are in `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-s3-core/`.
+
 ## Related Plans
-- **Depends On**: `impl-plans/active/phase1-workspace-foundation.md`
-- **Next**: `impl-plans/active/phase1-server.md`, `impl-plans/active/phase1-client.md`
+- **Depends On**: `impl-plans/completed/phase1-workspace-foundation.md`
+- **Next**: `impl-plans/completed/phase1-server.md`, `impl-plans/completed/phase1-client.md`

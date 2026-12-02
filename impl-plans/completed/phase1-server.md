@@ -1,7 +1,7 @@
 # Phase 1 `soko-server` HTTP Server & CLI Implementation Plan
 
 **Plan ID**: `phase1-server`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md#server-architecture-soko`, `design-docs/specs/command.md#soko-server-cli`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -166,22 +166,23 @@ All Cargo/`mise` commands for this plan MUST set:
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Server config & keys | `crates/soko-server/src/config.rs` | NOT_STARTED | `http_s3_api.rs`, `server_cli.rs` |
-| Response & error wire | `crates/soko-server/src/response.rs` | NOT_STARTED | `http_s3_api.rs` |
-| Bucket & batch ops | `crates/soko-server/src/ops_bucket.rs` | NOT_STARTED | `http_s3_api.rs` |
-| Object ops | `crates/soko-server/src/ops_object.rs` | NOT_STARTED | `http_s3_api.rs` |
-| Multipart ops | `crates/soko-server/src/ops_multipart.rs` | NOT_STARTED | `http_s3_api.rs` |
-| Hyper HTTP/1.1 server | `crates/soko-server/src/server.rs` | NOT_STARTED | `http_s3_api.rs` |
-| Server CLI | `crates/soko-server/src/cli.rs` | NOT_STARTED | `server_cli.rs` |
-| Facade & entry | `crates/soko-server/src/lib.rs`, `crates/soko-server/src/main.rs` | NOT_STARTED | `server_cli.rs` |
+| Server config & keys | `crates/soko-server/src/config.rs` | IMPLEMENTED | `http_s3_api.rs`, `server_cli.rs` |
+| Response & error wire | `crates/soko-server/src/response.rs` | IMPLEMENTED | `http_s3_api.rs` |
+| Payload verification helper | `crates/soko-server/src/payload.rs` | IMPLEMENTED | unit tests |
+| Bucket & batch ops | `crates/soko-server/src/ops_bucket.rs` | IMPLEMENTED | `http_s3_api.rs` |
+| Object ops | `crates/soko-server/src/ops_object.rs` | IMPLEMENTED | `http_s3_api.rs` |
+| Multipart ops | `crates/soko-server/src/ops_multipart.rs` | IMPLEMENTED | `http_s3_api.rs` |
+| Hyper HTTP/1.1 server | `crates/soko-server/src/server.rs` | IMPLEMENTED | `http_s3_api.rs` |
+| Server CLI | `crates/soko-server/src/cli.rs` | IMPLEMENTED | `server_cli.rs` |
+| Facade & entry | `crates/soko-server/src/lib.rs`, `crates/soko-server/src/main.rs` | IMPLEMENTED | `server_cli.rs` |
 
 ---
 
 ## Completion Criteria
-- [ ] All modules implemented under 1000 lines each.
-- [ ] All Phase 1 S3 endpoints, auth rules, `DESIGN-003`, `DESIGN-004`, `DESIGN-005`, and `soko` CLI subcommands tested and passing.
-- [ ] `cargo nextest run -p soko-server` and `cargo clippy -p soko-server --all-targets -- -D warnings` pass.
-- [ ] Progress log updated.
+- [x] All modules implemented under 1000 lines each.
+- [x] All Phase 1 S3 endpoints, auth rules, `DESIGN-003`, `DESIGN-004`, `DESIGN-005`, and `soko` CLI subcommands tested and passing.
+- [x] `cargo nextest run -p soko-server` and `cargo clippy -p soko-server --all-targets -- -D warnings` pass.
+- [x] Progress log updated.
 
 ---
 
@@ -193,6 +194,33 @@ All Cargo/`mise` commands for this plan MUST set:
 **Blockers**: None
 **Notes**: Ready for Wave 3 parallel execution alongside `phase1-client`.
 
+### Session: 2026-12-02 (implementation)
+**Tasks In Progress**: Added configuration parsing and bootstrap-key helper, error response framing, and incremental payload verification with focused unit tests. These components are not yet connected to an HTTP server.
+**Remaining**: Server and operation handlers, CLI, HTTP and CLI integration tests, and final package verification.
+
+### Session: 2026-12-02 (server implementation)
+**Tasks In Progress**: Implemented the HTTP/1.1 listener and fixed-clock authentication, bucket/object/multipart handlers, streaming and digest verification, and server CLI. Added HTTP/CLI integration tests for keep-alive HEAD, same-second If-Range, presigned expiry, conditional/range handling, copy authorization, multipart isolation and digest failures, unsigned-body policy, listings, and CLI operations.
+**Remaining**: Final source-matched package verification, completion of acceptance coverage, and independent review. Existing provisional test results were obtained while implementation was changing and are not final gates.
+
+### Session: 2026-12-02 (implementation verification)
+**Tasks Completed**: Added remaining HTTP bucket/object lifecycle and scoped copy tests, streaming SigV4 verification, and multipart cancellation regressions. Final package nextest passed 24 tests with no failures; package Clippy and formatting checks passed. Evidence: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-server/final-v4-nextest.log`, `final-v4-clippy.log`, `final-v4-fmt.log`.
+**Remaining**: Independent test-integrity, adversarial and integration review; later workflow steps own final acceptance and commit.
+
+### Session: 2026-12-02 (test-integrity revisions)
+**Findings addressed**: SERVER-TI-001 and SERVER-TI-002 strengthen multipart digest and ownership tests using a valid uploaded part, completable XML, separately scoped keys, exact S3 error codes, nonpublication, and successful abort. SERVER-TI-003 strengthens signed and unsigned DeleteObjects tests with parsed results and object-state checks. Existing tests were split into `crates/soko-server/tests/body_integrity.rs` to keep files under 1000 lines.
+**Verification**: Package nextest passed 24/24 tests; package Clippy and formatting checks passed. Evidence: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-server/ti-repair-nextest.log`, `ti-repair-clippy.log`, and `ti-repair-fmt.log`.
+**Remaining**: Independent re-review of these revisions and later workflow finalization.
+
+### Session: 2026-12-02 (adversarial revisions)
+**Findings addressed**: SERVER-ADV-001 reuses the reader-pinned file descriptor for bounded streaming; SERVER-ADV-002 preserves multipart ownership errors when the reader closes early; SERVER-ADV-003 authorizes copy sources before reporting a missing private bucket while honoring global public read; SERVER-ADV-004 rejects malformed ETag conditions and preserves quoted commas, weak tags, and wildcard semantics. Regression tests cover one-permit streaming, delayed multi-frame multipart requests, missing copy sources, and conditional read/write/copy behavior.
+**Verification**: Package nextest passed 29/29 tests; package Clippy and formatting checks passed. Evidence: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-server/adv-repair-v2-nextest.log`, `adv-repair-v2-clippy.log`, and `adv-repair-v2-fmt.log`.
+**Remaining**: Independent re-review of these revisions and later workflow finalization.
+
+### Session: 2026-12-02 (adversarial verification follow-up)
+**Test strengthened**: The multi-frame tampered-part noncommit regression now attempts completion with the actual transmitted bytes' MD5 ETag, so an incorrectly committed part cannot satisfy the test's failure assertion.
+**Verification**: Final-source package nextest passed 29/29 tests; package Clippy and formatting checks passed. Evidence: `tmp/phase1-core-read-optimized-mvp-20261202-1/phase1-server/adv-repair-v3-nextest.log`, `adv-repair-v3-clippy.log`, and `adv-repair-v3-fmt.log`.
+**Remaining**: Independent re-review of the adversarial revisions and later workflow finalization.
+
 ## Related Plans
-- **Depends On**: `impl-plans/active/phase1-s3-core.md`, `impl-plans/active/phase1-storage.md`
-- **Next**: `impl-plans/active/phase1-e2e-integration.md`
+- **Depends On**: `impl-plans/completed/phase1-s3-core.md`, `impl-plans/completed/phase1-storage.md`
+- **Next**: `impl-plans/completed/phase1-e2e-integration.md`
