@@ -19,22 +19,23 @@ This document defines the system architecture for `soko`, a self-hosted, single-
 
 ## Workspace Structure
 
-The repository is planned as a Cargo workspace separating protocol logic, server, and client cleanly:
+The repository is structured as a **pure virtual Cargo workspace** (removing the placeholder root `src/lib.rs` and `src/main.rs`) with `resolver = "3"`, shared `[workspace.package]` metadata (Rust edition 2024), and shared `[workspace.dependencies]`:
 
 ```text
 soko/
-├── Cargo.toml                  # Workspace root
+├── Cargo.toml                  # Virtual workspace root (members = ["crates/*"])
+├── mise.toml                   # Workspace tasks (build/test/clippy/fmt/verify:lean)
 ├── crates/
 │   ├── soko-s3-core/           # Sans I/O S3 protocol, SigV4, Range parser, XML codecs
-│   ├── soko-storage/           # Metadata engine (redb + DashMap), immutable & packed storage, FD cache
-│   ├── soko-server/            # Hyper/Tokio S3 HTTP server, zero-copy read path, soko binary
-│   └── soko-client/            # Async S3 SDK (library) + soko-client CLI binary
+│   ├── soko-storage/           # Metadata engine (redb + DashMap), immutable & packed storage, FD seam
+│   ├── soko-server/            # Hyper/Tokio S3 HTTP server, soko binary (bin: soko)
+│   └── soko-client/            # Async S3 SDK (lib: soko_client) + CLI binary (bin: soko-client)
 ├── design-docs/                # Architecture, CLI, notes, references, user-qa
 ├── impl-plans/                 # Implementation plans
 └── verification/               # Lean 4 formal specifications and proofs
 ```
 
-Sharing `soko-s3-core` guarantees identical SigV4 canonicalization, RFC 9110 `Range` semantics, ETag formatting, and bucket/key validation across both server and client.
+Using a virtual workspace avoids binary-name collisions on `soko`, ensures root Cargo commands (`cargo build`, `cargo nextest run`, `cargo clippy --all-targets`, `cargo fmt`) cover all four crates by default, and aligns `mise.toml` (`[tasks.run]` targets `cargo run --bin soko`). Sharing `soko-s3-core` guarantees identical SigV4 canonicalization, RFC 9110 `Range` semantics, ETag formatting, and bucket/key validation across both server and client.
 
 ---
 
@@ -80,47 +81,54 @@ Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
    - Adopting Sans I/O in `soko-s3-core` does **not** mean synchronous-only execution. `soko-s3-core` contains pure, non-blocking, zero-I/O domain parsers (SigV4, `Range`, conditionals, bucket/key routing, S3 XML) and state/decision functions, while **both `soko-server` and `soko-client` are first-class `async` (Tokio + Hyper)** wrappers around it.
    - **Server decision boundary**: `Hyper` parses HTTP wire framing -> `soko-s3-core::verify_and_decide(head, key_lookup, meta_snapshot, now)` runs synchronously in nanoseconds with zero I/O -> returns a pure `ServerAction`:
      - Read actions (`SendSlice { offset, len, headers }`) are bound to the **exact `PinnedObject` lease** used to compute their headers and byte range.
-     - Write actions (`StreamPut { payload_verify: ExactSha256 | StreamingSigV4 | UnsignedPayload, ... }`) carry the required payload verification mode into the async shell. The shell **must** verify the declared SHA-256 digest or streaming SigV4 chunk signature chain before publishing an object or recording a multipart part (`UNSIGNED-PAYLOAD` is accepted only over TLS or when `--allow-unsigned-payload` is explicitly enabled). Conditional mutations (`PUT`/`DELETE` with `If-Match`/`If-None-Match`) recheck the current generation/precondition under the serialized publication lock.
+     - Write actions (`StreamPut { payload_verify: ExactSha256 | StreamingSigV4 | UnsignedPayload, ... }`) carry the required payload verification mode into the async shell. The shell **must** verify the declared SHA-256 digest or streaming SigV4 chunk signature chain before publishing an object or recording a multipart part. For bodyless requests (`GET`/`HEAD`/`DELETE` without body, including presigned `GET`/`HEAD` where AWS SigV4 always signs `UNSIGNED-PAYLOAD`), `UNSIGNED-PAYLOAD` and empty SHA-256 are always accepted; for body-carrying requests (`PUT`, `UploadPart`, `DeleteObjects`, `CompleteMultipartUpload`, including presigned `PUT`), `UNSIGNED-PAYLOAD` is accepted only over TLS or when `--allow-unsigned-payload` is explicitly enabled. Conditional mutations (`PUT`/`DELETE` with `If-Match`/`If-None-Match`) recheck the current generation/precondition under the serialized publication lock.
      - Multi-GB payloads stream directly between socket and disk in the async I/O shell without entering `soko-s3-core`.
    - **Client async boundary**: `soko-client` exposes idiomatic `async fn` APIs (`get_range().await`, `download_file().await`, `upload_file().await`, `AsyncObjectReader`) on Tokio + Hyper via a pluggable `AsyncTransport` trait (users targeting alternative async runtimes can use `soko-s3-core` directly or supply transport/timer/spawner adapters).
 
 2. **HTTP, S3 API, and Coarse Capability Auth Layer (`soko-server` + `soko-s3-core`)**
    - Built on `hyper` + `tokio` with HTTP/1.1 Keep-Alive enabled by default and configurable connection/concurrency limits.
-   - Supported S3 operations:
-     - Bucket: `HeadBucket`, `CreateBucket`, `DeleteBucket`, `ListBuckets`, `ListObjectsV2` (simple prefix/delimiter scan; search optimization is intentionally out of scope).
-     - Object Read: `GetObject` (full and single-range `Range: bytes=...`), `HeadObject`, conditional headers (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`).
-     - Object Write: `PutObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`, Multipart Upload (`CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`).
+   - **Routing (`PathStyle` vs `VirtualHost`)**: Optional configured `virtual_host_domains` (`--domain <host>`, empty by default). When the request `Host` (stripping optional `:port`) matches `<bucket>.<domain>` for a valid bucket label, route as virtual-host style (`bucket`, percent-decoded key without leading `/`); otherwise route as path-style (`/` -> `ListBuckets`, `/<bucket>` -> bucket ops, `/<bucket>/<key>` -> object ops). SigV4 canonical URI verification binds to the exact raw request target path and resolved `(bucket, key)` without path-normalization drift.
+   - **Phase 1 S3 HTTP Dispatch Matrix**:
+     - Bucket: `GET /` (`ListBuckets`), `HEAD /<bucket>` (`HeadBucket`), `PUT /<bucket>` (`CreateBucket`), `DELETE /<bucket>` (`DeleteBucket`), `GET /<bucket>?list-type=2` (and `GET /<bucket>` without conflicting subresource -> `ListObjectsV2` with `prefix`, `delimiter`, `max-keys`, `continuation-token`, `start-after`).
+     - Object Read: `GET /<bucket>/<key>` (`GetObject`, full and single-range `Range: bytes=...`), `HEAD /<bucket>/<key>` (`HeadObject`), conditional headers (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`).
+     - Object Write: `PUT /<bucket>/<key>` (`PutObject`; or `CopyObject` when `x-amz-copy-source` is present), `DELETE /<bucket>/<key>` (`DeleteObject`), `POST /<bucket>?delete` (`DeleteObjects` batch XML delete, up to 1000 keys), Multipart Upload (`POST /<bucket>/<key>?uploads` `CreateMultipartUpload`, `PUT /<bucket>/<key>?partNumber=<n>&uploadId=<id>` `UploadPart`, `POST /<bucket>/<key>?uploadId=<id>` `CompleteMultipartUpload`, `DELETE /<bucket>/<key>?uploadId=<id>` `AbortMultipartUpload`).
+   - **ETag & Error Wire Contract**:
+     - Single-part `PutObject` ETag: quoted lowercase hex MD5 (`"<32-hex>"`). Multipart `CompleteMultipartUpload` ETag: `"<md5-of-raw-part-md5-bytes>-<part-count>"`. Both are treated as strong ETags.
+     - For responses that permit a message body (non-`HEAD` requests), S3 errors return standard XML `<Error><Code>...</Code><Message>...</Message><Resource>...</Resource><RequestId>...</RequestId></Error>` with `x-amz-request-id`.
+     - For all `HEAD` requests (`HeadObject`, `HeadBucket`), responses carry **zero wire body bytes** on both success and error outcomes (RFC 9110 §9.3.2), returning the appropriate HTTP status (`200`, `304`, `400`, `403`, `404`, `412`, `500`, etc.) and headers (`x-amz-request-id`, and `ETag`/`Last-Modified` on `200`/`304`) so HTTP/1.1 Keep-Alive framing is never corrupted.
    - **Authentication & Coarse Authorization (No AWS IAM, No Per-File Authz)**:
-     - AWS Signature Version 4 (Authorization header and presigned query URLs) detects forged or tampered requests using constant-time HMAC verification, clock-skew checks, and body digest/streaming verification.
-     - Static access keys are loaded at startup into an in-memory `HashMap<AccessKeyId, KeyEntry>` containing `(secret_key, caps: Capabilities, buckets: BucketScope)`.
-     - Authorization is a single O(1) bitmask check in RAM (`READ | WRITE | DELETE | LIST | ADMIN`, plus optional coarse bucket allowlist). No AWS IAM policy engine, no ARN evaluation, and no per-file/per-object ACLs.
+     - AWS Signature Version 4 (`Authorization` header and presigned query URLs) detects forged or tampered requests using constant-time HMAC verification, distinct header vs query time validation, and body digest/streaming verification:
+       - **Header-auth time validation**: requires `|now - X-Amz-Date| <= 15 minutes` (`±900s` clock-skew tolerance); rejects outside that window with `403 RequestTimeTooSkewed`.
+       - **Presigned query-auth lifetime validation**: validates signed `X-Amz-Date` (`t_signed`) and signed `X-Amz-Expires` (`expires` integer seconds) with `1 <= expires <= 604800` (7-day AWS SigV4 max; out-of-range or malformed values fail with `403 AuthorizationQueryParametersError`). Rejects future-dated URLs when `t_signed > now + 900s` (`403 RequestTimeTooSkewed`) and rejects expired URLs when `now > t_signed + expires` (`403 AccessDenied`, request expired). Valid presigned URLs remain accepted across `[t_signed - 900s, t_signed + expires]` (allowing 15 minutes of future clock skew and the full signed lifetime, not capped to 15 minutes).
+     - Static access keys are loaded at startup into an in-memory `HashMap<AccessKeyId, KeyEntry>` containing `(secret_key, caps: Capabilities, buckets: BucketScope)`. Startup with zero keys fails closed (`403 AccessDenied` for all non-public ops).
+     - Authorization is a single O(1) bitmask check in RAM (`READ | WRITE | DELETE | LIST | ADMIN`, plus optional coarse bucket allowlist). `DeleteObjects` maps to `DELETE` on the target bucket; `ListBuckets` requires `LIST` and filters returned buckets by `BucketScope::AllowList` when scoped. No AWS IAM policy engine, no ARN evaluation, and no per-file/per-object ACLs.
      - **`CopyObject` dual-bucket check**: independently requires source `READ` + source bucket scope (or `src_public_read`) AND authenticated destination `WRITE` + destination bucket scope.
      - Optional `--public-read` (or per-bucket `public_read`) allows unauthenticated `READ` (`GET`/`HEAD`/`HeadBucket`) for self-hosted static media.
-   - Single-range `Range` requests return `206 Partial Content` with exact `Content-Range: bytes start-end/total`, `Content-Length`, `Accept-Ranges: bytes`, and `ETag`. Out-of-bounds or invalid ranges return `416 Range Not Satisfiable` with `Content-Range: bytes */total`. Multi-range requests are ignored in Phase 1 and return `200` full content.
+   - Single-range `Range` requests return `206 Partial Content` with exact `Content-Range: bytes start-end/total`, `Content-Length`, `Accept-Ranges: bytes`, and `ETag`. Out-of-bounds or unsatisfiable ranges return `416 Range Not Satisfiable` with `Content-Range: bytes */total`. Malformed `Range` syntax, unsupported units, and multi-range requests are ignored in Phase 1 and return `200` full content.
 
-2. **Metadata Engine (`soko-storage`)**
+3. **Metadata Engine (`soko-storage`)**
    - Persistent store: `redb` (`storage/metadata.db`) providing ACID transactions without external database daemons.
    - In-memory index: loaded at startup into a concurrent map (`DashMap<(Bucket, Key), Arc<ObjectMeta>>`), eliminating disk or DB queries on every `GET`/`HEAD`.
    - `ObjectMeta` contains: `location` (immutable blob ID or packed segment `(segment_id, offset, length)`), `size`, `etag`, `last_modified`, `content_type`, `generation` (monotonic version for safe concurrent reads during overwrite/GC), and optional user metadata headers.
    - Because `ListObjectsV2` is not read-hot-path critical, prefix listing can scan `redb`'s B-tree range directly rather than maintaining a secondary sorted in-memory index.
 
-3. **Read Engine & Caching Hierarchy (`PlatformIo`)**
+4. **Read Engine & Caching Hierarchy (`PlatformIo`)**
    - **First-Class Host Targets**: Both **macOS (Darwin/APFS)** and **Linux (ext4/XFS/btrfs/NVMe)** are first-class host platforms with OS-specific disk/I/O optimizations (`PlatformIo`).
-   - **L1 (Application Memory)**: Metadata index (`ObjectMeta`), immutable-keyed FD LRU cache (`moka`), and an optional bounded tail-slice cache (disabled by default; opt-in for repeated Parquet footer reads).
+   - **L1 (Application Memory)**: Metadata index (`ObjectMeta`), immutable-keyed FD LRU cache (`moka`, Phase 2 behind Phase 1 `FdProvider` seam), and an optional bounded tail-slice cache (disabled by default; opt-in for repeated Parquet footer reads).
    - **L2 (OS Page Cache / macOS Unified Buffer Cache)**: Primary cache for object bytes. `soko` avoids duplicating object payloads in a large custom user-space cache to prevent double-caching memory pressure.
    - **L3 (Local Filesystem / NVMe)**: Immutable object files and packed segment files.
    - **Transfer & Disk Optimization Path**:
-     - Portable baseline: `pread`/`preadv` via `rustix` (positioned read without mutating file offset, safe for concurrent reads on a shared cached FD) into pooled buffers streamed to Hyper.
+     - Portable baseline (Phase 1): `pread`/`preadv` via `rustix` (positioned read without mutating file offset, safe for concurrent reads on a shared FD) into bounded pooled buffers streamed to Hyper, with single-block `Bytes` fast path (`<= inline_read_threshold`).
      - Zero-copy path (Phase 2, plain HTTP/1.1): Linux `sendfile()` (+ `TCP_CORK`/`MSG_MORE`, optional `kTLS`) and macOS BSD `sendfile()` with `sf_hdtr` (header + payload in one syscall). The raw `sendfile` path takes exclusive ownership of the HTTP/1.1 connection framing and closes on mid-body error; user-space TLS (`rustls`) and HTTP/2 always use Hyper-managed `pread` streaming.
      - OS-specific disk hints: Linux `posix_fadvise`, `O_NOATIME`, `fallocate`, `copy_file_range`/`FICLONE`, `fdatasync`; macOS `F_RDAHEAD`, `F_RDADVISE`, `F_NOCACHE` (compaction/GC), `F_PREALLOCATE`, APFS `clonefile(2)`, `F_FULLFSYNC`/`F_BARRIERFSYNC`.
      - `io_uring` (Phase 3, Linux): Deferred until NVMe benchmarks demonstrate `pread`/`sendfile` syscall saturation.
 
-4. **Hybrid Storage Engine**
-   - **Phase 1 (Baseline)**: Every object is an immutable file under `storage/objects/<h0>/<object-id>` (1-level 256-shard fanout `00..ff` with permanently pinned directory FDs for `*at` syscalls, lowercase hex/ULID safe on case-insensitive APFS), written to `storage/tmp/`, synced via `PlatformIo`, atomically renamed via `renameat`, and published under a serialized `redb` -> `DashMap` lock. Readers acquire a `LocationLease` pin at lookup time (before opening an FD); superseded blobs are unlinked only once unreferenced and all reader leases drop.
+5. **Hybrid Storage Engine**
+   - **Phase 1 (Baseline)**: Every object is an immutable file under `storage/objects/<h0>/<object-id>` (1-level 256-shard fanout `00..ff` with permanently pinned directory FDs for `*at` syscalls, 32-char lowercase hex safe on case-insensitive APFS), written to `storage/tmp/`, synced via `PlatformIo`, atomically renamed via `renameat`, and published under a serialized `redb` -> `DashMap` lock. Readers acquire a `LocationLease` pin at lookup time (before opening an FD); superseded blobs are unlinked only once unreferenced and all reader leases drop. `packed_threshold_bytes` is fixed at `0` in Phase 1 while preserving `ObjectLocation::Packed` as the Phase 2 seam.
    - **Phase 2 (Packed Object Storage)**: Small objects below `packed_threshold_bytes` (default `1 MiB`, benchmark-tunable) are appended and synced to segment files (`storage/segments/seg-000001.dat`) before metadata commit. Metadata stores `(segment_id, offset, length)`. Background compaction writes and syncs replacement segments, relocates unmodified `(generation, location)` entries in a single `redb` batch + `DashMap` update, and retires old segments only after reader leases drain.
    - Detailed design: see [design-storage-engine.md](./design-storage-engine.md).
 
-5. **Derivative / Preview Pipeline (Optional, Non-Mutating)**
+6. **Derivative / Preview Pipeline (Optional, Non-Mutating, Phase 2)**
    - Uploaded originals are never modified in place (preserving strict S3 ETag and byte-for-byte compatibility).
    - Optional background worker or explicit hook can generate read-optimized derived objects stored under a configured derived prefix or bucket:
      - Images (JPEG/PNG/WebP): pre-generated WebP thumbnails (e.g., `256px`, `512px`, `1024px`).
@@ -179,8 +187,12 @@ Critical mathematical and state-transition invariants are specified and machine-
 
 Following the benchmark-first priority order:
 
-1. **Phase 1 (Core Read-Optimized MVP)**: `soko-s3-core` (Sans I/O), `soko-storage` (immutable files + `redb` + RAM index), `soko-server` (`GET`/`HEAD`/`Range GET`/`PUT`/`DELETE`/Multipart/SigV4/Keep-Alive/ETag), and `soko-client` (async SDK + parallel range reader + CLI).
-2. **Phase 2 (Read Acceleration)**: FD LRU cache (`moka`), Linux `sendfile` zero-copy path, optional `soko` derivative worker (WebP thumbnails / linearized PDFs), and Packed Object Storage for small objects with background compaction.
+1. **Phase 1 (Core Read-Optimized MVP)**:
+   - `soko-s3-core` (Sans I/O SigV4 signing & verification, presigned URLs, RFC 9110 Range, conditionals, XML codecs, coarse capability auth, client range planning/coalescing).
+   - `soko-storage` (immutable blob files with 258 pinned DirFDs, `redb` + `DashMap` serialized publication, reader-pinned `LocationLease`, `FdPermit` admission control with `FdProvider` seam, `PlatformIo` portable `pread` + OS durability baseline; `packed_threshold_bytes = 0` with `ObjectLocation::Packed` seam preserved).
+   - `soko-server` (Hyper/Tokio HTTP/1.1 Keep-Alive S3 server implementing all Phase 1 bucket/object/multipart/copy/batch-delete endpoints, SigV4 + presigned URLs, Range GET `206`/`416`, conditionals `304`/`412`, ETag, and `soko` CLI; built-in `rustls` TLS and `sendfile` zero-copy are deferred to Phase 2).
+   - `soko-client` (async Tokio/Hyper SDK with pluggable `AsyncTransport`, capability guardrails + `ReadOnlyClient`, ETag-pinned parallel range downloader, `AsyncObjectReader`, opt-in `CachedClient`, multipart uploader, and `soko-client` CLI).
+2. **Phase 2 (Read Acceleration)**: FD LRU cache (`moka` behind `FdProvider`), Linux & macOS `sendfile` zero-copy path, optional built-in `rustls` TLS, optional `soko` derivative worker (WebP thumbnails / linearized PDFs), and Packed Object Storage (`packed_threshold_bytes > 0`) with background compaction.
 3. **Phase 3 (Extreme NVMe Scaling, Benchmark-Gated)**: `io_uring` batched read path, `posix_fadvise` tuning, and opt-in L1 Parquet footer cache if profiling proves OS Page Cache + `pread`/`sendfile` is not already network-bound.
 
 ---

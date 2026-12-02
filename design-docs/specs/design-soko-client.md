@@ -21,11 +21,12 @@ Detailed design of `soko-s3-core` (Sans I/O protocol core) and `soko-client` (as
 
 ### Responsibilities & Ownership Boundary
 
-`soko-s3-core` has **zero async runtime dependencies** and **never owns streaming I/O bodies**:
+`soko-s3-core` has **zero async runtime dependencies** (`tokio`, `hyper`, and async executors are forbidden in `soko-s3-core/Cargo.toml`) and **never owns streaming I/O bodies**:
 - **Core owns**:
-  - Domain types & validation: `BucketName`, `ObjectKey`, `ByteRange`, `ETag` (opaque validator), `Credentials` (including optional `session_token` for `X-Amz-Security-Token`), `EndpointConfig` (region, endpoint URL, addressing mode `PathStyle | VirtualHost`).
-  - AWS Signature V4: canonical request construction, payload hash modes (`Sha256(bytes)`, `UnsignedPayload`, `StreamingAws4HmacSha256`), header signing, and presigned URL generation using an explicit caller-supplied `Timestamp`.
-  - Runtime-neutral `HttpRequestHead { method, uri, headers }` and `HttpResponseHead { status, headers }` builders/parsers, XML response/error codecs (including embedded `<Error>` parsing on HTTP `200` `CompleteMultipartUpload` responses), and `RetryClass` classification.
+  - Domain types & validation: `BucketName` (S3 DNS-compatible `3..=63` chars), `ObjectKey` (non-empty UTF-8 `<= 1024` bytes), `ByteRange`, `ResolvedRange`, `ETag` (opaque validator with RFC 9110 strong/weak comparison), `Credentials` (including optional `session_token` for `X-Amz-Security-Token`), `EndpointConfig` (region, endpoint URL, addressing mode `PathStyle | VirtualHost`), `Capabilities`, `BucketScope`, and `S3Op`.
+  - AWS Signature V4 (both client signing and server verification): canonical request construction, payload hash modes (`Sha256(bytes)`, `UnsignedPayload`, `StreamingAws4HmacSha256`), header signing/verification, and presigned URL generation/verification using an explicit caller-supplied `Timestamp`.
+  - Server-side pure protocol logic: path-style/virtual-host routing, RFC 9110 `Range` resolution, RFC 9110 conditional evaluation (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`), and coarse capability authorization (`authorize_server`, `authorize_copy`, `check_client_guardrail`).
+  - Runtime-neutral `HttpRequestHead { method, uri, headers }` and `HttpResponseHead { status, headers }` builders/parsers, XML request/response/error codecs (including embedded `<Error>` parsing on HTTP `200` `CompleteMultipartUpload` responses), bodyless `HEAD` error classification strictly from HTTP status and response headers (`x-amz-request-id`, `404` -> `NotFound`/`NoSuchKey`/`NoSuchBucket`, `403` -> `AccessDenied`, `412` -> `PreconditionFailed`, `304` -> `NotModified`, never expecting an XML body on `HEAD`), and `RetryClass` classification.
   - Pure read planning: `plan_range_chunks`, `plan_coalesced_ranges`, `validate_chunk_response`.
 - **Async SDK (`soko-client`) owns**:
   - Streaming bodies, replayable body sources for retries, connection pooling, concurrency scheduling, cancellation, timeouts, backoff budgets, and disk staging.
@@ -34,7 +35,10 @@ Detailed design of `soko-s3-core` (Sans I/O protocol core) and `soko-client` (as
 
 - Preserve exact RFC 3986 S3 path encoding (`/` unencoded, all other non-unreserved bytes percent-encoded), sorted signed query parameters, and exact signed `Host` authority through SDK, reverse proxies, and `soko-server`.
 - Server authorization must verify the signature against the exact `(bucket, key)` resolved by routing (preventing path-normalization mismatch).
-- Support `±15 minute` clock-skew tolerance and verify `soko-s3-core` against official AWS Signature V4 test vectors independently of `soko`-to-`soko` round trips.
+- Separate header-auth and presigned query-auth time validation:
+  - **Header-auth (`Authorization`)**: enforce `±15 minute` (`±900s`) clock-skew tolerance around `now` (`RequestTimeTooSkewed` outside bounds).
+  - **Presigned query-auth (`X-Amz-Date` + `X-Amz-Expires`)**: enforce `1 <= X-Amz-Expires <= 604800` seconds on both signer and verifier, reject future-dated URLs when `t_signed > now + 900s` (`RequestTimeTooSkewed`), and reject expired URLs when `now > t_signed + X-Amz-Expires` (`AccessDenied`).
+- Verify `soko-s3-core` against official AWS Signature V4 test vectors independently of `soko`-to-`soko` round trips.
 
 ### Core API Sketch
 
@@ -60,8 +64,8 @@ impl S3Protocol {
 
 ### Transport, Connection Management, and Capability Guardrails
 
-- Default transport: `hyper` + `hyper-util` (HTTP/1.1 Keep-Alive + HTTP/2 pooling) + optional `rustls`.
-- Pluggable `AsyncTransport` trait for custom proxies, alternative async runtimes, or deterministic mock tests.
+- Default transport: `hyper` + `hyper-util` (HTTP/1.1 Keep-Alive pooling in Phase 1; HTTP/2 and `rustls` TLS optional/Phase 2 behind `AsyncTransport`).
+- Pluggable `AsyncTransport` trait for custom proxies, alternative async runtimes, TLS transports, or deterministic mock tests.
 - Connection pool sized to match read concurrency (`max_idle_per_host >= concurrency`).
 - **SDK Builder Capability Guardrails**:
   - `SokoClientBuilder` accepts a coarse `Capabilities` bitmask (`READ | WRITE | DELETE | LIST | ADMIN`, plus convenience `.read_only()`).
@@ -99,7 +103,8 @@ impl S3Protocol {
    - `prefetch_tail(bytes)`: fetches and caches trailing bytes pinned to the session's `ETag`.
 
 4. **Conditional ETag Cache (`CachedClient` wrapper, opt-in)**
-   - Cache key includes `(endpoint, auth_scope, bucket, key, range)` so credentials/endpoints never cross-contaminate cached data.
+   - Cache key is the SHA-256 digest of `(endpoint, auth_scope, bucket, key, range)` so credentials/endpoints never cross-contaminate cached data.
+   - Persists metadata (`ETag`, `Content-Type`, `Last-Modified`, `size`) and payload bytes under `--cache-dir` using atomic sibling temp-file + rename writes.
    - Sends `If-None-Match: <etag>`; on `304 Not Modified`, serves from local cache with zero payload transfer.
 
 5. **Write & Multipart Upload Support**

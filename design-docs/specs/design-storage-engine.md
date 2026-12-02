@@ -24,7 +24,7 @@ Detailed design of `soko-storage`: metadata persistence, generation-ordered RAM 
     └── seg-00000002.dat
 ```
 
-Using a fixed 1-level 256-shard directory fanout (`00`..`ff`) rather than 2-level (`65,536` dirs) allows `soko-storage` to pre-create and **permanently pin all 258 directory FDs** (`256` shard dirs + `tmp/` + `segments/`) at startup without threatening `RLIMIT_NOFILE`. All file opens, atomic renames, and unlinks use POSIX `*at` syscalls (`openat`, `renameat`, `unlinkat` via `rustix`) on both Linux and macOS, eliminating repeated kernel path-traversal overhead.
+Using a fixed 1-level 256-shard directory fanout (`00`..`ff`) rather than 2-level (`65,536` dirs) allows `soko-storage` to pre-create and **permanently pin all 258 directory FDs** (`256` shard dirs + `tmp/` + `segments/`) at startup without threatening `RLIMIT_NOFILE`. Whenever startup creates any directory in this hierarchy (`<data-dir>/`, `tmp/`, `objects/`, `objects/00..ff/`, `segments/`), it durably syncs the newly created directory entries and their parent directories (`fsync` on Linux; `F_FULLFSYNC` in `strict` / `F_BARRIERFSYNC` in `barrier` on macOS; skipped in `relaxed`) before acknowledging any write that depends on those paths. Each immutable `ObjectLocation::Blob { blob_id: [u8; 16] }` is encoded as 32 lowercase hex characters (`<h0><rest>`), stored at `objects/<h0>/<32-hex>` where `<h0>` is `blob_id[0]` in 2-char lowercase hex (bijective and safe on case-insensitive APFS). All file opens, atomic renames, and unlinks use POSIX `*at` syscalls (`openat`, `renameat`, `unlinkat` via `rustix`) on both Linux and macOS, eliminating repeated kernel path-traversal overhead.
 
 ---
 
@@ -68,6 +68,12 @@ pub enum ObjectLocation {
   4. Immediately update `DashMap` while still holding the publication lock (rejecting any stale `generation <= existing.generation` defensively).
   5. Release the lock and **only then** acknowledge HTTP success to the client.
   - Because `redb` commit and `DashMap` publication occur under the same serialized writer lock, two concurrent writers to the same key can never publish out of order, and `LIST` (which scans `redb`) will not observe an acknowledged write that `GET`/`HEAD` misses.
+- **Bucket, Object, and Listing Semantics**:
+  - `create_bucket`: inserts into `buckets`; fails with `BucketAlreadyOwnedByYou` (`409`) if the bucket already exists.
+  - `delete_bucket`: fails with `NoSuchBucket` (`404`) if absent or `BucketNotEmpty` (`409`) if any object or active multipart upload exists in the bucket.
+  - `put_object` / `get_pinned` / `delete_object`: fails with `NoSuchBucket` (`404`) if the bucket does not exist. `delete_object` on a missing key in an existing bucket succeeds idempotently (`204`) unless a conditional precondition (such as `If-Match`) fails (`412`).
+  - `list_objects_v2`: scans `redb`'s `objects` B-tree range for the target bucket, supporting `prefix`, `delimiter` (emitting deduplicated `CommonPrefixes`), `start_after`, `continuation_token` (opaque last-returned key/prefix), and `max_keys` (default `1000`, capped at `1000`).
+  - `redb` opens `metadata.db` with an exclusive database lock; offline CLI maintenance commands (`soko bucket`, `soko gc`, `soko verify`) report a clear lock error if `soko serve` is running against the same `--data-dir`.
 
 ---
 
@@ -81,10 +87,10 @@ To prevent a GC/compaction race between `DashMap` lookup and file `open()` (wher
   - The `LocationLease` stays alive until the full HTTP response transfer finishes (or is dropped on cancellation).
 - **Safe Reclamation**:
   - A superseded blob or compacted segment is eligible for `unlink()` only when: (a) no committed `redb` or `DashMap` entry references it, AND (b) its active `LocationLease` count is `0`.
-- **FD LRU Cache (`moka`) & Runtime FD Admission Control**:
-  - Keyed strictly by immutable `FileKey` (`Blob(blob_id)` or `Segment(segment_id)`), never by mutable `(bucket, key)`.
+- **FD Admission Control & Phase 2 FD LRU Cache Seam (`FdProvider`)**:
+  - Descriptors are addressed strictly by immutable `FileKey` (`Blob(blob_id)` or `Segment(segment_id)`), never by mutable `(bucket, key)`.
   - Total FD budget is enforced against the effective soft `RLIMIT_NOFILE`: `pinned_dir_fds (258) + fd_cache_size + max_concurrent_reads + reserve <= RLIMIT_NOFILE`, where `reserve` covers listening/client sockets, `redb` handles, in-flight staging/multipart/compaction FDs, and transient cache-miss opens.
-  - Runtime admission control acquires an `FdPermit` semaphore before opening uncached/evicted descriptors and holds the permit until actual `close()`. At startup, if the requested `--fd-cache-size` exceeds `RLIMIT_NOFILE - (258 + max_concurrent_reads + reserve)`, `soko` clamps `fd_cache_size` with a warning (or fails fast if `RLIMIT_NOFILE` is below the minimum viable floor).
+  - Runtime admission control acquires an `FdPermit` semaphore before opening uncached/evicted descriptors and holds the permit until actual `close()`. In Phase 1, `FdProvider` opens immutable blobs on demand via `openat(shard_dir_fd, name)` under `FdPermit` admission control (with `fd_cache_size` clamped to `0` or budgeted as a clean seam for Phase 2's `moka` FD LRU cache). At startup, if the requested `--fd-cache-size` exceeds `RLIMIT_NOFILE - (258 + max_concurrent_reads + reserve)`, `soko` clamps `fd_cache_size` with a warning (or fails fast if `RLIMIT_NOFILE` is below the minimum viable floor).
   - All reads use positioned `pread` / `sendfile` with explicit offsets, never mutating kernel file offsets.
 - **Bounded Buffer Pool & Single-Block `Bytes` Fast Path**:
   - On `pread` / TLS paths, `soko-storage` maintains a bounded pool of reusable `BytesMut` buffers (default `64 KiB`–`256 KiB`). Outstanding buffer permits are held until Hyper drops the transmitted `Bytes` frame, bounding RAM even under slow clients or request cancellation.
@@ -110,17 +116,20 @@ To prevent a GC/compaction race between `DashMap` lookup and file `open()` (wher
 
 | Mode | Linux Behavior | macOS (Darwin/APFS) Behavior | Crash Durability |
 |------|----------------|------------------------------|------------------|
-| `strict` (default) | `fdatasync` file -> `renameat` -> `fsync(shard_dir_fd)` -> `redb` commit | `F_FULLFSYNC` file -> `renameat` -> `F_FULLFSYNC(shard_dir_fd)` -> `redb` commit | Durable across power loss; zero acknowledged-write loss |
-| `barrier` | `fdatasync` file -> `renameat` -> `fsync(shard_dir_fd)` -> `redb` commit | `F_BARRIERFSYNC` file -> `renameat` -> `F_BARRIERFSYNC(shard_dir_fd)` -> `redb` commit | Ordered crash consistency on APFS (rename ordered before `redb` commit); small volatile cache window on sudden power cut |
+| `strict` (default) | `fdatasync` file -> `renameat` (if applicable) -> `fsync(parent_dir_fd)` (`shard_dir_fd` / `tmp_dir_fd` / `segments_dir_fd`) -> `redb` commit | `F_FULLFSYNC` file -> `renameat` (if applicable) -> `F_FULLFSYNC(parent_dir_fd)` -> `redb` commit | Durable across power loss; zero acknowledged-write loss |
+| `barrier` | `fdatasync` file -> `renameat` (if applicable) -> `fsync(parent_dir_fd)` -> `redb` commit | `F_BARRIERFSYNC` file -> `renameat` (if applicable) -> `F_BARRIERFSYNC(parent_dir_fd)` -> `redb` commit | Ordered crash consistency on APFS (pathname entry ordered before `redb` commit); small volatile cache window on sudden power cut |
 | `relaxed` | Page cache write; relies on `redb` commit sync only | Page cache write; relies on `redb` commit sync only | Explicit acknowledged-write loss window on sudden power loss; suitable for non-critical caches |
 
 ### Crash Recovery at Startup
 
-1. Remove files in `tmp/` not referenced by an `Active` or `Completing` multipart upload in `redb`.
-2. Drain `gc_queue` for locations unreferenced by any live `objects` entry.
-3. **Orphan Blob Sweep**: `soko gc` (and optional startup scan) compares `objects/` against live `redb` `objects` entries and removes blobs left behind by a crash between `renameat` and `redb` commit.
-4. **Missing Committed Blob Detection**: If a committed `redb` `ObjectMeta` references a blob missing on disk, `soko verify` reports corruption and live `GET` returns `500 InternalError` with a corruption alert (never silently returning `404 NoSuchKey`).
-5. **Packed Segment Verification**:
+Executed strictly before accepting requests or running cleanup sweeps:
+
+1. **Resolve Interrupted `Completing` Multipart Uploads**: Scan `redb`'s `multipart` table and transition any persisted `Completing` record back to `Active` in a `redb` transaction with all of its recorded parts intact (a crash after persisting `Completing` and before the atomic `ObjectMeta` + `Completed` commit means the final object was never committed; returning to `Active` allows clients to retry `CompleteMultipartUpload` or call `AbortMultipartUpload`). Committed `Completed` records remain authoritative and continue to return their committed `ETag` idempotently.
+2. **Sweep Unreferenced `tmp/` Files**: Remove files in `tmp/` not referenced by an `Active` multipart upload in `redb` (this reclaims any uncommitted staging file or abandoned assembled multipart output left in `tmp/`).
+3. Drain `gc_queue` for locations unreferenced by any live `objects` entry.
+4. **Orphan Blob Sweep**: `soko gc` (and optional startup scan) compares `objects/` against live `redb` `objects` entries and removes blobs left behind by a crash between `renameat` and the final `redb` commit (including any unreferenced assembled multipart blob).
+5. **Missing Committed Blob Detection**: If a committed `redb` `ObjectMeta` references a blob missing on disk, `soko verify` reports corruption and live `GET` returns `500 InternalError` with a corruption alert (never silently returning `404 NoSuchKey`).
+6. **Packed Segment Verification**:
    - If `actual_file_len > SegmentMeta.committed_len`: truncate trailing uncommitted bytes back to `committed_len`.
    - If `actual_file_len < SegmentMeta.committed_len`: **fail fast** on startup with an explicit integrity error requiring operator inspection (`soko verify`), never silently serving out-of-bounds offsets.
 
@@ -144,16 +153,26 @@ To prevent a GC/compaction race between `DashMap` lookup and file `open()` (wher
 
 ## Multipart Upload Durable State Machine
 
-Tracked in `redb`'s `multipart` table with explicit state transitions: `Active -> Completing -> Completed | Aborted`.
+Tracked in `redb`'s `multipart` table with explicit state transitions: `Active -> Completing -> Completed | Active | Aborted` (where `Completing -> Active` occurs on live pre-commit failure or startup crash recovery, and `Completing -> Aborted` occurs when `AbortMultipartUpload` reconciles a stranded `Completing` record after a failed rollback write).
 
 - **Ownership**: Each `upload_id` is permanently bound to `(bucket, key)`.
-- **UploadPart**: Writes part payload to `tmp/mp-<upload_id>-<part_num>-<ulid>.part`, syncs, and records `(part_number, etag, size, path)` in `redb` (replacing any prior upload of the same `part_number`, queueing the old part file for GC). Rejected if upload state is not `Active`.
+- **UploadPart**:
+  - Writes part payload to `tmp/mp-<upload_id>-<part_num>-<ulid>.part` via `openat(tmp_dir_fd, ...)`.
+  - Executes the mode-appropriate durability barriers **before** metadata publication: file sync (`fdatasync` on Linux; `F_FULLFSYNC` in `strict` / `F_BARRIERFSYNC` in `barrier` on macOS) followed by `tmp_dir_fd` sync (`fsync` on Linux; `F_FULLFSYNC`/`F_BARRIERFSYNC` on macOS; skipped in `relaxed`).
+  - If either file sync or `tmp_dir_fd` sync fails, aborts without updating `redb`, removes the failed temporary file (best effort), and preserves any previously committed part for that `part_number` untouched and unqueued for GC.
+  - Only after both durability barriers succeed, commits `(part_number, etag, size, path)` in `redb` (replacing any prior upload of the same `part_number` and queueing the superseded part file for GC) and then acknowledges `UploadPart`. Rejected if upload state is not `Active`.
 - **CompleteMultipartUpload**:
   - Serialized against `AbortMultipartUpload` and concurrent `UploadPart` via per-upload lock.
   - Validates strictly ascending part numbers (`1..=10000`), matching client-supplied ETags, and S3 minimum part size rules (all parts except last >= 5 MiB).
-  - Transitions state to `Completing`, assembles the final immutable blob (using `copy_file_range` / `clonefile` where applicable or streaming concatenation), syncs, and commits final `ObjectMeta` + `Completed` state in `redb` + `DashMap`.
-  - Retrying `Complete` on a `Completed` upload returns the committed `ETag` idempotently (or `NoSuchUpload` after GC expiry).
-- **AbortMultipartUpload**: Transitions `Active -> Aborted`, prevents subsequent `UploadPart`/`Complete`, and queues all part files for GC.
+  - Transitions state to `Completing`, assembles the final immutable blob in `tmp/` (streaming concatenation in Phase 1, with `PlatformIo::copy_file` seam for `copy_file_range` / `clonefile` in Phase 2), syncs the assembled file, renames via `renameat` + `shard_dir_fd` sync, and atomically commits final `ObjectMeta` (with multipart ETag `"<md5-of-raw-part-md5s>-<part-count>"`) + `Completed` state in a single `redb` transaction followed by `DashMap` publication under the serialized publication lock.
+  - **Live Pre-Commit Failure & Uncertain Commit Recovery**:
+    - On a known pre-commit failure (during assembly, file sync, `renameat`, or `shard_dir_fd` sync), while still holding the per-upload lock, reclaim only the unreferenced assembled output created by this attempt (the staging file in `tmp/` or the unreferenced renamed blob in `objects/`), preserve any existing object at `(bucket, key)` and all recorded part files intact, transition `Completing -> Active` in `redb`, and return an error so the client may retry `CompleteMultipartUpload` or call `AbortMultipartUpload` without restarting the server.
+    - If the final `redb` commit outcome is uncertain, query `redb` under the per-upload lock before performing any rollback or cleanup: if `redb` records `Completed`, preserve the committed blob and `Completed` record (never unlinking the committed blob) and publish `ObjectMeta` to `DashMap` under the serialized publication lock; if `redb` still records `Completing`, proceed with rollback to `Active` and reclamation of the unreferenced assembled output; if `redb` cannot be read, skip rollback and blob cleanup and return an error so a later retry, abort, or startup recovery resolves the authoritative `redb` state once storage recovers.
+    - If the live `Completing -> Active` rollback write itself fails (for example, under transient `ENOSPC`), release the per-upload lock and return an error while leaving all recorded parts intact. Once storage recovers, because the per-upload lock guarantees no prior completion is still in flight, a subsequent `CompleteMultipartUpload` that observes `Completing` in `redb` under the per-upload lock reconciles `Completing -> Active` and retries completion on the recorded parts.
+  - **Crash / Restart Recovery**:
+    - If the server crashes after persisting `Completing` and before the final atomic `redb` commit (including after `renameat`), startup recovery reverts the record to `Active` with its recorded parts intact so the client can retry `CompleteMultipartUpload` or call `AbortMultipartUpload`; any unreferenced assembled output in `tmp/` or `objects/` is reclaimed by the recovery sweeps.
+    - If the server crashes after the final atomic `redb` commit before acknowledging the client, `Completed` and `ObjectMeta` are already authoritative; retrying `CompleteMultipartUpload` returns the committed `ETag` idempotently (or `NoSuchUpload` after GC expiry).
+- **AbortMultipartUpload**: Serialized via the per-upload lock. Transitions `Active -> Aborted` — and also reconciles an unheld stranded `Completing -> Aborted` record left by a failed live rollback write once storage recovers (after checking `redb` to confirm the upload is not `Completed`) — prevents subsequent `UploadPart`/`Complete`, and queues all recorded part files for GC.
 
 ---
 
@@ -192,7 +211,9 @@ Evaluated against a single `PinnedObject` snapshot:
    - `If-Unmodified-Since`: evaluated only when `If-Match` is absent (`412`).
    - `If-None-Match`: **weak comparison** against tag list or `*`. On match: `304 Not Modified` for `GET`/`HEAD`, `412` for `PUT`/`DELETE`.
    - `If-Modified-Since`: evaluated only on `GET`/`HEAD` when `If-None-Match` is absent (`304`).
-   - `If-Range` (when present with `Range`): if the strong ETag/date matches, serve `206`; otherwise ignore `Range` and return `200` full object.
+   - `If-Range` (when present with `Range`, RFC 9110 §13.1.5):
+     - **Entity-tag value**: evaluated with RFC 9110 strong comparison (`ETag` must be a strong validator matching the pinned object's strong `ETag`); on match, evaluate `Range` and serve `206` (or `416` if unsatisfiable); otherwise ignore `Range` and return `200` full object.
+     - **HTTP-date value**: per RFC 9110 §13.1.5 and §8.8.2.2, an HTTP-date matches only if the validator is **both** provably strong (no two distinct representations can share that second-resolution timestamp) **and** exactly equal to `Last-Modified`. Because `ObjectMeta.last_modified` has 1-second resolution and `soko` allows same-second overwrites without a separate strong-date proof, Phase 1 cannot establish HTTP-date strength: date-based `If-Range` never authorizes `206` on timestamp equality alone and falls back to ignoring `Range` and returning `200` with the full current object.
 2. **Range Resolution (RFC 9110 §14)**:
    - Supported on `GET` (and `HEAD` returns `Accept-Ranges: bytes` + `Content-Length` without slicing body).
    - Malformed `Range` syntax or unsupported range unit (anything other than `bytes`): ignored -> return `200` full object.
