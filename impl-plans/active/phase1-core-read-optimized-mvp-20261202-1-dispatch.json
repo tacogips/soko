@@ -66,6 +66,10 @@
       {
         "decision": "Amendment 2026-12-02 round 1: Authorize disjoint per-plan artifactRoots and matching writePaths at target/plans/<planId> and .mise/cache/sccache-plans/<planId> across all six Phase 1 plans and pin CARGO_TARGET_DIR, CARGO_BUILD_BUILD_DIR, and SCCACHE_DIR on all verification commands.",
         "rationale": "Resolved blocked-wave-scope-or-contract blocker for phase1-workspace-foundation (previously blocked with artifactRoots: [] while Cargo and mise resolved target/ and .mise/cache/sccache inside the repository) and prevented parallel Wave 2/3/4 build and sccache collisions across phase1-s3-core, phase1-storage, phase1-server, phase1-client, and phase1-e2e-integration."
+      },
+      {
+        "decision": "Amendment 2026-12-02 round 2: Pin standard XML 1.0 object-key and wire contract (is_valid_xml_1_0_char, ObjectKey/route rejection of XML-1.0-illegal chars, \\r -> &#13; escaping, fallible data/protocol encode_*_xml returning Result<String, CoreError>, infallible encode_error_xml via U+FFFD sanitization, strict XML 1.0 parsing) and checked Option<u64> range lengths (ResolvedRange::length and Chunk::length) across phase1-s3-core, phase1-server, and phase1-client.",
+        "rationale": "Resolved blocked-wave-scope-or-contract blockers for phase1-s3-core on impl-plans/active/phase1-s3-core.md, crates/soko-s3-core/src/xml.rs, and crates/soko-s3-core/src/range.rs where XML-1.0-illegal control characters in UTF-8 object keys and unrepresentable/inverted u64 inclusive intervals ([0, u64::MAX], first > last) lacked an explicit cross-operation contract; aligned downstream phase1-server and phase1-client plans to consume the fallible XML encoders and Option<u64> lengths without unwrapping."
       }
     ],
     "intentionalTradeoffs": [
@@ -105,50 +109,21 @@
       "verification/AuthCapability.lean"
     ]
   },
-  "plans": [
+  "acceptedDependencies": [
     {
       "planId": "phase1-workspace-foundation",
       "planPath": "impl-plans/active/phase1-workspace-foundation.md",
-      "dependsOn": [],
-      "writePaths": [
-        "Cargo.toml",
-        "Cargo.lock",
-        "mise.toml",
-        "src/lib.rs",
-        "src/main.rs",
-        "crates/soko-s3-core/Cargo.toml",
-        "crates/soko-s3-core/src/lib.rs",
-        "crates/soko-storage/Cargo.toml",
-        "crates/soko-storage/src/lib.rs",
-        "crates/soko-server/Cargo.toml",
-        "crates/soko-server/src/lib.rs",
-        "crates/soko-server/src/main.rs",
-        "crates/soko-client/Cargo.toml",
-        "crates/soko-client/src/lib.rs",
-        "crates/soko-client/src/main.rs",
-        "impl-plans/active/phase1-workspace-foundation.md",
-        "target/plans/phase1-workspace-foundation",
-        ".mise/cache/sccache-plans/phase1-workspace-foundation"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [
-        "target/plans/phase1-workspace-foundation",
-        ".mise/cache/sccache-plans/phase1-workspace-foundation"
-      ],
-      "acceptanceCriteria": [
-        "Root Cargo.toml is a pure virtual workspace with resolver = \"3\" and edition 2024.",
-        "Placeholder src/lib.rs and src/main.rs are removed.",
-        "mise.toml tasks are aligned for the virtual workspace (run invokes cargo run --bin soko).",
-        "All four crates (soko-s3-core, soko-storage, soko-server, soko-client) compile cleanly and Cargo.lock is generated.",
-        "soko-s3-core has zero async runtime dependencies (no tokio, hyper, hyper-util, or futures)."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-workspace-foundation\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-workspace-foundation/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation\" mise exec -- cargo check --workspace --all-targets",
-        "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-workspace-foundation\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-workspace-foundation/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation\" mise exec -- cargo tree -p soko-s3-core -e normal",
-        "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-workspace-foundation\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-workspace-foundation/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation\" mise run fmt-check && CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-workspace-foundation\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-workspace-foundation/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation\" mise run clippy",
-        "test ! -e src/lib.rs && test ! -e src/main.rs"
-      ]
+      "commit": "8b95c9bcb2ffab88cc2e75eefa77de5ad2e8cb92",
+      "provides": "Virtual Cargo workspace (resolver 3, edition 2024), four crate skeletons (soko-s3-core, soko-storage, soko-server, soko-client), Cargo.lock, and mise.toml alignment."
     },
+    {
+      "planId": "phase1-storage",
+      "planPath": "impl-plans/active/phase1-storage.md",
+      "commit": "8b95c9bcb2ffab88cc2e75eefa77de5ad2e8cb92",
+      "provides": "soko-storage engine with immutable blob storage, 258 pinned DirFDs, redb + DashMap serialized publication, reader-pinned LocationLease, PlatformIo, DESIGN-001/002/006 multipart recovery and durability, and (bucket, key, upload_id) ownership binding."
+    }
+  ],
+  "plans": [
     {
       "planId": "phase1-s3-core",
       "planPath": "impl-plans/active/phase1-s3-core.md",
@@ -169,42 +144,13 @@
       ],
       "acceptanceCriteria": [
         "All 8 soko-s3-core modules implemented under 1000 lines each with #![forbid(unsafe_code)] and zero async runtime dependencies.",
-        "RFC 9110 Range, conditional, If-Range (DESIGN-004), coarse capability auth, and client range planning match Lean 4 invariants.",
-        "AWS SigV4 header/streaming/presigned signing & verification (DESIGN-003) and XML/bodyless HEAD error codecs (DESIGN-005) pass unit and proptest suites."
+        "RFC 9110 Range, conditional, If-Range (DESIGN-004), coarse capability auth, and client range planning match Lean 4 invariants, with checked Option<u64> lengths on ResolvedRange::length and Chunk::length.",
+        "AWS SigV4 header/streaming/presigned signing & verification (DESIGN-003) and strict XML 1.0/bodyless HEAD error codecs (DESIGN-005, round-2 XML 1.0 object-key and fallible encoder contract) pass unit and proptest suites."
       ],
       "verification": [
         "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-s3-core\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-s3-core/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-s3-core\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-s3-core",
         "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-s3-core\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-s3-core/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-s3-core\" mise exec -- cargo clippy -p soko-s3-core --all-targets -- -D warnings",
         "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-s3-core\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-s3-core/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-s3-core\" mise exec -- cargo fmt -p soko-s3-core -- --check"
-      ]
-    },
-    {
-      "planId": "phase1-storage",
-      "planPath": "impl-plans/active/phase1-storage.md",
-      "dependsOn": [
-        "phase1-workspace-foundation"
-      ],
-      "writePaths": [
-        "crates/soko-storage/src",
-        "crates/soko-storage/tests",
-        "impl-plans/active/phase1-storage.md",
-        "target/plans/phase1-storage",
-        ".mise/cache/sccache-plans/phase1-storage"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [
-        "target/plans/phase1-storage",
-        ".mise/cache/sccache-plans/phase1-storage"
-      ],
-      "acceptanceCriteria": [
-        "All soko-storage modules implemented under 1000 lines each with immutable blob storage, 258 pinned DirFDs, redb + DashMap serialized publication, reader-pinned LocationLease, and PlatformIo for macOS and Linux.",
-        "DESIGN-001 startup recovery, DESIGN-002 UploadPart and fresh-dir durability, DESIGN-006 live multipart rollback/reconciliation via MultipartCommitHook, and (bucket, key, upload_id) ownership binding are verified by automated tests.",
-        "packed_threshold_bytes > 0 is rejected cleanly while ObjectLocation::Packed, FdProvider, and PlatformIo::copy_file_seam seams remain intact."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-storage\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-storage/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-storage\" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage",
-        "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-storage\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-storage/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-storage\" mise exec -- cargo clippy -p soko-storage --all-targets -- -D warnings",
-        "CARGO_TERM_QUIET=true CARGO_TARGET_DIR=\"$PWD/target/plans/phase1-storage\" CARGO_BUILD_BUILD_DIR=\"$PWD/target/plans/phase1-storage/build\" SCCACHE_DIR=\"$PWD/.mise/cache/sccache-plans/phase1-storage\" mise exec -- cargo fmt -p soko-storage -- --check"
       ]
     },
     {

@@ -1,7 +1,7 @@
 # Phase 1 `soko-s3-core` (Sans I/O Protocol Core) Implementation Plan
 
 **Plan ID**: `phase1-s3-core`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/architecture.md#layer-breakdown`, `design-docs/specs/design-soko-client.md#layer-1-soko-s3-core-sans-io`, `design-docs/specs/design-storage-engine.md#http-boundary-range--conditional-evaluation`
 **Created**: 2026-12-02
 **Last Updated**: 2026-12-02
@@ -43,7 +43,7 @@ Keep every `.rs` file under 1000 lines; follow `.claude/skills/rust-coding-stand
 pub struct BucketName(String); // 3..=63 chars, [a-z0-9.-], start/end alnum, no "..", not IPv4
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ObjectKey(String); // non-empty UTF-8, <= 1024 bytes
+pub struct ObjectKey(String); // non-empty UTF-8, <= 1024 bytes, XML 1.0 Char only (no U+0000..=0008, 000B, 000C, 000E..=001F, FFFE, FFFF)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ETag { pub weak: bool, pub opaque_tag: String } // formats as W/"..." or "..."
@@ -81,7 +81,7 @@ pub struct HttpResponseHead { pub status: u16, pub headers: Vec<(String, String)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryClass { Retryable, NonRetryable, PreconditionChanged }
 ```
-- Also define `CoreError` (`thiserror::Error`), `S3Error { status: u16, code: String, message: String, resource: Option<String>, request_id: Option<String> }`, `classify_retry(status: u16, code: Option<&str>) -> RetryClass`, and `ETag::parse` / `ETag::strong_eq` / `ETag::weak_eq` / `ETag::from_md5_hex` / `ETag::from_multipart_parts`.
+- Also define `CoreError` (`thiserror::Error`), `S3Error { status: u16, code: String, message: String, resource: Option<String>, request_id: Option<String> }`, `pub fn is_valid_xml_1_0_char(c: char) -> bool` (`\u{09} | \u{0A} | \u{0D} | \u{20}..=\u{D7FF} | \u{E000}..=\u{FFFD} | \u{10000}..=\u{10FFFF}`), `classify_retry(status: u16, code: Option<&str>) -> RetryClass`, and `ETag::parse` / `ETag::strong_eq` / `ETag::weak_eq` / `ETag::from_md5_hex` / `ETag::from_multipart_parts`.
 
 ### 2. `crates/soko-s3-core/src/range.rs` (matches `verification/ByteRange.lean`)
 ```rust
@@ -89,7 +89,7 @@ pub enum RetryClass { Retryable, NonRetryable, PreconditionChanged }
 pub enum RangeSpec { Closed { first: u64, last: u64 }, FromStart { first: u64 }, Suffix { count: u64 } }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedRange { pub first: u64, pub last: u64 } // length() -> u64 = last - first + 1 (checked)
+pub struct ResolvedRange { pub first: u64, pub last: u64 } // pub fn length(self) -> Option<u64> = self.last.checked_sub(self.first)?.checked_add(1)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeHeaderParse { Valid(RangeSpec), IgnoreMultiRange, IgnoreMalformedOrUnit, UnsatisfiableSyntax }
@@ -100,6 +100,7 @@ pub fn format_content_range(resolved: ResolvedRange, total_size: u64) -> String;
 pub fn format_unsatisfiable_range(total_size: u64) -> String;
 ```
 - Distinguish malformed syntax / non-`bytes` unit / multi-range (return `200` full object) from valid `bytes=` syntax with overflowing integer or unsatisfiable bounds (return `416` with `Content-Range: bytes */<size>`). Use checked `u64` math everywhere.
+- `ResolvedRange::length(self) -> Option<u64>` returns `None` for inverted intervals (`first > last`) and the unrepresentable inclusive interval `[0, u64::MAX]` (length `2^64`), and `Some(last - first + 1)` otherwise. Every `Some(r)` returned by `resolve_range(spec, object_size)` satisfies `r.first <= r.last < object_size`, so `r.length()` is guaranteed `Some(n)` with `1 <= n <= object_size`.
 
 ### 3. `crates/soko-s3-core/src/conditional.rs` (matches `verification/Conditional.lean` + `DESIGN-004`)
 ```rust
@@ -152,7 +153,7 @@ pub fn authorize_copy(src_public_read: bool, sig_valid: bool, key: Option<&KeyEn
 pub fn check_client_guardrail(client_caps: Capabilities, op: S3Op) -> bool;
 pub fn resolve_route(head: &HttpRequestHead, virtual_host_domains: &[String]) -> Result<ResolvedRoute, S3Error>;
 ```
-- Route as virtual-host ONLY when `Host` (minus `:port`) ends with `.<domain>` for a configured domain; otherwise path-style. Reject raw path traversal segments (`.`/`..`) that would cause SigV4/routing normalization mismatch.
+- Route as virtual-host ONLY when `Host` (minus `:port`) ends with `.<domain>` for a configured domain; otherwise path-style. Reject raw path traversal segments (`.`/`..`) that would cause SigV4/routing normalization mismatch, and reject any XML-1.0-illegal characters (`!is_valid_xml_1_0_char`) in object keys or `ListObjectsV2` query values (`prefix`, `delimiter`, `continuation-token`, `start-after`) with `400 InvalidRequest`.
 - `ListBuckets`: requires valid SigV4 + `caps.can_list` (no target bucket in URI; server filters results by `BucketScope`). `DeleteObjects` maps to `S3Op::DeleteObject` (`caps.can_delete`).
 
 ### 5. `crates/soko-s3-core/src/sigv4.rs` (client + server SigV4, presigned URLs, `DESIGN-003`)
@@ -181,22 +182,23 @@ impl StreamingSigV4Verifier {
 - Exact RFC 3986 S3 URI encoding (`/` unencoded, all other non-unreserved bytes uppercase percent-encoded).
 - Bodyless requests (`GET`/`HEAD`/`DELETE` without body, including presigned `GET`/`HEAD`): accept `UNSIGNED-PAYLOAD` and empty SHA-256 unconditionally; body-carrying requests require `ExactSha256` or `StreamingAws4HmacSha256` unless `is_tls || allow_unsigned_body`.
 
-### 6. `crates/soko-s3-core/src/xml.rs` (XML codecs + `DESIGN-005` bodyless `HEAD` errors)
-- XML serializers & parsers (strict XML escaping, no format-string injection):
-  - `encode_error_xml`, `parse_error_xml`
+### 6. `crates/soko-s3-core/src/xml.rs` (XML 1.0 codecs + `DESIGN-005` bodyless `HEAD` errors)
+- Strict XML 1.0 wire contract (Phase 1 uses standard XML 1.0 across all S3 operations; no XML 1.1 and no `encoding-type=url` remapping; escape `&`, `<`, `>`, `"`, `'`, and `\r` as `&#13;` so `\t`/`\n`/`\r` round-trip losslessly):
+  - `encode_error_xml(error: &S3Error) -> String` (infallible: replaces any `!is_valid_xml_1_0_char` with `\u{FFFD}` before escaping so error responses for malformed requests always emit valid XML 1.0), `parse_error_xml`
   - `parse_head_error(head: &HttpResponseHead, bucket: Option<&str>, key: Option<&str>) -> S3Error` (**DESIGN-005**: classifies `HEAD` errors strictly from HTTP status + headers `x-amz-request-id`, never reading/expecting XML body)
-  - `encode_list_buckets_xml`, `parse_list_buckets_xml`
-  - `encode_list_objects_v2_xml`, `parse_list_objects_v2_xml`
-  - `encode_delete_objects_request_xml`, `parse_delete_objects_request_xml`, `encode_delete_objects_result_xml`, `parse_delete_objects_result_xml`
-  - `encode_copy_object_result_xml`, `parse_copy_object_result_xml`
-  - `encode_create_multipart_xml`, `parse_create_multipart_xml`
-  - `encode_complete_multipart_request_xml`, `parse_complete_multipart_request_xml`
-  - `encode_complete_multipart_result_xml`, `parse_complete_multipart_result_xml` (checks for embedded `<Error>` even when HTTP status is `200`!)
+  - Fallible data/protocol serializers returning `Result<String, CoreError>` (rejecting any field containing `!is_valid_xml_1_0_char` with `CoreError::InvalidValue`; never emitting malformed XML 1.0) paired with strict XML 1.0 parsers (rejecting `<!DOCTYPE>`, XML `version` != `"1.0"`, and raw or character-reference-decoded `!is_valid_xml_1_0_char`):
+    - `encode_list_buckets_xml`, `parse_list_buckets_xml`
+    - `encode_list_objects_v2_xml`, `parse_list_objects_v2_xml`
+    - `encode_delete_objects_request_xml`, `parse_delete_objects_request_xml`, `encode_delete_objects_result_xml`, `parse_delete_objects_result_xml`
+    - `encode_copy_object_result_xml`, `parse_copy_object_result_xml`
+    - `encode_create_multipart_xml`, `parse_create_multipart_xml`
+    - `encode_complete_multipart_request_xml`, `parse_complete_multipart_request_xml`
+    - `encode_complete_multipart_result_xml`, `parse_complete_multipart_result_xml` (checks for embedded `<Error>` even when HTTP status is `200`!)
 
 ### 7. `crates/soko-s3-core/src/range_plan.rs` (matches `verification/ClientRangePlan.lean`)
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Chunk { pub first: u64, pub last: u64 } // length() -> u64
+pub struct Chunk { pub first: u64, pub last: u64 } // pub fn length(self) -> Option<u64> = self.last.checked_sub(self.first)?.checked_add(1)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkExpectation { pub first: u64, pub last: u64, pub total_size: u64, pub etag: ETag }
@@ -215,7 +217,8 @@ pub fn plan_coalesced_ranges(requests: &[(u64, u64)], object_size: u64, cfg: Coa
 pub fn validate_range_chunk(head: &HttpResponseHead, expected: &ChunkExpectation, received_len: u64) -> Result<(), S3Error>;
 ```
 - `plan_coalesced_ranges` takes `(offset, len)` pairs (matching `design-soko-client.md:99`): rejects `offset.checked_add(len)` overflow or `offset + len > object_size` with `CoreError`; handles `len == 0` with `SliceMapping { span_index: None, offset_in_span: 0, len: 0 }` without emitting a fetch span; merges non-empty intervals into `spans` respecting `gap_bytes`, `max_merged_span_bytes`, and `max_overfetch_bytes`.
-- `validate_range_chunk` requires status `206` (rejects unexpected `200`), exact `Content-Range: bytes first-last/total`, strong matching `ETag`, and `received_len == expected.length()`.
+- `validate_range_chunk` requires status `206` (rejects unexpected `200`), valid representable bounds (`expected.first <= expected.last < expected.total_size` and checked `length() == Some(n)`), exact `Content-Range: bytes first-last/total`, strong matching `ETag`, and `received_len == n`.
+- `Chunk::length(self) -> Option<u64>` returns `None` for inverted (`first > last`) or unrepresentable (`[0, u64::MAX]`) intervals; every `Chunk` produced by `plan_range_chunks` and `plan_coalesced_ranges` satisfies `chunk.length().is_some()`.
 
 ### 8. `crates/soko-s3-core/src/lib.rs`
 - `#![forbid(unsafe_code)]`, re-exports all modules and a thin `S3Protocol` facade (`build_get_head`, `parse_get_head`, `build_head_head`, `parse_head_response`, `build_presigned_url`, `validate_range_chunk`, etc.).
@@ -228,7 +231,8 @@ pub fn validate_range_chunk(head: &HttpResponseHead, expected: &ChunkExpectation
 - Do NOT apply header-auth `±15 min` skew to presigned URLs (breaks valid 1-hour URLs at `T+1800` — `DESIGN-003`).
 - Do NOT treat `If-Range: <http-date>` as a match on timestamp equality alone (`DESIGN-004`).
 - Do NOT expect XML bodies when parsing `HEAD` error responses (`DESIGN-005`).
-- Do NOT use unchecked `u64` addition in range parsing/coalescing (`offset + len` overflow must return error/`416`).
+- Do NOT use unchecked `u64` addition in range parsing/coalescing (`offset + len` overflow must return error/`416`), and do NOT assume `ResolvedRange::length()` or `Chunk::length()` is infallible (`[0, u64::MAX]` and `first > last` return `None`).
+- Do NOT emit XML 1.1 or unvalidated XML-1.0-illegal characters (raw or numeric `&#x..;`) in any serializer or accept them in any parser.
 - Do NOT touch `Cargo.toml`, `Cargo.lock`, or any file outside `crates/soko-s3-core/`.
 
 ---
@@ -237,7 +241,8 @@ pub fn validate_range_chunk(head: &HttpResponseHead, expected: &ChunkExpectation
 
 ### Required Tests
 - `crates/soko-s3-core/tests/protocol_invariants.rs`:
-  - `proptest` for `resolve_range` bounds, positive length, clamping, empty/OOB/inverted/zero-suffix -> `None` (`416`), malformed/multi-range -> `200`, overflow `u64::MAX` -> `416`.
+  - `proptest` for `resolve_range` bounds, positive length, clamping, empty/OOB/inverted/zero-suffix -> `None` (`416`), malformed/multi-range -> `200`, overflow `u64::MAX` -> `416`; explicit boundary tests for `ResolvedRange::length()` and `Chunk::length()` (`[10, 5] -> None`, `[0, u64::MAX] -> None`, `[1, u64::MAX] -> Some(u64::MAX)`, `[0, u64::MAX - 1] -> Some(u64::MAX)`), `plan_range_chunks(0, u64::MAX, u64::MAX)`, and `validate_range_chunk` rejecting inverted/`[0, u64::MAX]` expectations.
+  - `ObjectKey::new` & `resolve_route`: accept valid UTF-8 including `\t`/`\n`/`\r` within `<= 1024` bytes; reject XML-1.0-illegal chars (`\0`, `\u{0001}`, `\u{0008}`, `\u{000B}`, `\u{000C}`, `\u{001F}`, `\u{FFFE}`, `\u{FFFF}`) in `ObjectKey::new`, object route paths, and `ListObjectsV2` query params (`400 InvalidRequest`).
   - `eval_conditional` covering strong `If-Match` rejecting weak ETags, weak `If-None-Match` (`304` on GET/HEAD, `412` on PUT/DELETE), `*` on missing/existing, `If-None-Match` overriding `If-Modified-Since`.
   - `eval_if_range`: strong ETag match -> `ApplyRange`; weak ETag -> `FullObject200`; HTTP-date with `date_is_strong=false` (same-second overwrite case) -> `FullObject200`.
   - `authorize_server` / `authorize_copy` / `check_client_guardrail` matching every theorem in `AuthCapability.lean`, plus `resolve_route` path-style vs vhost and traversal rejection.
@@ -246,7 +251,7 @@ pub fn validate_range_chunk(head: &HttpResponseHead, expected: &ChunkExpectation
   - Official AWS SigV4 canonical request, string-to-sign, and signature test vectors (GET with query params, special UTF-8 path chars, session token).
   - Fixed-clock `DESIGN-003` tests: presigned `X-Amz-Expires=3600` accepted at `T+1800`; `X-Amz-Expires=60` rejected at `T+61`; `expires=0` and `expires=604801` rejected on signer and verifier; `t_signed > now + 900` rejected; header-auth rejected at `±901s` and accepted at `±900s`.
   - Streaming SigV4 chunk signature verification (valid multi-chunk stream + tampered chunk failure).
-  - All XML codec round-trips, `CompleteMultipartUpload` HTTP `200 <Error>` detection, and `DESIGN-005` `parse_head_error` on bodyless `404`/`403`/`412`/`304`.
+  - All XML codec round-trips (including `\t`, `\n`, `\r`, `&<>'"`, and multi-byte UTF-8), `CompleteMultipartUpload` HTTP `200 <Error>` detection, `DESIGN-005` `parse_head_error` on bodyless `404`/`403`/`412`/`304`, data XML encoders rejecting XML-1.0-illegal chars (`CoreError::InvalidValue`), `encode_error_xml` sanitizing illegal chars to `\u{FFFD}` into valid XML 1.0, and all XML parsers rejecting raw illegal chars, illegal numeric char refs (`&#x00;`, `&#x01;`, `&#x0B;`, `&#xFFFF;`), `<!DOCTYPE>`, and XML `version="1.1"`.
 
 ### Verification Commands
 All Cargo/`mise` commands for this plan MUST set:
@@ -261,20 +266,27 @@ All Cargo/`mise` commands for this plan MUST set:
 - **Blocker addressed**: Authorized isolated generated build and sccache output locations for Wave 2 parallel execution without clashing with sibling `phase1-storage` or `target/riela-runs`.
 - **Decision**: Authorized per-plan `artifactRoots` (and matching `writePaths`) at `target/plans/phase1-s3-core` and `.mise/cache/sccache-plans/phase1-s3-core`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on all verification commands.
 
+## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker 1 addressed (`crates/soko-s3-core/src/xml.rs`, `types.rs`, `auth.rs`)**: Resolved the cross-operation key and XML 1.0 wire contract without redesigning or introducing non-standard XML 1.1 / partial `encoding-type=url` divergence.
+  - **Decision**: Export `is_valid_xml_1_0_char(c: char) -> bool` (XML 1.0 Fifth Edition `[2] Char`). `ObjectKey::new` and `resolve_route` (`ListObjectsV2` query params + object paths) reject XML-1.0-illegal characters (`U+0000..=U+0008`, `U+000B`, `U+000C`, `U+000E..=U+001F`, `U+FFFE`, `U+FFFF`) with `CoreError::InvalidValue` / `400 InvalidRequest`. Escape `\r` as `&#13;` alongside XML entities. Keep `encode_error_xml(&S3Error) -> String` infallible by replacing illegal chars with `\u{FFFD}`. Change all data/protocol `encode_*_xml` functions to return `Result<String, CoreError>`, rejecting any illegal XML 1.0 char. Require all XML parsers (`xml.rs` & `xml_tree.rs`) to reject raw or decoded character-reference illegal chars, `<!DOCTYPE>`, and XML `version` != `"1.0"`.
+- **Blocker 2 addressed (`crates/soko-s3-core/src/range.rs`, `range_plan.rs`)**: Resolved the public API contract for invalid or unrepresentable intervals on `ResolvedRange` and `Chunk`.
+  - **Decision**: Pin `ResolvedRange::length(self) -> Option<u64>` and `Chunk::length(self) -> Option<u64>` as `self.last.checked_sub(self.first)?.checked_add(1)`, returning `None` for inverted (`first > last`) and unrepresentable `[0, u64::MAX]` intervals and `Some(last - first + 1)` otherwise. Preserve the postconditions that `resolve_range`, `plan_range_chunks`, and `plan_coalesced_ranges` always emit intervals with `length().is_some()`, and `validate_range_chunk` rejects inverted/unrepresentable/OOB `ChunkExpectation` with `Err(S3Error)`.
+
 ---
 
 ## Module Status
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Domain & HTTP types | `crates/soko-s3-core/src/types.rs` | NOT_STARTED | `protocol_invariants.rs` |
-| Range parser/resolver | `crates/soko-s3-core/src/range.rs` | NOT_STARTED | `protocol_invariants.rs` |
-| Conditionals & If-Range | `crates/soko-s3-core/src/conditional.rs` | NOT_STARTED | `protocol_invariants.rs` |
-| Auth & routing | `crates/soko-s3-core/src/auth.rs` | NOT_STARTED | `protocol_invariants.rs` |
-| SigV4 & presign | `crates/soko-s3-core/src/sigv4.rs` | NOT_STARTED | `sigv4_and_xml.rs` |
-| XML & HEAD errors | `crates/soko-s3-core/src/xml.rs` | NOT_STARTED | `sigv4_and_xml.rs` |
-| Client range planning | `crates/soko-s3-core/src/range_plan.rs` | NOT_STARTED | `protocol_invariants.rs` |
-| Crate facade | `crates/soko-s3-core/src/lib.rs` | NOT_STARTED | `protocol_invariants.rs`, `sigv4_and_xml.rs` |
+| Domain & HTTP types | `crates/soko-s3-core/src/types.rs` | IN_PROGRESS | `protocol_invariants.rs` |
+| Range parser/resolver | `crates/soko-s3-core/src/range.rs` | IN_PROGRESS | `protocol_invariants.rs` |
+| Conditionals & If-Range | `crates/soko-s3-core/src/conditional.rs` | IN_PROGRESS | `protocol_invariants.rs` |
+| Auth & routing | `crates/soko-s3-core/src/auth.rs` | IN_PROGRESS | `protocol_invariants.rs` |
+| SigV4 & presign | `crates/soko-s3-core/src/sigv4.rs` | IN_PROGRESS | `sigv4_and_xml.rs` |
+| XML & HEAD errors | `crates/soko-s3-core/src/xml.rs` | IN_PROGRESS | `sigv4_and_xml.rs` |
+| Client range planning | `crates/soko-s3-core/src/range_plan.rs` | IN_PROGRESS | `protocol_invariants.rs` |
+| Crate facade | `crates/soko-s3-core/src/lib.rs` | IN_PROGRESS | `protocol_invariants.rs`, `sigv4_and_xml.rs` |
 
 ---
 
@@ -294,6 +306,17 @@ All Cargo/`mise` commands for this plan MUST set:
 **Tasks In Progress**: None
 **Blockers**: None
 **Notes**: Ready for Wave 2 parallel execution alongside `phase1-storage`.
+
+### Session: 2026-12-02 (implementation)
+**Tasks Completed**: Initial range, conditional, capability authorization, routing, range planning, timestamp and HEAD error work; focused tests added.
+**Tasks In Progress**: SigV4 and presigning, streaming verifier, XML codecs, facade, thorough routing and boundary tests, and complete validation of all modules.
+**Notes**: Package nextest passed 8 tests and clippy passed on the partial tree; these checks do not establish plan completion. Full static verification must be rerun after final changes.
+
+### Session: 2026-12-02 (continued implementation)
+**Tasks Completed**: Initial SigV4 header, presigned and streaming logic; XML codecs and facade; credential Debug redaction; AWS reference vectors, range properties and targeted security regressions.
+**Tasks In Progress**: Full contract and security review, remaining boundary cases, and confirmation of downstream API compatibility.
+**Blockers**: XML 1.0 cannot represent all control characters permitted by the ObjectKey contract. XML 1.1 or URL encoding requires an explicit interoperable design decision; current serializers can emit invalid XML for such keys.
+**Notes**: Package nextest passed 24 tests, clippy and formatting checks passed on this partial tree. Inclusive full-u64 range length requires an API decision: current checked length returns Option<u64>, while the plan describes u64. Neither check resolves the XML contradiction.
 
 ## Related Plans
 - **Depends On**: `impl-plans/active/phase1-workspace-foundation.md`

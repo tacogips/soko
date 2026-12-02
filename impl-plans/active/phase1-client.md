@@ -174,6 +174,12 @@ All Cargo/`mise` commands for this plan MUST set:
 - **Blocker addressed**: Authorized isolated generated build and sccache output locations for Wave 3 parallel execution without clashing with sibling `phase1-server` or `target/riela-runs`.
 - **Decision**: Authorized per-plan `artifactRoots` (and matching `writePaths`) at `target/plans/phase1-client` and `.mise/cache/sccache-plans/phase1-client`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on all verification commands.
 
+## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 2)
+
+- **Cross-wave contract alignment with `phase1-s3-core` round 2**:
+  - Consume fallible `encode_delete_objects_request_xml` and `encode_complete_multipart_request_xml` returning `Result<String, CoreError>` (propagating errors as `ClientError::Core`), and surface `ObjectKey` XML-1.0-illegal character rejection as `ClientError::Core` (CLI exit code `2`).
+  - Consume `ResolvedRange::length() -> Option<u64>` and `Chunk::length() -> Option<u64>` without `.unwrap()` (mapping unexpected `None` to `ClientError::Core` / `ClientError::ChunkValidation`).
+
 ---
 
 ## Module Status
