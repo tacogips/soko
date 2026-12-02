@@ -17,11 +17,11 @@ This document defines the CLI command interfaces for both binaries in this repos
 | `soko bucket list` | List buckets in `metadata.db` |
 | `soko bucket delete <name>` | Delete an empty bucket |
 | `soko key generate [--caps <list>] [--buckets <list>]` | Generate a new access key / secret key pair with coarse capabilities (`read,write,delete,list,admin`) and optional bucket allowlist, printing a `[[keys]]` TOML snippet |
-| `soko compact` | Run packed-segment compaction (Phase 2; exits with code `2` explaining Phase 2 deferral in Phase 1) |
-| `soko gc` | Reclaim unreferenced blobs, orphan blobs outside `tmp/`, and expired multipart parts |
-| `soko verify` | Verify `metadata.db` integrity against on-disk objects and packed segment lengths |
+| `soko compact [--min-dead-ratio <ratio>] [--force]` | Run offline packed-segment compaction against `--data-dir` (`--min-dead-ratio` defaults to `0.5`, valid `(0.0, 1.0]`; `--force` compacts any segment with dead bytes > 0) |
+| `soko gc` | Reclaim unreferenced blobs, retired segments, orphan blobs outside `tmp/`, and expired multipart parts |
+| `soko verify` | Non-mutating offline verification of `metadata.db` against on-disk objects and packed segments (uses `redb::ReadOnlyDatabase`'s writer-excluding shared lock without a separate exclusive lock, startup recovery, tail truncation, or in-place DB repair; exits `1` on writer lock conflict, exits `1` with an explicit repair-required diagnostic if `metadata.db` is unclean (`RepairAborted`), and when readable fails on missing, short, or trailing-byte segments and invalid packed headers/CRC32C while preserving all on-disk files untouched) |
 
-Note: `soko bucket ...`, `soko gc`, and `soko verify` open `metadata.db` directly; because `redb` uses exclusive database locking, they report a clear lock error if `soko serve` is running against the same `--data-dir`.
+Note: `soko bucket ...`, `soko compact`, and `soko gc` open `metadata.db` with `redb`'s exclusive database lock, and `soko verify` opens `metadata.db` with `redb::ReadOnlyDatabase`'s writer-excluding shared lock; all four report a clear lock error (exit code `1`) if a writer such as `soko serve` is running against the same `--data-dir`.
 
 ### `soko serve` Flags and Options
 
@@ -32,18 +32,26 @@ Note: `soko bucket ...`, `soko gc`, and `soko verify` open `metadata.db` directl
 | `--config <path>` | `PathBuf` | (none) | Optional TOML configuration file (precedence: CLI flags > env vars > config file > defaults) |
 | `--domain <host>` | `String` (repeatable) | (none) | Configured domain(s) enabling virtual-host-style `<bucket>.<domain>` routing |
 | `--region <str>` | `String` | `us-east-1` | Expected SigV4 signing region |
-| `--fd-cache-size <n>` | `usize` | `4096` | Maximum open FDs in LRU cache (enforced with 258 pinned dir FDs + active-reader headroom <= `RLIMIT_NOFILE`; budgeted behind `FdProvider` seam in Phase 1, `moka` cache lands in Phase 2) |
+| `--fd-cache-size <n>` | `usize` | `4096` | Maximum open FDs in the `moka` LRU cache (`0` disables caching; clamped at startup so `258 + fd_cache_size + max_concurrent_reads + reserve <= RLIMIT_NOFILE`) |
 | `--inline-read-threshold <bytes>` | `u64` | `262144` (256 KiB) | Slices up to this size fill a single `Bytes` frame (`pread_exact` loop) on `pread`/TLS connections |
 | `--worker-threads <n>` | `usize` | CPU cores | Tokio async network/HTTP worker threads |
 | `--disk-io-threads <n>` | `usize` | `2 * CPU cores` | Dedicated blocking disk I/O pool threads (isolated from HTTP event loop) |
 | `--cold-write-threshold <bytes>` | `u64` | `0` (off) | Use `F_NOCACHE` (macOS, set before write) / post-`fdatasync` `DONTNEED` (Linux) for writes >= threshold (`0` keeps normal writes warm) |
 | `--allow-unsigned-payload` | `bool` | `false` | Permit `UNSIGNED-PAYLOAD` on body-carrying plaintext HTTP requests (always allowed on bodyless requests and over TLS) |
-| `--packed-threshold <bytes>` | `u64` | `0` (Phase 1) / `1048576` (Phase 2) | Objects smaller than this threshold use packed segments (`0` disables packing; values `> 0` exit with code `2` in Phase 1) |
-| `--zero-copy <mode>` | `auto\|off` | `auto` | Enable OS `sendfile()` fast path on eligible plaintext HTTP/1.1 connections (Phase 2; `auto` selects portable `pread` streaming in Phase 1) |
+| `--packed-threshold <bytes>` | `u64` | `1048576` (1 MiB) | Objects smaller than this threshold use packed segments (`0` disables packing for new writes; existing packed objects remain readable) |
+| `--segment-max-bytes <bytes>` | `u64` | `268435456` (256 MiB) | Target maximum packed segment file size before sealing and rolling to a new segment (must be `> 0`, exits `2` otherwise) |
+| `--compact-interval-secs <secs>` | `u64` | `60` | Background online compaction sweep interval in seconds (`0` disables background compaction timer) |
+| `--compact-dead-ratio <ratio>` | `f64` | `0.5` | Minimum dead-byte ratio `(committed_len - live_bytes) / committed_len` in `(0.0, 1.0]` before online compaction rewrites a segment |
+| `--zero-copy <mode>` | `auto\|off` | `auto` | Enable OS `sendfile()` fast path on eligible plaintext HTTP/1.1 connections (`off` forces Hyper-managed `pread` streaming; TLS/HTTP/2 always use `pread`) |
 | `--sync-mode <mode>` | `strict\|barrier\|relaxed` | `strict` | Durability sync mode (`strict`: `fsync`/`F_FULLFSYNC` + dir sync; `barrier`: `F_BARRIERFSYNC` on macOS; `relaxed`: cache-only writes) |
 | `--public-read` | `bool` | `false` | Allow unauthenticated `GET`/`HEAD`/`HeadBucket` (self-hosted static asset mode) |
-| `--tls-cert <path>` | `PathBuf` | (none) | Optional TLS certificate (Phase 2 built-in `rustls`; exits with code `2` in Phase 1 — use a TLS reverse proxy) |
-| `--tls-key <path>` | `PathBuf` | (none) | Optional TLS private key (Phase 2; exits with code `2` in Phase 1) |
+| `--tls-cert <path>` | `PathBuf` | (none) | Optional PEM TLS certificate chain enabling built-in `rustls` TLS + HTTP/2 (`h2` ALPN); must be paired with `--tls-key` (exits `2` if only one is supplied) |
+| `--tls-key <path>` | `PathBuf` | (none) | Optional PEM TLS private key; must be paired with `--tls-cert` (exits `2` if only one is supplied) |
+| `--derivatives-enabled` | `bool` | `false` | Enable optional non-mutating background derivative worker (WebP thumbnails + optional `qpdf` PDF linearization); never overwrites ordinary non-worker-owned objects |
+| `--derivatives-bucket <name>` | `String` | (none) | Optional dedicated derived bucket (`<src_bucket>/<src_key>/<artifact>`); fails closed and skips publication if `<name>`'s read audience is broader than the source bucket's, and persisted cross-bucket derivatives unconditionally require source-bucket-instance (`bucket_id`) match and source-bucket read authorization on `GET`/`HEAD`/`CopyObject` even after bucket recreation, restarts, or `--derivatives-enabled=false`. If omitted, writes under `--derivatives-prefix` in the source bucket |
+| `--derivatives-prefix <prefix>` | `String` | `_soko_derived/` | Reserved key prefix in source bucket used when `--derivatives-bucket` is unset (must be non-empty; inherits exact source bucket read permissions and preserves any pre-existing ordinary objects at colliding keys) |
+| `--thumbnail-sizes <csv>` | `String` | `256,512,1024` | Comma-separated max-dimension pixel sizes (`1..=4096`, up to 8 sizes) for WebP image thumbnails |
+| `--qpdf-bin <path>` | `PathBuf` | `qpdf` | Path to `qpdf` executable for optional PDF linearization (gracefully skips with warning if absent) |
 | `--log-level <level>` | `str` | `info` | Tracing log filter (`error`, `warn`, `info`, `debug`, `trace`) |
 
 ### Server TOML Configuration (`--config`) & Key Loading
@@ -55,7 +63,25 @@ region = "us-east-1"
 public_read = false
 allow_unsigned_payload = false
 sync_mode = "strict"
+packed_threshold = 1048576
+segment_max_bytes = 268435456
+compact_interval_secs = 60
+compact_dead_ratio = 0.5
+zero_copy = "auto"
+# tls_cert = "/path/to/cert.pem"
+# tls_key = "/path/to/key.pem"
 virtual_host_domains = ["s3.local"]
+
+[derivatives]
+enabled = false
+# target_bucket = "soko-derived"   # optional; omit to use prefix in source bucket
+prefix = "_soko_derived/"
+thumbnail_sizes = [256, 512, 1024]
+max_source_bytes = 67108864
+max_concurrency = 2
+queue_capacity = 256
+qpdf_bin = "qpdf"
+qpdf_timeout_secs = 30
 
 [[keys]]
 access_key_id = "SOKO_READWRITE_KEY"
@@ -93,7 +119,8 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--endpoint <url>` | `String` | (from env) | S3 endpoint URL (e.g., `http://127.0.0.1:9000`) |
+| `--endpoint <url>` | `String` | (from env) | S3 endpoint URL (`http://` or `https://`, e.g., `https://127.0.0.1:9000`) |
+| `--ca-cert <path>` | `PathBuf` | (none) | Optional PEM CA certificate file to trust for self-hosted `https://` endpoints (env: `SOKO_CA_CERT`) |
 | `--bucket <name>` | `String` | (none) | Default bucket when passing a bare `<key>` instead of `s3://<bucket>/<key>` |
 | `--region <str>` | `String` | `us-east-1` | Signing region for SigV4 |
 | `--addressing <mode>` | `path\|vhost` | `path` | Bucket addressing style (`path`: `http://host/bucket/key`; `vhost`: `http://bucket.host/key`) |
@@ -119,6 +146,7 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 | `SOKO_SECRET_ACCESS_KEY` | `soko`, `soko-client` | No | (none) | Static secret key (falls back to `AWS_SECRET_ACCESS_KEY`) |
 | `AWS_SESSION_TOKEN` | `soko-client` | No | (none) | Temporary session token (`X-Amz-Security-Token`) for AWS/STS endpoints |
 | `SOKO_ENDPOINT` | `soko-client` | No | (none) | S3 endpoint URL (falls back to `AWS_ENDPOINT_URL`) |
+| `SOKO_CA_CERT` | `soko-client` | No | (none) | Custom PEM CA certificate path for self-hosted HTTPS endpoints |
 | `AWS_REGION` | `soko-client` | No | `us-east-1` | SigV4 region |
 | `RUST_LOG` | Both | No | `info` | Logging filter |
 

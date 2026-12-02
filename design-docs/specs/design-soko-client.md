@@ -64,7 +64,9 @@ impl S3Protocol {
 
 ### Transport, Connection Management, and Capability Guardrails
 
-- Default transport: `hyper` + `hyper-util` (HTTP/1.1 Keep-Alive pooling in Phase 1; HTTP/2 and `rustls` TLS optional/Phase 2 behind `AsyncTransport`).
+- Default transport (`HyperTransport`): `hyper` + `hyper-util` supporting both plaintext HTTP/1.1 Keep-Alive and `rustls` HTTPS (`https://` endpoints) with ALPN `["h2", "http/1.1"]` for automatic HTTP/2 multiplexing and HTTP/1.1 fallback.
+- `SokoClientBuilder` accepts both `http://` and `https://` endpoint URLs (preserving the endpoint scheme in all signed requests and presigned URLs) and provides optional custom PEM CA trust (`ca_cert_pem` / `ca_cert_path`, CLI `--ca-cert` / `SOKO_CA_CERT`) for self-hosted `soko` TLS deployments while keeping strict TLS certificate verification enabled by default.
+- Over HTTP/2, `HyperTransport` preserves the exact URI authority signed as `host` in SigV4 so requests interoperate cleanly with `soko-server`'s HTTP/2 `:authority` normalization in both `PathStyle` and `VirtualHost` modes.
 - Pluggable `AsyncTransport` trait for custom proxies, alternative async runtimes, TLS transports, or deterministic mock tests.
 - Connection pool sized to match read concurrency (`max_idle_per_host >= concurrency`).
 - **SDK Builder Capability Guardrails**:

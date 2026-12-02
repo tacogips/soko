@@ -47,7 +47,7 @@ Research findings, OS-specific platform tradeoffs (macOS and Linux), and benchma
 Both **macOS (Darwin/APFS)** and **Linux (ext4/XFS/btrfs/NVMe)** are first-class host targets. Rather than treating macOS as a fallback-only dev environment, `soko-storage` targets each OS's native storage and transfer primitives:
 
 - **Durability**: On macOS, standard `fsync()` does not flush drive write caches; `strict` mode uses `fcntl(F_FULLFSYNC)` and `barrier` mode uses `fcntl(F_BARRIERFSYNC)`. On Linux, `fdatasync()`/`fsync()` + parent dir `fsync()` are used.
-- **Zero-Copy Transfer**: Linux uses `sendfile()` (+ `TCP_CORK`/`MSG_MORE`, optional `kTLS`); macOS uses BSD `sendfile()` with `sf_hdtr` to transmit HTTP headers and payload bytes in a single syscall on plaintext HTTP/1.1 sockets.
+- **Zero-Copy Transfer**: Linux uses `sendfile()` (+ `TCP_CORK`/`MSG_MORE`; `kTLS` deferred beyond Phase 2); macOS uses an explicit HTTP/1.1 header write loop with `TCP_NOPUSH` coalescing followed by bounded BSD `sendfile(fd, s, offset, &len, NULL, 0)` with `hdtr = NULL` (and `0`-byte `GET` bypass) on plaintext HTTP/1.1 sockets, avoiding XNU's short-header `sf_hdtr` interleaving hazard (see [qa-storage-defaults.md](../user-qa/qa-storage-defaults.md)).
 - **Read-Ahead & Cache Pollution Control**: Linux uses `posix_fadvise()` (`SEQUENTIAL`, `RANDOM`, `WILLNEED`, `DONTNEED`) and `O_NOATIME`; macOS uses `fcntl(F_RDAHEAD)` (disabled for random Parquet/PDF range FDs, enabled for sequential reads), `fcntl(F_RDADVISE)` for async range prefetch, and `fcntl(F_NOCACHE, 1)` during background compaction/GC so maintenance I/O does not evict hot UBC pages.
 - **Preallocation & Cloning**: Linux uses `fallocate()` + `copy_file_range()` / `FICLONE`; macOS uses `fcntl(F_PREALLOCATE)` + APFS `clonefile(2)` for instant copy-on-write `CopyObject`.
 - **Parallel Disk I/O**: Linux supports benchmark-gated `io_uring` in Phase 3; macOS relies on `pread`/`preadv` on a tuned blocking I/O pool paired with `F_RDADVISE` prefetching.
@@ -70,6 +70,6 @@ Priority order:
 3. HTTP caching (`ETag`, `If-None-Match`, `If-Match`, `Keep-Alive`)
 4. Pre-generated derivatives (thumbnails / linearized PDFs as separate objects)
 5. FD LRU cache (`moka`) + OS read-ahead/cache hints (`PlatformIo`)
-6. Zero-copy `sendfile()` (Linux + macOS `sf_hdtr`, gated on framing & keep-alive tests)
+6. Zero-copy `sendfile()` (Linux + macOS `TCP_NOPUSH` header completion and bounded `sendfile(..., NULL, 0)`, gated on framing & keep-alive tests)
 7. Packed Object Storage (small objects < threshold, Haystack-style)
 8. `io_uring` (Linux NVMe, only if benchmarks show `pread`/`sendfile` syscall saturation)

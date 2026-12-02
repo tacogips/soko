@@ -1,0 +1,400 @@
+{
+  "taskId": "phase2-read-acceleration-20261203-1",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "main",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "eedfadc8f15d0052d2e6b6ae63bf9980eac35527",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/design-soko-client.md",
+    "design-docs/specs/design-storage-engine.md",
+    "design-docs/specs/notes.md",
+    "design-docs/user-qa/README.md",
+    "design-docs/user-qa/qa-storage-defaults.md"
+  ],
+  "evidenceRoot": "tmp/phase2-read-acceleration-20261203-1",
+  "reviewContext": {
+    "issueReference": "soko-phase-2-read-acceleration",
+    "userProblem": "Implement and verify soko Phase 2 (Read Acceleration) across soko-storage, soko-server, and soko-client while preserving all Phase 1 behavior, soko-s3-core Sans I/O purity, and Lean 4 formal verification alignment.",
+    "requiredOutcomes": [
+      "Cargo workspace builds cleanly with mise exec -- cargo build --workspace.",
+      "All workspace tests pass with mise exec -- cargo nextest run --workspace, including comprehensive unit, fault/recovery, and E2E tests for moka FD LRU cache, packed object storage + crash recovery + compaction + reader-pin isolation, sendfile zero-copy HTTP/1.1 framing (including 0-byte, range 206, keep-alive reuse, mid-body error close), built-in rustls TLS + HTTP/2 server & client, PlatformIo clone/preallocate, and non-mutating derivative generation.",
+      "Formatting and lints pass with mise run fmt-check and mise run clippy.",
+      "All Lean 4 proofs in verification/*.lean pass with mise run verify:lean.",
+      "Every Rust source file under crates/*/src/ remains strictly under 1000 lines and crates/soko-s3-core remains strictly async-free (#![forbid(unsafe_code)])."
+    ],
+    "nonGoals": [
+      "Phase 3 features: io_uring batched read path, opt-in L1 Parquet tail/footer cache, advanced fadvise/F_RDADVISE tuning, and kTLS.",
+      "PDF page-rasterization cover previews (only optional qpdf --linearize is in Phase 2).",
+      "Insecure TLS skip-verify / disable-TLS-verification flags.",
+      "Distributed consensus, replication, erasure coding, full-text/metadata search indexing, or AWS IAM policies.",
+      "Modifying verification/*.lean or adding async/TLS dependencies to crates/soko-s3-core."
+    ],
+    "constraints": [
+      "Follow AGENTS.md: use CARGO_TERM_QUIET=true and mise exec for Cargo commands; keep all Rust source files under 1000 lines; follow .claude/skills/rust-coding-standards/.",
+      "Preserve all existing Phase 1 functionality and Lean 4 formal verification alignment (verification/StorageEngine.lean, ByteRange.lean, Conditional.lean, AuthCapability.lean, ClientRangePlan.lean, Smoke.lean).",
+      "Update Phase 1 tests that explicitly asserted Phase 2 exit-code-2 / UnsupportedPhase1 deferral for --packed-threshold, --tls-cert/--tls-key, or soko compact without breaking existing Phase 1 CLI flags or wire semantics.",
+      "Keep all commits local (gitPush: false), obey the Git Email Privacy Gate in AGENTS.md, and do not add AI tool attribution or Co-Authored-By lines.",
+      "Keep all six Wave 2 plans strictly disjoint on writePaths with sharedPaths: [] and scoped verification commands."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "P2-HTTP-FRAMING: Enforce a unified body-free HTTP/1.1 request-framing gate (rejecting Transfer-Encoding, Expect, Upgrade, non-zero/malformed/duplicate Content-Length, and non-GET/HEAD methods or routes) BEFORE writing any raw response bytes, handing ineligible connections untouched to Hyper via PrefixedIo.",
+        "rationale": "Prevents HTTP/1.1 Keep-Alive stream desynchronization when body-bearing GET/HEAD or pipelined requests arrive on plaintext --zero-copy auto sockets."
+      },
+      {
+        "decision": "P2-DARWIN-SENDFILE: On macOS (Darwin), use TCP_NOPUSH + explicit header write completion loop + bounded sendfile(fd, s, offset, &len, NULL, 0) with hdtr=NULL and 0-byte GET bypass; on Linux, use TCP_CORK + sendfile; keep socket non-blocking and wait via poll(POLLOUT) on EAGAIN.",
+        "rationale": "Avoids the XNU short-header sf_hdtr interleaving hazard and Darwin len==0 send-to-EOF semantics (qa-storage-defaults.md #4) without mutating Tokio O_NONBLOCK flags."
+      },
+      {
+        "decision": "P2-FD-POOL-PROGRESS: Perform all FdPermit and WriteMaintenancePool batch permit waits asynchronously off the blocking disk thread pool (open_reader_async, acquire_batch) and declare OwnedFd/File fields before permit fields in CachedFd and StagedBlobWriter.",
+        "rationale": "Eliminates single-disk-worker FD saturation deadlocks and guarantees OS descriptors are closed before semaphore permits are released."
+      },
+      {
+        "decision": "P2-PACKED-RECOVERY-REFERENCES: Execute committed-reference-first recover_segments strictly before engine.run_gc()? in StorageEngine::open_with_hooks, and collect live_segments from committed OBJECTS in run_gc().",
+        "rationale": "Prevents run_gc() from unlinking Retired or referenced segments before startup preflight can detect dangling/retired committed packed references and fail closed with CorruptedObject."
+      },
+      {
+        "decision": "P2-DERIVATIVE-LIST-VISIBILITY: Enforce unconditional cross-bucket DerivedSource (bucket_id) provenance authorization in GET, HEAD, CopyObject, sendfile, and snapshot-consistent ListObjectsV2 (before delimiter CommonPrefixes, max_keys, and NextContinuationToken) even when derivatives.enabled is false.",
+        "rationale": "Prevents stale or unauthorized cross-bucket derivative reads, ETag/304 leaks, and key/prefix enumeration after scope revocation or bucket delete-and-recreate."
+      },
+      {
+        "decision": "P2-PLAN-DEPS & STORAGE-API-CONTRACTS: Lock tower-service = 0.3 in root Cargo.toml + soko-client, promote tempfile to soko-server [dependencies], keep rustls on ring (no aws-lc-rs), preserve 3-arg read_slice_single_block alongside read_slice_single_block_with_reader, and use single-open io.openat_read streaming fallback in copy_object under the 2-FD WriteMaintenancePermit.",
+        "rationale": "Enables clean Wave 2 parallel compilation with zero Cargo.toml/Cargo.lock conflicts and maintains backward compatibility with existing Phase 1 storage tests."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 (phase2-foundation) locks all workspace dependencies, backward-compatible CBOR metadata fields (#[serde(default)]), PlatformIo primitives, and empty module stubs upfront so all 6 Wave 2 plans run concurrently with strictly disjoint writePaths.",
+      "TLS + HTTP/2 connections always use Hyper-managed pread streaming rather than sendfile (kTLS is out of scope for Phase 2).",
+      "Non-mutating soko verify opens metadata.db via redb::ReadOnlyDatabase without running recovery or truncating trailing segment tails, reporting RepairRequired/DatabaseLocked/CorruptedObject cleanly."
+    ],
+    "supportedEdgeCases": [
+      "Zero-byte packed objects (40-byte SKP1 header footprint, payload_crc32c = 0) and 0-byte GET sendfile bypass.",
+      "Backward-compatible CBOR decoding of Phase 1 metadata.db records lacking derived_source, bucket_id, and SegmentMeta.state, plus one-time startup bucket_id backfill.",
+      "Restart with --packed-threshold 0 keeping previously packed objects readable while routing new writes to blobs.",
+      "Compaction under concurrent overwrites/deletes with active reader-pinned LocationLease draining and moka FD cache invalidation.",
+      "Unified TLS unsigned-payload policy across PutObject, UploadPart, CompleteMultipartUpload, and DeleteObjects while preserving Content-MD5 and SigV4 validation.",
+      "HTTP/2 :authority to host normalization and 400 InvalidRequest rejection on conflicting host vs :authority.",
+      "Graceful fallback when qpdf is absent from PATH, decompression bomb limits (MAX_IMAGE_DIMENSION + max_source_bytes), and non-overwriting atomic derivative publication."
+    ],
+    "outOfScopeEdgeCases": [
+      "io_uring batched read path and L1 Parquet tail/footer cache (Phase 3).",
+      "PDF page-rasterization cover image generation.",
+      "Insecure TLS certificate verification bypass flags.",
+      "Multi-range multipart/byteranges responses."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/design-soko-client.md",
+      "design-docs/specs/design-storage-engine.md",
+      "design-docs/specs/notes.md",
+      "design-docs/user-qa/README.md",
+      "design-docs/user-qa/qa-storage-defaults.md",
+      "impl-plans/README.md",
+      "impl-plans/active/phase2-foundation.md",
+      "impl-plans/active/phase2-client-tls-h2.md",
+      "impl-plans/active/phase2-storage-fd-cache.md",
+      "impl-plans/active/phase2-storage-packed-core.md",
+      "impl-plans/active/phase2-server-tls-config.md",
+      "impl-plans/active/phase2-server-sendfile.md",
+      "impl-plans/active/phase2-server-derivatives-codec.md",
+      "impl-plans/active/phase2-storage-engine-integration.md",
+      "impl-plans/active/phase2-server-wiring.md",
+      "impl-plans/active/phase2-e2e-verification.md",
+      "verification/Smoke.lean",
+      "verification/ByteRange.lean",
+      "verification/StorageEngine.lean",
+      "verification/Conditional.lean",
+      "verification/ClientRangePlan.lean",
+      "verification/AuthCapability.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "phase2-foundation",
+      "planPath": "impl-plans/active/phase2-foundation.md",
+      "dependsOn": [],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/soko-storage/Cargo.toml",
+        "crates/soko-server/Cargo.toml",
+        "crates/soko-client/Cargo.toml",
+        "crates/soko-storage/src/config.rs",
+        "crates/soko-storage/src/meta.rs",
+        "crates/soko-storage/src/platform.rs",
+        "crates/soko-storage/src/lib.rs",
+        "crates/soko-storage/src/engine.rs",
+        "crates/soko-storage/src/multipart.rs",
+        "crates/soko-storage/src/packed.rs",
+        "crates/soko-storage/src/compaction.rs",
+        "crates/soko-storage/tests/maintenance_regressions.rs",
+        "crates/soko-storage/tests/storage_core.rs",
+        "crates/soko-storage/tests/platform_io_phase2.rs",
+        "crates/soko-server/src/lib.rs",
+        "crates/soko-server/src/tls.rs",
+        "crates/soko-server/src/sendfile.rs",
+        "crates/soko-server/src/derivatives_codec.rs",
+        "impl-plans/active/phase2-foundation.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Phase 2 dependencies added and locked in Cargo.toml / Cargo.lock without modifying crates/soko-s3-core/Cargo.toml.",
+        "StorageConfig, StorageError, VerifyReport, CompactOptions, CompactReport, DerivedSource, SegmentState, BucketMeta.bucket_id, and ObjectMeta.derived_source defined with backward-compatible CBOR serde.",
+        "PlatformIo Phase 2 methods implemented on NativePlatformIo and tested in platform_io_phase2.rs.",
+        "Stub modules declared in soko-storage/src/lib.rs and soko-server/src/lib.rs.",
+        "cargo check --workspace --all-targets and platform_io_phase2 tests pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo check --workspace --all-targets",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test platform_io_phase2"
+      ]
+    },
+    {
+      "planId": "phase2-client-tls-h2",
+      "planPath": "impl-plans/active/phase2-client-tls-h2.md",
+      "dependsOn": [
+        "phase2-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-client/src/transport.rs",
+        "crates/soko-client/src/client.rs",
+        "crates/soko-client/src/cli.rs",
+        "crates/soko-client/tests/tls_http2.rs",
+        "impl-plans/active/phase2-client-tls-h2.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "HyperTransport supports http:// and https:// via rustls with ALPN [\"h2\", \"http/1.1\"] and custom PEM CA trust.",
+        "SokoClientBuilder and SokoClient preserve http/https schemes and expose ca_cert_pem / ca_cert_path.",
+        "soko-client CLI accepts --ca-cert / SOKO_CA_CERT.",
+        "cargo nextest run -p soko-client and cargo clippy -p soko-client --all-targets -- -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-client",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-client --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-storage-fd-cache",
+      "planPath": "impl-plans/active/phase2-storage-fd-cache.md",
+      "dependsOn": [
+        "phase2-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/fd.rs",
+        "crates/soko-storage/src/io_ops.rs",
+        "crates/soko-storage/tests/fd_cache_and_budget.rs",
+        "impl-plans/active/phase2-storage-fd-cache.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "FdBudget::calculate_phase2 partitions reserve and enforces RLIMIT_NOFILE ceiling.",
+        "WriteMaintenancePool implements FIFO all-or-nothing batch acquisition with SlowDown timeout.",
+        "FdProvider implements moka LRU caching, fd_cache_size == 0 bypass, invalidate, and deadlock-free off-disk-pool permit admission.",
+        "StagedBlobWriter::new_with_pinned_dirs uses Arc<PinnedDirs> (1-FD footprint) + best-effort preallocate.",
+        "All fd_cache_and_budget tests (including 1-disk-worker saturation regression) and clippy pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test fd_cache_and_budget",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --test fd_cache_and_budget --lib -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-storage-packed-core",
+      "planPath": "impl-plans/active/phase2-storage-packed-core.md",
+      "dependsOn": [
+        "phase2-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/packed.rs",
+        "crates/soko-storage/src/compaction.rs",
+        "crates/soko-storage/tests/packed_codec_unit.rs",
+        "impl-plans/active/phase2-storage-packed-core.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "packed.rs implements 40-byte SKP1 codec, verify_packed_record, rotation, and write/rollback helpers.",
+        "compaction.rs implements eligibility checks and streaming CRC-verified record relocation preserving generation.",
+        "All packed_codec_unit tests and clippy pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage --test packed_codec_unit",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --test packed_codec_unit --lib -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-server-tls-config",
+      "planPath": "impl-plans/active/phase2-server-tls-config.md",
+      "dependsOn": [
+        "phase2-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/config.rs",
+        "crates/soko-server/src/tls.rs",
+        "crates/soko-server/tests/config_and_tls.rs",
+        "impl-plans/active/phase2-server-tls-config.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "ServerConfig and TOML parser support all Phase 2 options with strict validation.",
+        "tls.rs implements build_tls_acceptor (ALPN h2 + http/1.1) and normalize_request_host.",
+        "Unit tests in config.rs and tests/config_and_tls.rs pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --lib --test config_and_tls",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test config_and_tls --lib -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-server-sendfile",
+      "planPath": "impl-plans/active/phase2-server-sendfile.md",
+      "dependsOn": [
+        "phase2-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/sendfile.rs",
+        "crates/soko-server/tests/sendfile_framing.rs",
+        "impl-plans/active/phase2-server-sendfile.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "PrefixedIo and unified body-free try_parse_eligible_request gate implemented per P2-HTTP-FRAMING.",
+        "Darwin (TCP_NOPUSH + header loop + hdtr=NULL bounded sendfile + 0-byte bypass) and Linux (TCP_CORK + sendfile) implemented cleanly with RAII cork/nopush guards and poll(POLLOUT) on EAGAIN.",
+        "All sendfile_framing tests and clippy pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --test sendfile_framing",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test sendfile_framing --lib -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-server-derivatives-codec",
+      "planPath": "impl-plans/active/phase2-server-derivatives-codec.md",
+      "dependsOn": [
+        "phase2-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/derivatives_codec.rs",
+        "crates/soko-server/tests/derivatives_codec.rs",
+        "impl-plans/active/phase2-server-derivatives-codec.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "WebP thumbnail generation, isolated qpdf --linearize hook with graceful fallback, recursion guard, audience containment, and cross-bucket provenance authorization implemented in derivatives_codec.rs.",
+        "All derivatives_codec tests and clippy pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server --test derivatives_codec",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --test derivatives_codec --lib -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-storage-engine-integration",
+      "planPath": "impl-plans/active/phase2-storage-engine-integration.md",
+      "dependsOn": [
+        "phase2-storage-fd-cache",
+        "phase2-storage-packed-core"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/lease.rs",
+        "crates/soko-storage/src/io_ops.rs",
+        "crates/soko-storage/src/lib.rs",
+        "crates/soko-storage/src/engine.rs",
+        "crates/soko-storage/src/operations.rs",
+        "crates/soko-storage/src/multipart.rs",
+        "crates/soko-storage/src/maintenance.rs",
+        "crates/soko-storage/src/packed.rs",
+        "crates/soko-storage/src/compaction.rs",
+        "crates/soko-storage/tests/packed_and_compaction.rs",
+        "crates/soko-storage/tests/engine_core.rs",
+        "crates/soko-storage/tests/list_copy_verify.rs",
+        "impl-plans/active/phase2-storage-engine-integration.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Packed writes, reads, deletes, multipart dereferencing, fast CopyObject, and list_objects_v2_filtered work end-to-end in soko-storage.",
+        "Committed-reference-first startup recovery, online/offline compaction with lease draining, and non-mutating verify_offline pass all fault/recovery tests.",
+        "Every file in crates/soko-storage/src/ is under 1000 lines.",
+        "cargo nextest run -p soko-storage and cargo clippy -p soko-storage --all-targets -- -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase2-server-wiring",
+      "planPath": "impl-plans/active/phase2-server-wiring.md",
+      "dependsOn": [
+        "phase2-storage-engine-integration",
+        "phase2-server-tls-config",
+        "phase2-server-sendfile",
+        "phase2-server-derivatives-codec"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/lib.rs",
+        "crates/soko-server/src/derivatives.rs",
+        "crates/soko-server/src/fast_read.rs",
+        "crates/soko-server/src/server.rs",
+        "crates/soko-server/src/ops_object.rs",
+        "crates/soko-server/src/ops_bucket.rs",
+        "crates/soko-server/src/ops_multipart.rs",
+        "crates/soko-server/src/cli.rs",
+        "crates/soko-server/tests/server_cli.rs",
+        "impl-plans/active/phase2-server-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "fast_read.rs, derivatives.rs, server.rs, ops_object.rs, ops_bucket.rs, ops_multipart.rs, and cli.rs wire all 6 Phase 2 server features with all 4 Step 3 review findings enforced.",
+        "Every file in crates/soko-server/src/ is under 1000 lines.",
+        "cargo nextest run -p soko-server and cargo clippy -p soko-server --all-targets -- -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-server",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --all-targets -- -D warnings",
+        "wc -l crates/soko-server/src/*.rs | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
+      ]
+    },
+    {
+      "planId": "phase2-e2e-verification",
+      "planPath": "impl-plans/active/phase2-e2e-verification.md",
+      "dependsOn": [
+        "phase2-server-wiring",
+        "phase2-client-tls-h2"
+      ],
+      "writePaths": [
+        "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
+        "crates/soko-server/tests/e2e_phase2_sendfile_packed.rs",
+        "crates/soko-server/tests/e2e_phase2_derivatives.rs",
+        "impl-plans/active/phase2-e2e-verification.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "All three Phase 2 E2E suites (e2e_phase2_tls_h2.rs, e2e_phase2_sendfile_packed.rs, e2e_phase2_derivatives.rs) implemented and passing.",
+        "Full workspace build, nextest, fmt-check, clippy, and all 6 Lean 4 proofs pass with exit 0.",
+        "Every Rust source file under crates/*/src/ is under 1000 lines."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo build --workspace",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --workspace",
+        "CARGO_TERM_QUIET=true mise run fmt-check && CARGO_TERM_QUIET=true mise run clippy",
+        "for proof in verification/*.lean; do mise exec -- lean -DwarningAsError=true -- \"$proof\" || exit $?; done",
+        "find crates -path '*/src/*.rs' -exec wc -l {} + | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
+      ]
+    }
+  ]
+}

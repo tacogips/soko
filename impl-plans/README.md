@@ -39,7 +39,16 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
-| (No active plans) | - | - | - |
+| [phase2-foundation.md](./active/phase2-foundation.md) | Ready | `design-docs/specs/architecture.md`, `design-docs/specs/design-storage-engine.md` | 2026-12-03 |
+| [phase2-client-tls-h2.md](./active/phase2-client-tls-h2.md) | Ready | `design-docs/specs/design-soko-client.md`, `design-docs/specs/command.md` | 2026-12-03 |
+| [phase2-storage-fd-cache.md](./active/phase2-storage-fd-cache.md) | Ready | `design-docs/specs/design-storage-engine.md#reader-pinning--reclamation-safety` | 2026-12-03 |
+| [phase2-storage-packed-core.md](./active/phase2-storage-packed-core.md) | Ready | `design-docs/specs/design-storage-engine.md#hybrid-storage--packed-object-storage-phase-2` | 2026-12-03 |
+| [phase2-server-tls-config.md](./active/phase2-server-tls-config.md) | Ready | `design-docs/specs/architecture.md`, `design-docs/specs/command.md` | 2026-12-03 |
+| [phase2-server-sendfile.md](./active/phase2-server-sendfile.md) | Ready | `design-docs/specs/design-storage-engine.md#sendfile--http11-framing-contract-phase-2` | 2026-12-03 |
+| [phase2-server-derivatives-codec.md](./active/phase2-server-derivatives-codec.md) | Ready | `design-docs/specs/architecture.md#layer-breakdown` | 2026-12-03 |
+| [phase2-storage-engine-integration.md](./active/phase2-storage-engine-integration.md) | Ready | `design-docs/specs/design-storage-engine.md` | 2026-12-03 |
+| [phase2-server-wiring.md](./active/phase2-server-wiring.md) | Ready | `design-docs/specs/architecture.md`, `design-docs/specs/command.md` | 2026-12-03 |
+| [phase2-e2e-verification.md](./active/phase2-e2e-verification.md) | Ready | `design-docs/specs/architecture.md`, `design-docs/user-qa/qa-storage-defaults.md` | 2026-12-03 |
 
 ## Completed Plans
 
@@ -78,7 +87,16 @@ PHASE_TO_PLANS = {
     "completed/phase1-e2e-integration.md",
   ],
   2: [
-    # Phase 2: Read Acceleration (FD cache, sendfile, Packed Object Storage, derivatives)
+    "active/phase2-foundation.md",
+    "active/phase2-client-tls-h2.md",
+    "active/phase2-storage-fd-cache.md",
+    "active/phase2-storage-packed-core.md",
+    "active/phase2-server-tls-config.md",
+    "active/phase2-server-sendfile.md",
+    "active/phase2-server-derivatives-codec.md",
+    "active/phase2-storage-engine-integration.md",
+    "active/phase2-server-wiring.md",
+    "active/phase2-e2e-verification.md",
   ],
   3: [
     # Phase 3: Extreme NVMe Scaling (io_uring, L1 footer cache)

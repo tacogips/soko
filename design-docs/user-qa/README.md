@@ -15,7 +15,7 @@ Store questions, pending decisions, and items awaiting user approval.
 
 ## Current Items
 
-- [qa-storage-defaults.md](./qa-storage-defaults.md) - Tunable defaults for packed storage threshold, derivative storage convention, and TLS termination
+- [qa-storage-defaults.md](./qa-storage-defaults.md) - Tunable defaults for packed storage threshold, derivative storage convention, TLS termination, and approved Darwin `sendfile` (`hdtr = NULL`) scope amendment
 - [qa-example.md](./qa-example.md) - Example: Database Selection (template example)
 - [pending-example.md](./pending-example.md) - Example: CLI Output Format (template example)
 
