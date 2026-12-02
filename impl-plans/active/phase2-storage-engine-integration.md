@@ -1,7 +1,7 @@
 # Phase 2: soko-storage Engine Integration (Packed Storage, Compaction, Recovery, Verify, Fast Copy, Filtered List)
 
 **Plan ID**: `phase2-storage-engine-integration`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-storage-engine.md` (includes Step 3 findings `P2-FD-POOL-PROGRESS`, `P2-PACKED-RECOVERY-REFERENCES`, `P2-DERIVATIVE-LIST-VISIBILITY`)
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -85,7 +85,7 @@ Wire `moka` FD caching + off-pool `FdPermit` / `WriteMaintenancePool` admission,
 - `pub fn verify_offline(data_dir: &Path) -> Result<VerifyReport, StorageError>` (non-mutating `soko verify`):
   - Opens `data_dir.join("metadata.db")` with `redb::ReadOnlyDatabase::open` (NO exclusive lock, NO recovery, NO truncation, NO `bucket_id` backfill!).
   - Maps `DatabaseAlreadyOpen` -> `StorageError::DatabaseLocked`; maps `RepairAborted` -> `StorageError::RepairRequired(...)`.
-  - Validates every non-retired `SEGMENTS` row (missing -> `CorruptedObject`, `actual < committed_len` -> `CorruptedObject`, `actual > committed_len` -> `CorruptedObject` with explicit diagnostic leaving file untouched!).
+  - Validates every non-retired `SEGMENTS` row (missing -> `CorruptedObject`, `actual < committed_len` -> `CorruptedObject`, `actual > committed_len` -> `StorageError::RepairRequired(String)` reporting the segment name, `actual_len`, and `committed_len` while leaving the file untouched!).
   - Validates every `OBJECTS` entry: `Blob` exists with `len == meta.size`; `Packed` references existing non-`Retired` segment and passes `verify_packed_record` (bounds, header, CRC32C, generation, key_hash).
   - Also update `verify_integrity(&self)` to validate both `Blob` and `Packed` entries cleanly (removing `UnsupportedPhase1`).
 
@@ -111,7 +111,7 @@ Wire `moka` FD caching + off-pool `FdPermit` / `WriteMaintenancePool` admission,
     - Valid trailing uncommitted tail (`actual > committed_len`) -> `StorageEngine::open` truncates to `committed_len` and opens cleanly.
     - True unreferenced orphan `seg-*.dat` and `Retired` segment -> reclaimed cleanly on startup.
   - Compaction under concurrent overwrites/deletes + active `PinnedObject` lease: old segment stays readable until lease drops, then is unlinked and evicted from `moka` FD cache; skipped overwritten entry accounted accurately as dead bytes in replacement segment.
-  - Non-mutating `verify_offline`: passes on clean blob+packed store; fails on corrupted payload/header byte; fails on trailing tail `actual > committed_len` WITHOUT truncating the file; fails with `DatabaseLocked` while `StorageEngine` is open.
+  - Non-mutating `verify_offline`: passes on clean blob+packed store; fails with `CorruptedObject` on corrupted payload/header byte; fails on trailing tail `actual > committed_len` with `StorageError::RepairRequired(msg)` where `msg` includes both `actual_len` and `committed_len`, WITHOUT truncating the file; fails with `DatabaseLocked` while `StorageEngine` is open.
   - Fast `CopyObject` clone (same-FS single-part Blob) + streaming fallback (multipart ETag, packed source, packed destination).
   - `list_objects_v2_filtered`: hidden cross-bucket derivatives omitted BEFORE delimiter `CommonPrefixes` and `next_continuation_token` pagination.
 - Update `crates/soko-storage/tests/engine_core.rs` and `crates/soko-storage/tests/list_copy_verify.rs` where needed for Phase 2 behavior.
@@ -124,14 +124,23 @@ Wire `moka` FD caching + off-pool `FdPermit` / `WriteMaintenancePool` admission,
 ## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
 - **Decision (External build/cache contract)**: Run every Cargo command with `CARGO_TARGET_DIR=/tmp/soko-p2-storage-engine-integration CARGO_BUILD_BUILD_DIR=/tmp/soko-p2-storage-engine-integration RUSTC_WRAPPER=` after `mise exec -- env` (keeping `CARGO_HOME` at `~/.cargo`, `CARGO_TERM_QUIET=true`, and `artifactRoots: []`) so zero build/cache artifacts are written to `target/` or `.mise/cache/sccache/`.
 
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 2)
+- **Decision (Offline oversized-tail diagnostic via existing `StorageError::RepairRequired(String)`)**: Do **not** edit `crates/soko-storage/src/config.rs` and keep `StorageError::CorruptedObject` as a unit variant (preserving full compatibility with unowned `soko-server` and `soko-storage` callers). In `crates/soko-storage/src/maintenance.rs` (`verify_snapshot` / `verify_offline`), when a non-retired segment has `actual_len > segment.committed_len`, return the existing `StorageError::RepairRequired(String)` variant whose message explicitly reports the segment filename, `actual_len`, and `committed_len` (e.g., `segment seg-00000001.dat has uncommitted tail: actual_len=51 committed_len=50`) while leaving the on-disk file completely untouched (matching `design-docs/specs/design-storage-engine.md:214` and `impl-plans/active/phase2-server-wiring.md:89`). Continue returning `StorageError::CorruptedObject` for missing segments, `actual_len < segment.committed_len`, missing/mismatched blobs, and corrupted packed record headers/payloads.
+- **Required regression update**: In `crates/soko-storage/tests/packed_and_compaction.rs`, update the oversized-tail `verify_offline` check to assert `Err(StorageError::RepairRequired(msg))`, verify `msg` contains both the actual and committed lengths, and verify the segment file bytes on disk remain unchanged.
+
 ---
 
 ## Completion Criteria
 - [ ] Packed writes, reads, deletes, multipart dereferencing, fast `CopyObject`, and `list_objects_v2_filtered` work end-to-end in `soko-storage`.
 - [ ] Committed-reference-first startup recovery, online/offline compaction with lease draining, and non-mutating `verify_offline` pass all fault/recovery tests.
-- [ ] Every file in `crates/soko-storage/src/` is under 1000 lines.
-- [ ] `cargo nextest run -p soko-storage` and `cargo clippy -p soko-storage --all-targets -- -D warnings` pass cleanly.
+- [x] Every file in `crates/soko-storage/src/` is under 1000 lines.
+- [x] `cargo nextest run -p soko-storage` and `cargo clippy -p soko-storage --all-targets -- -D warnings` pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 3 execution).
+
+### Session: 2026-12-03 (integration)
+- Implemented packed publication and recovery, FD admission, filtered listing, copy, compaction, and offline verification with focused regression tests.
+- Final-source storage nextest passed 55 tests and clippy passed; complete logs are recorded in the plan-local evidence directory.
+- Offline verification still returns a generic `CorruptedObject` for an oversized segment tail. The required actual and committed length diagnostic needs an error-type change in `crates/soko-storage/src/config.rs`, outside this plan's write paths. Completion remains pending resolution and final review.
