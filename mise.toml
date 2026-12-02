@@ -1,0 +1,200 @@
+min_version = "2026.8.3"
+
+[vars]
+# Template authors use the repository's .mise directory. Generated projects use their own.
+project_tool_cache = '''
+{%- if [config_root, "ign-template.json"] | join_path is exists -%}
+{{ config_root | dirname }}/.mise/templates/{{ config_root | basename }}/cache
+{%- else -%}
+{{ config_root }}/.mise/cache
+{%- endif -%}
+'''
+
+# Linked Git worktrees share the sccache cache with the primary checkout.
+rust_cache = '''
+{%- if [config_root, ".git"] | join_path is file and not ([config_root, "ign-template.json"] | join_path is exists) -%}
+{%- set primary = exec(command="git -C " ~ (config_root | quote) ~ " worktree list --porcelain") | split(pat="\n") | first | regex_replace(pattern="^worktree ", rep="") | trim -%}
+{{ [primary, ".mise", "cache"] | join_path }}
+{%- else -%}
+{{ vars.project_tool_cache }}
+{%- endif -%}
+'''
+
+[env]
+# CARGO_HOME is intentionally not overridden: mise records each installed Rust
+# toolchain as one machine-wide symlink to $CARGO_HOME/bin, so per-project
+# CARGO_HOME values make projects repoint it at each other and break concurrent
+# builds. The default ~/.cargo registry is shared by every project and worktree.
+# It is pinned explicitly so a stale per-project CARGO_HOME inherited from an
+# older shell or agent process cannot repoint the shared toolchain symlink.
+CARGO_HOME = "{{ env.HOME }}/.cargo"
+# Resolve relative overrides from the project root and preserve absolute overrides.
+CARGO_BUILD_BUILD_DIR = '{{ env.CARGO_BUILD_BUILD_DIR | default(value=env.HOME ~ "/builds/rust-targets/{workspace-path-hash}", boolean=true) }}'
+PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
+SCCACHE_DIR = '{{ [config_root, env.SCCACHE_DIR | default(value=vars.rust_cache ~ "/sccache", boolean=true)] | join_path }}'
+RUSTC_WRAPPER = "sccache"
+CARGO_TERM_QUIET = "true"
+
+[[hooks.enter]]
+shell = "bash"
+script = '''
+if command -v kinko >/dev/null 2>&1 && kinko hook --help >/dev/null 2>&1; then
+  eval "$(kinko --path "$MISE_PROJECT_ROOT" hook enter bash)"
+fi
+'''
+
+[[hooks.leave]]
+shell = "bash"
+script = '''
+if command -v kinko >/dev/null 2>&1 && kinko hook --help >/dev/null 2>&1; then
+  eval "$(kinko hook leave bash)"
+fi
+'''
+
+[tools]
+rust = "1.100.0"
+rust-analyzer = "latest"
+sccache = "latest"
+taplo = "latest"
+"cargo:cargo-nextest" = "latest"
+"cargo:cargo-audit" = "latest"
+gitleaks = "latest"
+pre-commit = "latest"
+
+[tools."github:leanprover/lean4"]
+version = "4.36.0"
+strip_components = 1
+bin_path = "bin"
+filter_bins = ["lean", "lake"]
+
+[tools."github:leanprover/lean4".platforms]
+macos-x64 = { asset_pattern = "lean-*-darwin.tar.zst" }
+macos-arm64 = { asset_pattern = "lean-*-darwin_aarch64.tar.zst" }
+linux-x64 = { asset_pattern = "lean-*-linux.tar.zst" }
+linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
+windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
+
+[tasks."riela:status"]
+description = "Report one status line per Riela run directory"
+run = "python3 scripts/riela-status.py"
+
+[tasks."verify:lean"]
+description = "Check a Lean 4 proof (defaults to verification/Smoke.lean)"
+usage = 'arg "[file]" help="Lean proof file" default="verification/Smoke.lean"'
+run = 'lean -DwarningAsError=true -- "$usage_file"'
+
+[tasks.default]
+description = "Show available tasks"
+run = "mise tasks ls"
+
+[tasks.build]
+description = "Build the binary"
+run = "cargo build"
+
+[tasks.build-release]
+description = "Build the release binary"
+run = "cargo build --release"
+
+[tasks.run]
+description = "Run the application"
+run = "cargo run"
+
+[tasks.test]
+description = "Run tests with nextest"
+run = "cargo nextest run"
+
+[tasks.test-verbose]
+description = "Run tests with verbose output"
+run = "cargo nextest run --no-capture"
+
+[tasks.test-cargo]
+description = "Run tests with cargo test"
+run = "cargo test"
+
+[tasks.check]
+description = "Run cargo check"
+run = "cargo check"
+
+[tasks.check-pkg]
+description = "Fast type-check for a single workspace package (skips codegen and linking)"
+usage = 'arg "<pkg>" help="Workspace package name"'
+run = 'cargo check -p "$usage_pkg"'
+
+[tasks.timings]
+description = "Build with Cargo HTML timing report to diagnose rebuild bottlenecks"
+run = "cargo build --timings"
+
+[tasks.sccache-stats]
+description = "Show sccache build cache statistics"
+run = "sccache --show-stats"
+
+[tasks.nightly-setup]
+description = "Install nightly Rust toolchain with Cranelift codegen backend for fast dev builds"
+run = "rustup toolchain install nightly --component rustc-codegen-cranelift-preview"
+
+[tasks.check-nightly]
+description = "Run cargo check with nightly parallel rustc frontend (--jobs-frontend, default 4)"
+run = 'RUSTFLAGS="-Zunstable-options --jobs-frontend=${RUST_FRONTEND_JOBS:-4}" cargo +nightly check'
+
+[tasks.build-cranelift]
+description = "Fast dev build using nightly Cranelift codegen backend"
+run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodegen-backend"
+
+[tasks.test-cranelift]
+description = "Fast dev test run using nightly Cranelift codegen backend"
+run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend"
+
+[tasks.clippy]
+description = "Run clippy"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.fmt]
+description = "Format code"
+run = "cargo fmt"
+
+[tasks.fmt-check]
+description = "Check code formatting"
+run = "cargo fmt -- --check"
+
+[tasks.lint]
+description = "Run all lints"
+run = "mise run fmt-check && mise run clippy"
+
+[tasks.clean]
+description = "Clean build artifacts"
+run = "cargo clean"
+
+[tasks.doc]
+description = "Generate documentation"
+run = "cargo doc --no-deps"
+
+[tasks.doc-open]
+description = "Generate and open documentation"
+run = "cargo doc --no-deps --open"
+
+[tasks.audit]
+description = "Run security audit"
+run = "cargo audit"
+
+[tasks.ci]
+description = "Run all CI checks"
+run = "mise run lint && mise run test && mise run build"
+
+[tasks.install-git-hooks]
+description = "Install mise tools and the repository pre-commit hook"
+run = '''
+mise install
+
+hooks_path=$(git config --local --get core.hooksPath || true)
+if [ "$hooks_path" = ".git/hooks" ]; then
+  git config --local --unset-all core.hooksPath
+  hooks_path=""
+fi
+
+if [ -z "$hooks_path" ]; then
+  mise exec -- pre-commit install
+else
+  mise exec -- pre-commit validate-config .pre-commit-config.yaml
+  echo "Using existing custom Git hooks path: $hooks_path"
+fi
+'''

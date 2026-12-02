@@ -1,0 +1,14 @@
+{
+  "variables": {
+    "AUTHOR_EMAIL": "",
+    "AUTHOR_NAME": "",
+    "DESCRIPTION": "A Rust project",
+    "EDITION": 2024,
+    "HAS_AUTHOR": false,
+    "HOMEPAGE": "https://github.com/tacogips/soko",
+    "PROJECT_NAME": "soko",
+    "REPOSITORY": "https://github.com/tacogips/soko",
+    "RUST_VERSION": "1.100.0",
+    "VERSION": "0.1.0"
+  }
+}

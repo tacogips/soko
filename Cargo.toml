@@ -1,0 +1,38 @@
+[package]
+name = "soko"
+version = "0.1.0"
+edition = "2024"
+description = "A Rust project"
+
+homepage = "https://github.com/tacogips/soko"
+repository = "https://github.com/tacogips/soko"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+# Add your dependencies here
+
+[dev-dependencies]
+
+[profile.dev]
+# Keep line numbers for backtraces while cutting debug info size and link time.
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+# Skip debug info for third-party dependencies in dev builds to accelerate codegen and linking.
+debug = 0
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[[bin]]
+name = "soko"
+path = "src/main.rs"
+
+[lib]
+name = "soko"
+path = "src/lib.rs"
