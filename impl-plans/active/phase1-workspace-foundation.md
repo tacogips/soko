@@ -110,9 +110,12 @@ Convert the single-crate `soko` starter repository (currently `Cargo.toml` + pla
 ## Verification & Acceptance Criteria
 
 ### Verification Commands
-1. `CARGO_TERM_QUIET=true mise exec -- cargo check --workspace --all-targets` -> exits `0`, resolving all 4 workspace crates and writing `Cargo.lock`.
-2. `CARGO_TERM_QUIET=true mise exec -- cargo tree -p soko-s3-core -e normal` -> exits `0`; output contains neither `tokio` nor `hyper`.
-3. `CARGO_TERM_QUIET=true mise run fmt-check && CARGO_TERM_QUIET=true mise run clippy` -> exits `0` with zero warnings.
+All Cargo and `mise` build/lint commands for this plan MUST set:
+`CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-workspace-foundation" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-workspace-foundation/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation"`
+
+1. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-workspace-foundation" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-workspace-foundation/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation" mise exec -- cargo check --workspace --all-targets` -> exits `0`, resolving all 4 workspace crates and writing `Cargo.lock`.
+2. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-workspace-foundation" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-workspace-foundation/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation" mise exec -- cargo tree -p soko-s3-core -e normal` -> exits `0`; output contains neither `tokio` nor `hyper`.
+3. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-workspace-foundation" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-workspace-foundation/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation" mise run fmt-check && CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-workspace-foundation" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-workspace-foundation/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-workspace-foundation" mise run clippy` -> exits `0` with zero warnings.
 4. `test ! -e src/lib.rs && test ! -e src/main.rs` -> exits `0`.
 
 ### Completion Criteria
@@ -122,6 +125,11 @@ Convert the single-crate `soko` starter repository (currently `Cargo.toml` + pla
 - [ ] All four crates compile cleanly and `Cargo.lock` is generated.
 - [ ] `soko-s3-core` has zero async runtime dependencies.
 - [ ] Progress log updated.
+
+## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: Authorized generated build and sccache output locations for `phase1-workspace-foundation` (previously blocked because `artifactRoots` was empty while Cargo/mise resolved `target/` and `.mise/cache/sccache` inside the repository).
+- **Decision**: Authorized dedicated per-plan `artifactRoots` (also declared in `writePaths`, gitignored) at `target/plans/phase1-workspace-foundation` and `.mise/cache/sccache-plans/phase1-workspace-foundation`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on every Cargo/`mise` command so writes stay strictly inside those roots without colliding with `target/riela-runs` or sibling plans in later waves.
 
 ---
 

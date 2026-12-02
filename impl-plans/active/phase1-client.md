@@ -162,9 +162,17 @@ pub struct UploadOptions { pub part_size: u64, pub multipart_threshold: u64, pub
   - Exit code mapping for `403 -> 3`, `404 -> 4`, `412/416 -> 5`, `304` -> `0` (default) / `6` (`--fail-on-304`).
 
 ### Verification Commands
-1. `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-client` -> exits `0`, all SDK & CLI tests pass.
-2. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-client --all-targets -- -D warnings` -> exits `0` with zero warnings.
-3. `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p soko-client -- --check` -> exits `0`.
+All Cargo/`mise` commands for this plan MUST set:
+`CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-client" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-client/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-client"`
+
+1. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-client" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-client/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-client" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-client` -> exits `0`, all SDK & CLI tests pass.
+2. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-client" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-client/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-client" mise exec -- cargo clippy -p soko-client --all-targets -- -D warnings` -> exits `0` with zero warnings.
+3. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-client" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-client/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-client" mise exec -- cargo fmt -p soko-client -- --check` -> exits `0`.
+
+## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: Authorized isolated generated build and sccache output locations for Wave 3 parallel execution without clashing with sibling `phase1-server` or `target/riela-runs`.
+- **Decision**: Authorized per-plan `artifactRoots` (and matching `writePaths`) at `target/plans/phase1-client` and `.mise/cache/sccache-plans/phase1-client`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on all verification commands.
 
 ---
 

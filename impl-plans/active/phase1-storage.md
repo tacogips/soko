@@ -211,9 +211,17 @@ impl StorageEngine {
     - Unreadable `redb` during uncertain-commit reconciliation (`on_reconcile_read` error) -> skips rollback and blob unlink so subsequent retry/abort after recovery resolves authoritative `redb` state.
 
 ### Verification Commands
-1. `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage` -> exits `0`, all storage & fault-injection tests pass.
-2. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage --all-targets -- -D warnings` -> exits `0` with zero warnings.
-3. `CARGO_TERM_QUIET=true mise exec -- cargo fmt -p soko-storage -- --check` -> exits `0`.
+All Cargo/`mise` commands for this plan MUST set:
+`CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-storage" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-storage/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-storage"`
+
+1. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-storage" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-storage/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-storage" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run -p soko-storage` -> exits `0`, all storage & fault-injection tests pass.
+2. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-storage" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-storage/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-storage" mise exec -- cargo clippy -p soko-storage --all-targets -- -D warnings` -> exits `0` with zero warnings.
+3. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-storage" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-storage/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-storage" mise exec -- cargo fmt -p soko-storage -- --check` -> exits `0`.
+
+## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: Authorized isolated generated build and sccache output locations for Wave 2 parallel execution without clashing with sibling `phase1-s3-core` or `target/riela-runs`.
+- **Decision**: Authorized per-plan `artifactRoots` (and matching `writePaths`) at `target/plans/phase1-storage` and `.mise/cache/sccache-plans/phase1-storage`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on all verification commands.
 
 ---
 

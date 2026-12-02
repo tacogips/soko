@@ -72,11 +72,19 @@ Test cases invoking `soko_client::cli::run_cli` and/or compiled `soko-client` an
 ## Verification & Acceptance Criteria
 
 ### Verification Commands (Full Phase 1 Workspace Acceptance Gates)
-1. `CARGO_TERM_QUIET=true mise exec -- cargo build --workspace` -> exits `0`, builds all 4 crates and both binaries (`soko`, `soko-client`).
-2. `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --workspace` -> exits `0`, all unit, property, and E2E tests pass.
-3. `CARGO_TERM_QUIET=true mise run fmt-check && CARGO_TERM_QUIET=true mise run clippy` -> exits `0` with zero warnings.
+All Cargo/`mise` build/test/lint commands for this plan MUST set:
+`CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-e2e-integration" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-e2e-integration/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-e2e-integration"`
+
+1. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-e2e-integration" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-e2e-integration/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-e2e-integration" mise exec -- cargo build --workspace` -> exits `0`, builds all 4 crates and both binaries (`soko`, `soko-client`).
+2. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-e2e-integration" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-e2e-integration/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-e2e-integration" NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --workspace` -> exits `0`, all unit, property, and E2E tests pass.
+3. `CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-e2e-integration" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-e2e-integration/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-e2e-integration" mise run fmt-check && CARGO_TERM_QUIET=true CARGO_TARGET_DIR="$PWD/target/plans/phase1-e2e-integration" CARGO_BUILD_BUILD_DIR="$PWD/target/plans/phase1-e2e-integration/build" SCCACHE_DIR="$PWD/.mise/cache/sccache-plans/phase1-e2e-integration" mise run clippy` -> exits `0` with zero warnings.
 4. `for f in verification/Smoke.lean verification/ByteRange.lean verification/StorageEngine.lean verification/Conditional.lean verification/ClientRangePlan.lean verification/AuthCapability.lean; do mise run verify:lean "$f" || exit $?; done` -> exits `0` for all 6 Lean files.
 5. `find crates -name '*.rs' -exec wc -l {} + | awk '$1 >= 1000 && $2 != "total" { exit 1 }'` -> exits `0` (every `.rs` file strictly `< 1000` lines).
+
+## Amendment 2026-12-02 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker addressed**: Authorized isolated generated build and sccache output locations for Wave 4 workspace verification without touching unowned `target/` or `.mise/cache/sccache` roots.
+- **Decision**: Authorized per-plan `artifactRoots` (and matching `writePaths`) at `target/plans/phase1-e2e-integration` and `.mise/cache/sccache-plans/phase1-e2e-integration`, and pinned `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and `SCCACHE_DIR` on all Cargo/`mise` commands.
 
 ### Completion Criteria
 - [ ] `crates/soko-server/Cargo.toml` dev-dependency on `soko-client` added and `Cargo.lock` updated cleanly.
