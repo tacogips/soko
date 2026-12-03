@@ -21,7 +21,7 @@ Fix all audited correctness, concurrency, durability, and unsafe-code soundness 
 - Do **not** modify `Cargo.toml`, `Cargo.lock`, or `crates/soko-storage/Cargo.toml` (all manifests are read-only after Plan 0).
 - Do **not** touch `crates/soko-s3-core/`, `crates/soko-server/`, `crates/soko-client/`, `verification/*.lean`, or `design-docs/`.
 - Do **not** break existing signatures of `put_packed`, `publish_blob_with_derived`, or `FdProvider::open_with_permit` called by existing tests; add new destination-instance-checked methods additively.
-- Do **not** extend `crates/soko-storage/tests/packed_and_compaction.rs` (987 lines). Only make minimal compatibility updates to `crates/soko-storage/tests/read_backend.rs` (keeping it strictly `< 1000` lines, at or below its current 980 lines); place all new tests in the dedicated audit test files listed in `writePaths`.
+- Do **not** grow `crates/soko-storage/tests/packed_and_compaction.rs` (currently 987 lines) or `crates/soko-storage/tests/read_backend.rs` (currently 980 lines): only make the minimal compatibility updates authorized in this plan (including Amendment 2026-12-03 round 1 for `compaction_skips_concurrent_overwrite_and_accounts_dead_copy` in `packed_and_compaction.rs`), keeping both files strictly `< 1000` lines and placing all new regression tests in `audit_storage_regressions.rs` and `audit_read_backend_soundness.rs`.
 
 ---
 
@@ -42,6 +42,7 @@ Fix all audited correctness, concurrency, durability, and unsafe-code soundness 
   - `crates/soko-storage/src/read_backend.rs`
   - `crates/soko-storage/src/read_backend_slot.rs`
   - `crates/soko-storage/src/read_ops.rs`
+  - `crates/soko-storage/tests/packed_and_compaction.rs`
   - `crates/soko-storage/tests/read_backend.rs`
   - `crates/soko-storage/tests/audit_storage_regressions.rs`
   - `crates/soko-storage/tests/audit_read_backend_soundness.rs`
@@ -227,7 +228,8 @@ impl<R: RingDriver> ManagedRingBackend<R> {
 ```bash
 CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-3 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-storage
 CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-3 RUSTC_WRAPPER= cargo clippy --locked -p soko-storage --all-targets -- -D warnings
-CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-storage/src/*.rs crates/soko-storage/tests/read_backend.rs crates/soko-storage/tests/audit_storage_regressions.rs crates/soko-storage/tests/audit_read_backend_soundness.rs
+CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-storage/src/*.rs crates/soko-storage/tests/packed_and_compaction.rs crates/soko-storage/tests/read_backend.rs crates/soko-storage/tests/audit_storage_regressions.rs crates/soko-storage/tests/audit_read_backend_soundness.rs
+test "$(wc -l < crates/soko-storage/tests/packed_and_compaction.rs)" -lt 1000
 test "$(wc -l < crates/soko-storage/tests/read_backend.rs)" -lt 1000
 ```
 On Linux hosts supporting `io_uring`, additionally run:
@@ -247,7 +249,24 @@ CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 C
 - [ ] `cargo clippy --locked -p soko-storage --all-targets -- -D warnings` exits `0`
 - [ ] Every file under `crates/soko-storage/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
 
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: Existing integration test `compaction_skips_concurrent_overwrite_and_accounts_dead_copy` in `crates/soko-storage/tests/packed_and_compaction.rs:634` asserted that compaction commits a zero-live replacement segment (`(committed_len: 44, live_bytes: 0)`) and requires a second compaction pass to remove it, directly conflicting with this plan's accepted contract (`compaction.rs`: omit inserting `replacement_id` into `meta::SEGMENTS` and unlink the unused replacement segment file immediately when `live_bytes == 0` at commit time). `packed_and_compaction.rs` was outside this plan's original `writePaths`.
+- **Decision & Contract**:
+  1. Authorize exact extra repository path `crates/soko-storage/tests/packed_and_compaction.rs` (currently 987 lines; owned by no other plan across Waves 2–4) in this plan's `writePaths`.
+  2. Scope edits in `crates/soko-storage/tests/packed_and_compaction.rs` strictly to updating `compaction_skips_concurrent_overwrite_and_accounts_dead_copy` (lines 621–651) for the accepted `live_bytes == 0` omission/unlink behavior: assert `report.objects_relocated == 0`, `report.bytes_reclaimed > 0`, `segments.get(2).unwrap().is_none()`, `!dir.path().join("segments/seg-00000002.dat").exists()`, and that reopening the engine still reads the concurrently overwritten `"new"` payload cleanly with no zero-live replacement segment in `meta::SEGMENTS` (removing the obsolete second-pass cleanup assertion). Keep `packed_and_compaction.rs` strictly `< 1000` lines (at or below 987 lines) and keep all new regression tests in `audit_storage_regressions.rs` and `audit_read_backend_soundness.rs`.
+  3. On re-dispatch, also finish the remaining items logged from the interrupted attempt before completing: fix the outdated constructor call at `crates/soko-storage/tests/read_backend.rs:838`, resolve the three clippy `-D warnings` diagnostics, format `crates/soko-storage/tests/audit_read_backend_soundness.rs`, add the deterministic park-before-notify and minimum-budget waiter regression tests in `crates/soko-storage/tests/audit_read_backend_soundness.rs`, and pass all verification commands (`nextest`, `clippy -D warnings`, `rustfmt --check`, and `< 1000` line checks for both `packed_and_compaction.rs` and `read_backend.rs`).
+
 ## Progress Log
 
 ### Session: 2026-12-03
 - **Status**: Planned (ready for Wave 2 execution after Plan 0).
+
+### Session: 2026-12-03 (implementation attempt)
+- **Status**: In progress; acceptance criteria remain unchecked.
+- Implemented partial bucket snapshot, derivative validation, compaction, multipart, platform I/O, and ring admission/retention changes with initial regression coverage. Changes require integration and soundness review.
+- Blocked by `crates/soko-storage/tests/packed_and_compaction.rs`, outside this plan's write paths: `compaction_skips_concurrent_overwrite_and_accounts_dead_copy` expects the zero-live replacement segment that this plan requires omitting. Amend ownership and update that test before the full suite can pass.
+- Current nextest build fails at `tests/read_backend.rs:838` due to outdated constructor arguments; clippy reports three warnings as errors; rustfmt check fails on the new ring test. Logs are under `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-3-storage-hardening/`.
+- Deterministic park-before-notify and minimum-budget waiter regression coverage remains outstanding. Complete implementation and rerun all plan gates after scope is amended.

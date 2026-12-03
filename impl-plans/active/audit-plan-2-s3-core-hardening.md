@@ -2,7 +2,7 @@
 
 **Plan ID**: `audit-plan-2-s3-core-hardening`
 **Wave**: 2 (Depends on `audit-plan-0-deps-foundation`; runs in parallel with `audit-plan-3-storage-hardening`)
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-soko-client.md#layer-1-soko-s3-core-sans-io`, `design-docs/specs/architecture.md#layer-breakdown`, `design-docs/specs/design-storage-engine.md#http-boundary-range--conditional-evaluation`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -15,7 +15,7 @@ Fix all audited Sans I/O protocol, SigV4, routing, RFC 9110 `Range` & conditiona
 
 ### Non-Goals
 - Do **not** modify `Cargo.toml`, `Cargo.lock`, or `crates/soko-s3-core/Cargo.toml` (all manifests are read-only after Plan 0).
-- Do **not** touch `crates/soko-storage/`, `crates/soko-server/`, `crates/soko-client/`, `verification/*.lean`, or `design-docs/`.
+- Do **not** touch `crates/soko-storage/`, `crates/soko-server/` (except the narrow coordinated `ListObjectsV2Result` caller update in `crates/soko-server/src/ops_bucket.rs` authorized by Amendment 2026-12-03 round 1), `crates/soko-client/`, `verification/*.lean`, or `design-docs/`.
 - Do **not** add any async runtime dependency or `unsafe` code.
 
 ---
@@ -32,8 +32,10 @@ Fix all audited Sans I/O protocol, SigV4, routing, RFC 9110 `Range` & conditiona
   - `crates/soko-s3-core/src/types.rs`
   - `crates/soko-s3-core/src/xml.rs`
   - `crates/soko-s3-core/src/xml_tree.rs`
+  - `crates/soko-s3-core/tests/sigv4_and_xml.rs`
   - `crates/soko-s3-core/tests/xml_parser_invariants.rs`
   - `crates/soko-s3-core/tests/audit_regressions.rs`
+  - `crates/soko-server/src/ops_bucket.rs`
   - `impl-plans/active/audit-plan-2-s3-core-hardening.md`
 - **`sharedPaths`**: `[]`
 - **`artifactRoots`**: `[]`
@@ -112,7 +114,7 @@ pub fn parse_if_range(raw: &str) -> Result<IfRangeHeader, CoreError>
 - `xml.rs` & `crates/soko-s3-core/tests/xml_parser_invariants.rs`:
   - Enforce `DeleteObjects` `1..=1000` keys and `CompleteMultipartUpload` `1..=10000` non-empty parts.
   - Update `crates/soko-s3-core/tests/xml_parser_invariants.rs:70` (`at_limit` depth-64 fixture) to include a valid `<Object><Key>k</Key></Object>` entry inside `<Delete>` so it continues testing `MAX_XML_DEPTH = 64` while satisfying the `1..=1000` key count contract.
-  - `parse_list_objects_v2_xml`: support optional `<Prefix>`, multiple sibling `<Prefix>` elements under `<CommonPrefixes>`, and `<EncodingType>url</EncodingType>` URL-decoding of `<Key>`, `<Prefix>`, `<StartAfter>`, `<ContinuationToken>`, `<NextContinuationToken>`, and `<CommonPrefixes><Prefix>` (note S3 `url` encoding treats `+` as space per AWS S3 `encoding-type=url` or percent-decoding).
+  - `ListObjectsV2Result`, `encode_list_objects_v2_xml`, and `parse_list_objects_v2_xml` (updated per Amendment 2026-12-03 round 1): expose `pub start_after: Option<String>` and `pub continuation_token: Option<String>` on `ListObjectsV2Result`; emit `<StartAfter>` / `<ContinuationToken>` in `encode_list_objects_v2_xml` when `Some`; support optional `<Prefix>`, multiple sibling `<Prefix>` elements under `<CommonPrefixes>`, and `<EncodingType>url</EncodingType>` URL-decoding of `<Key>`, `<Prefix>`, `<StartAfter>`, `<ContinuationToken>`, `<NextContinuationToken>`, and `<CommonPrefixes><Prefix>` (note S3 `url` encoding treats `+` as space per AWS S3 `encoding-type=url` alongside percent-decoding); update the two existing struct literals in `crates/soko-s3-core/tests/sigv4_and_xml.rs` (lines 359, 441) and the single server caller in `crates/soko-server/src/ops_bucket.rs` (line 64, passing `start_after: options.start_after.clone()` and `continuation_token: options.continuation_token.clone()`).
   - Add helper to detect S3's embedded `<Error>` XML body inside an HTTP `200` `CompleteMultipartUpload` response:
 ```rust
 /// Parses CompleteMultipartUpload XML on HTTP 200, returning Err(S3Error) if the body is an embedded <Error>.
@@ -152,20 +154,57 @@ pub fn parse_complete_multipart_result_or_error_xml(input: &str) -> Result<Compl
 ```bash
 CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-2 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-2 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-s3-core
 CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-2 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-2 RUSTC_WRAPPER= cargo clippy --locked -p soko-s3-core --all-targets -- -D warnings
-CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-s3-core/src/*.rs crates/soko-s3-core/tests/xml_parser_invariants.rs crates/soko-s3-core/tests/audit_regressions.rs
+CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-s3-core/src/*.rs crates/soko-s3-core/tests/sigv4_and_xml.rs crates/soko-s3-core/tests/xml_parser_invariants.rs crates/soko-s3-core/tests/audit_regressions.rs crates/soko-server/src/ops_bucket.rs
+test "$(wc -l < crates/soko-s3-core/tests/sigv4_and_xml.rs)" -lt 1000
 ```
 
 ---
 
 ## Completion Criteria
 
-- [ ] All `soko-s3-core` fixes implemented with zero `unsafe` and zero async dependencies
+- [ ] All `soko-s3-core` fixes implemented with zero `unsafe` and zero async dependencies (including `ListObjectsV2Result::{start_after, continuation_token}` and coordinated caller updates in `sigv4_and_xml.rs` and `ops_bucket.rs`)
 - [ ] All regression cases added in `crates/soko-s3-core/tests/audit_regressions.rs`
 - [ ] `cargo nextest run --locked -p soko-s3-core` passes (`0` failed, `0` skipped)
 - [ ] `cargo clippy --locked -p soko-s3-core --all-targets -- -D warnings` exits `0`
 - [ ] Owned files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines
 
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: `ListObjectsV2Result` in `crates/soko-s3-core/src/xml.rs` had no `start_after` or `continuation_token` fields, forcing `parse_list_objects_v2_xml` to discard validated/decoded `<StartAfter>` and `<ContinuationToken>` values because the two existing struct-literal callers (`crates/soko-s3-core/tests/sigv4_and_xml.rs` and `crates/soko-server/src/ops_bucket.rs`) were outside this plan's original `writePaths`.
+- **Decision & Contract**:
+  1. Authorize exact extra repository paths in this plan's `writePaths`:
+     - `crates/soko-s3-core/tests/sigv4_and_xml.rs` (currently 737 lines; owned by no other plan)
+     - `crates/soko-server/src/ops_bucket.rs` (currently 120 lines; owned by no other plan across Waves 2–4, including Plan 4)
+  2. Extend `soko_s3_core::xml::ListObjectsV2Result` (`crates/soko-s3-core/src/xml.rs:172`) with:
+```rust
+pub struct ListObjectsV2Result {
+    pub name: String,
+    pub prefix: String,
+    pub start_after: Option<String>,
+    pub continuation_token: Option<String>,
+    pub max_keys: u32,
+    pub is_truncated: bool,
+    pub next_continuation_token: Option<String>,
+    pub contents: Vec<ObjectItem>,
+    pub common_prefixes: Vec<String>,
+}
+```
+  3. Update `encode_list_objects_v2_xml` (`crates/soko-s3-core/src/xml.rs:255`) to emit `<StartAfter>` when `result.start_after` is `Some` and `<ContinuationToken>` when `result.continuation_token` is `Some` (omitting either element when `None`, validated through `checked_xml`).
+  4. Update `parse_list_objects_v2_xml` (`crates/soko-s3-core/src/xml.rs:323`) to populate `start_after` and `continuation_token` with the validated and URL-decoded (`EncodingType=url`) `Option<String>` values instead of discarding them.
+  5. Update the two struct literals in `crates/soko-s3-core/tests/sigv4_and_xml.rs` (lines 359 and 441) and the single struct literal in `crates/soko-server/src/ops_bucket.rs` (lines 31 and 64, cloning `options.start_after` and `options.continuation_token` before moving `options` into `spawn_blocking` and assigning them on `ListObjectsV2Result`). Do not add new tests to `sigv4_and_xml.rs` and do not make unrelated edits to `ops_bucket.rs`.
+  6. Add regression assertions in `crates/soko-s3-core/tests/audit_regressions.rs` verifying that `parse_list_objects_v2_xml` with `<EncodingType>url</EncodingType>` returns decoded `start_after` and `continuation_token` on `ListObjectsV2Result`, and that `encode_list_objects_v2_xml` round-trips `Some(...)` and omits `None`.
+- **Same-Wave Safety & Verification Scope**: Workspace-wide `rg ListObjectsV2Result crates/` confirms no other struct literals exist in any crate. Neither added path overlaps with Wave 2 sibling `audit-plan-3-storage-hardening` or Wave 3/4 plans (`audit-plan-4`, `audit-plan-5`, `audit-plan-6`). Per-plan compilation/tests remain scoped to `-p soko-s3-core` during Wave 2 (while sibling Plan 3 edits `soko-storage`), with `rustfmt --edition 2024 --check` covering both added files; full `soko-server` build/test verification runs at reconciliation/integration review and Wave 3 Plan 4.
+
 ## Progress Log
 
 ### Session: 2026-12-03
 - **Status**: Planned (ready for Wave 2 execution after Plan 0).
+
+### Session: 2026-12-03 — implementation
+- Implemented protocol, signature, routing, range, conditional, endpoint, and XML hardening; regression and verification outcomes are recorded in plan-local evidence.
+- Completion criteria remain pending final-source verification and review.
+
+- Final-source verification: nextest 49 passed, 0 failed, 0 skipped; clippy and rustfmt exited 0. Logs: `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-2-s3-core-hardening/verification/*-final-2.log`.
+- Open ownership issue: `ListObjectsV2Result` has no fields for decoded `StartAfter` and `ContinuationToken`; exposing them requires migrating struct literals in `crates/soko-server/src/ops_bucket.rs` and `crates/soko-s3-core/tests/sigv4_and_xml.rs`, outside this plan’s write scope. Values are currently validated then discarded.
