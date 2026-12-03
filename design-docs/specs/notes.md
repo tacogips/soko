@@ -73,3 +73,32 @@ Priority order:
 6. Zero-copy `sendfile()` (Linux + macOS `TCP_NOPUSH` header completion and bounded `sendfile(..., NULL, 0)`, gated on framing & keep-alive tests)
 7. Packed Object Storage (small objects < threshold, Haystack-style)
 8. `io_uring` (Linux NVMe, only if benchmarks show `pread`/`sendfile` syscall saturation)
+
+---
+
+## Security Audit, Dependency Hygiene, and Rollout Constraints
+
+### Dependency Security (`cargo audit --no-fetch`)
+
+Audit remediation resolves all known RustSec advisories and unmaintained/yanked crates detected in `Cargo.lock`:
+- **Upgrade `quick-xml` (`0.38.4` -> `>= 0.41`, locally cached `0.41.0`/`0.42.0`)**: Eliminates `RUSTSEC-2026-0195` (unbounded namespace-declaration allocation DoS, CVSS 7.5) and `RUSTSEC-2026-0194` (quadratic duplicate-attribute check, CVSS 7.5).
+- **Remove unmaintained `rustls-pemfile` (`RUSTSEC-2025-0134`)**: Replace PEM cert/key parsing in `soko-server/src/tls.rs` and `soko-client/src/transport.rs` with `rustls-pki-types` (`PemObject`), already a transitive dependency of `rustls 0.23`.
+- **Replace yanked `pin-project-lite 0.2.18`**: Update `Cargo.lock` to a non-yanked version (e.g., cached `0.2.17` or newer non-yanked release if available) so `cargo audit --no-fetch` reports zero vulnerabilities and zero warnings.
+- **Remove unused crate dependencies**: Drop unused `bytes`/`base64` from `crates/soko-s3-core/Cargo.toml`, unused `thiserror` from `crates/soko-server/Cargo.toml`, and unused `anyhow` from `crates/soko-client/Cargo.toml` (while wiring `tracing-subscriber` in both `soko-server` and `soko-client`).
+
+### Module Size, Merge Partitioning, and Verification Constraints
+
+- **1000-Line Source Limit**: Every Rust source file under `crates/` (both `src/` and `tests/`) MUST remain strictly under `1000` lines. Before adding fixes to `crates/soko-server/src/ops_object.rs` (currently `929` lines), split it cleanly into cohesive read/write submodules (preserving its public module facade). Add new regression tests in dedicated test files rather than extending files already near the limit (`crates/soko-storage/tests/packed_and_compaction.rs` at `987`, `crates/soko-storage/tests/read_backend.rs` at `980`, `crates/soko-server/tests/e2e_phase2_sendfile_packed.rs` at `920`).
+- **Disjoint Ownership, Exclusive Shared Manifest Owner, and Sequencing for Implementation Plans**: Partition audit remediation work cleanly by ownership boundary to eliminate cross-plan merge conflicts and lockfile drift:
+  0. **Plan 0 (Prerequisite Foundation — Exclusive Shared Manifest & Dependency Audit Owner)**: Exclusively owns root `Cargo.toml`, `Cargo.lock`, coordinated dependency edits across `crates/*/Cargo.toml`, and only the minimal compile-clean adapter adjustments needed so `cargo check --workspace --locked` and `cargo audit --no-fetch` pass immediately (`quick-xml >= 0.41`, removing `rustls-pemfile` and migrating PEM parsing in `soko-server/src/tls.rs` and `soko-client/src/transport.rs` to `rustls-pki-types`, updating yanked `pin-project-lite` in `Cargo.lock`, dropping unused crate deps). **No other plan may modify root `Cargo.toml`, `Cargo.lock`, or crate `Cargo.toml` dependency declarations.**
+  1. **Plan 1 (Lean 4 Formal Verification — Independent / Parallelizable with Plan 0)**: Exclusively owns `verification/*.lean` (Lean 4 formal theorem extensions & alignments verified via `mise exec -- lean -DwarningAsError=true -- <file>`).
+  2. **Plan 2 (`crates/soko-s3-core/` — Depends on Plan 0)**: Protocol, SigV4, routing, Range, conditional parsers, XML codecs against Plan 0's already-resolved `quick-xml >= 0.41` lockfile (manifests read-only).
+  3. **Plan 3 (`crates/soko-storage/` — Depends on Plan 0)**: Lock-free `get_pinned` / `get_pinned_with_bucket` + bucket cache + commit-time derivative instance validation, `PlatformIo` `EINTR`/advisory hints/`copy_file_seam`, compaction Linux `DONTNEED`, multipart `upload_locks`, `read_backend.rs` whole-batch unwind/per-ring cap/stray-CQE/process-wide retirement soundness (manifests read-only).
+  4. **Plan 4 (`crates/soko-server/` — Depends on Plans 0, 2, 3)**: Split `ops_object.rs`, Soko-owned `HTTP/1.1` `Host` validation + `fast_read` handoff parity, consistent `(BucketMeta, Option<PinnedObject>)` read/copy auth, derivatives TOCTOU & commit-time instance checks & `qpdf` cap, `verified_xml` upfront cap, `sendfile`/accept/TLS timeout & `ConnectionPermit` lifetime, `--log-level` / `RUST_LOG`, CLI validation, `<RequestId>` & `BucketAlreadyOwnedByYou` (manifests read-only).
+  5. **Plan 5 (`crates/soko-client/` — Depends on Plans 0, 2)**: Timeouts, `ListObjectsV2` pagination, `get_object_stream_with_options`, bounded unknown-length stdin multipart `upload_reader` / `put -`, `cat --range` validation & stderr reporting, `CachedClient` strict `200`/atomic cleanup/auth_scope, `download`/`reader`/`upload`/`bench` fixes, exit-code `1` vs `2`, `RUST_LOG` (manifests read-only).
+  6. **Plan 6 (Documentation & Final E2E Verification — Depends on Plans 0–5)**: `README.md` updated to Phases 1–3 + audit state, full workspace `--locked` tests/fmt/clippy/release/`cargo audit --no-fetch`/Lean verification.
+- **Locked Resolution & Sandboxed Fanout Rule (`artifactRoots: []`)**:
+  - Every Terra fanout plan/manifest MUST explicitly set **`artifactRoots: []` (empty)** and MUST invoke all Cargo commands through the exact external build/cache directory prefix: `CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-<plan-id> CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-<plan-id> RUSTC_WRAPPER= cargo ...` (keeping `CARGO_HOME` at `~/.cargo`) so zero build or cache artifacts are written to `target/` or `.mise/cache/sccache/`.
+  - Plan 0 verifies `cargo check --workspace --locked` and `cargo audit --no-fetch` (zero vulnerabilities, zero unmaintained/yanked warnings) using that external prefix; all dependent fanout plans (Plans 2–6) run Cargo checks/tests with `--locked` against Plan 0's resolved lockfile so no fanout worker rewrites `Cargo.lock`.
+  - Keep all commits local (`gitPush: false`), omit any AI tool attribution or `Co-Authored-By` trailers, and obey the Git Email Privacy Gate in `AGENTS.md`.
+- **Platform Compatibility**: Preserve first-class macOS (Darwin/APFS) and Linux compatibility with zero Linux-only crate dependencies enabled on macOS.

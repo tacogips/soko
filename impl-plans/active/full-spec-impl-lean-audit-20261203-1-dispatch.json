@@ -1,0 +1,368 @@
+{
+  "taskId": "full-spec-impl-lean-audit-20261203-1",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "main",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "f7cac5ca649e05b7b13709caee3f2ef41defe534",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/design-soko-client.md",
+    "design-docs/specs/design-storage-engine.md",
+    "design-docs/specs/notes.md"
+  ],
+  "evidenceRoot": "tmp/full-spec-impl-lean-audit-20261203-1",
+  "reviewContext": {
+    "issueReference": "local:full-spec-impl-lean-audit",
+    "userProblem": "Audit all specifications (design-docs/specs/*), the full Phase 1-3 Rust implementation (crates/*), and all Lean 4 formal proofs (verification/*.lean), then implement and verify concrete correctness, security, unsafe-code soundness, production-readiness, spec-alignment, and Lean 4 formal-verification improvements across soko-s3-core, soko-storage, soko-server, soko-client, verification/*.lean, and README.md.",
+    "requiredOutcomes": [
+      "Every identified spec, implementation, unsafe-code, dependency-audit, and Lean 4 formal-verification gap is documented, fixed, and covered by deterministic regression tests.",
+      "All workspace tests pass with `mise exec -- cargo nextest run --workspace` (0 failed, 0 skipped).",
+      "Formatting (`cargo fmt --all -- --check`), clippy (`-D warnings`), `--release` build, and `cargo audit --no-fetch` (0 vulnerabilities, 0 unmaintained/yanked warnings) pass cleanly.",
+      "Every Lean 4 file in `verification/*.lean` passes `mise exec -- lean -DwarningAsError=true -- <file>` with zero `sorry` and zero custom axioms.",
+      "Every Rust file under `crates/` is strictly under 1000 lines and contains zero TODO/FIXME/todo!()/unimplemented!() placeholders."
+    ],
+    "nonGoals": [
+      "Distributed consensus, replication, erasure coding, or full-text/metadata search indexing.",
+      "Replacing the OS Page Cache / Unified Buffer Cache with a general-purpose full-object data cache.",
+      "Adding Linux-only crate dependencies outside `[target.'cfg(target_os = \"linux\")'.dependencies]` or breaking first-class macOS builds.",
+      "Archiving implementation plans into `impl-plans/completed/` or modifying `impl-plans/README.md` during fanout execution.",
+      "Pushing commits to a remote repository (`gitPush: false`)."
+    ],
+    "constraints": [
+      "Follow AGENTS.md: use CARGO_TERM_QUIET=true and mise exec for Cargo commands; keep every Rust source file strictly under 1000 lines; follow .claude/skills/rust-coding-standards/.",
+      "CRITICAL FOR TERRA FANOUT PLANS: Pass external build/cache directories outside the repo (`CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-<plan-id> CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-<plan-id> RUSTC_WRAPPER= cargo ...`, keeping CARGO_HOME at ~/.cargo and artifactRoots empty) so zero build/cache artifacts are written to target/ or .mise/cache/sccache/ during sandboxed fanout.",
+      "All plans after Plan 0 run Cargo commands with `--locked` against Plan 0's audited `Cargo.lock`.",
+      "Invoke Lean 4 via `mise exec -- lean -DwarningAsError=true -- <file>` across all `verification/*.lean` files with zero `sorry` and zero custom axioms.",
+      "Preserve macOS (Darwin/APFS) and Linux first-class compatibility (no Linux-only crate dependencies enabled on macOS).",
+      "Keep all commits local (`gitPush: false`), obey the Git Email Privacy Gate in AGENTS.md, and never add AI tool attribution or Co-Authored-By lines to commit messages."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "DESIGN-001: Authorize-before-absence bucket-instance-bound reads/copies via `BucketReadSnapshot` (`get_pinned_with_bucket`) and unconditional commit-time live source & destination `bucket_id` validation across packed and blob derivative publication (including vacant destination keys).",
+        "rationale": "Prevents bucket delete-and-recreate races from leaking private replacement bucket data under stale public metadata, eliminates missing-bucket existence oracles, and blocks stale derivative publication into recreated or wider-audience destination buckets."
+      },
+      {
+        "decision": "DESIGN-002: Soko-owned HTTP-version-aware `Host` validation (`validate_and_normalize_request_host` preserving 2-arg `normalize_request_host`) paired with `sendfile::try_parse_eligible_request` handoff parity.",
+        "rationale": "Ensures HTTP/1.1 missing, duplicate (including identical same-value duplicates), or malformed `Host` headers produce identical `400 InvalidRequest` responses across `--zero-copy auto` and `--zero-copy off` while preserving HTTP/1.0 absent-Host and HTTP/2 `:authority` semantics."
+      },
+      {
+        "decision": "DESIGN-003: Exclusive process-wide `io_uring` admission (`PROCESS_IO_URING_STATE: Available | Active | Retired` + `ProcessIoUringLease` acquired before driver construction), per-batch `<= sq_capacity` bypass to `PreadBackend`, whole-batch unwind guard, stray-CQE attribution, and strict park-before-replenish via two-phase `BufferLease::detach_without_replenish` -> `RETIRED_URING_SINK` -> `BufferPoolReplenishToken::replenish()`.",
+        "rationale": "Eliminates concurrent ring-slot races, use-after-free on unwind or stray CQEs, and premature buffer/FD replenishment before unsettled kernel buffers are safely parked."
+      },
+      {
+        "decision": "DESIGN-004: Bounded unknown-length streaming multipart upload (`upload_reader` / `soko-client put -`) with upfront `multipart_threshold <= stream_part_size <= 5 GiB` and `concurrency >= 1` validation, `78.125 GiB` default ceiling, exact-cap 1-byte probe preventing illegal part `10_001`, clean `AbortMultipartUpload`, and HTTP `200` embedded `<Error>` detection/retry.",
+        "rationale": "Caps streaming stdin upload memory strictly to `concurrency * stream_part_size + 1` bytes while preventing silent truncation or unbounded RAM buffering."
+      },
+      {
+        "decision": "Plan 0 exclusive shared manifest and lockfile ownership (`Cargo.toml`, `Cargo.lock`, crate `Cargo.toml`, minimal `quick-xml >= 0.41` and `rustls-pki-types` swaps) ahead of `--locked` Wave 2-4 crate plans.",
+        "rationale": "Resolves all RustSec advisories (`RUSTSEC-2026-0195`, `RUSTSEC-2026-0194`, `RUSTSEC-2025-0134`), yanked `pin-project-lite 0.2.18`, and unused dependencies cleanly without cross-plan merge conflicts."
+      },
+      {
+        "decision": "Split `crates/soko-server/src/ops_object.rs` (929 lines) into `ops_object.rs`, `ops_object_read.rs`, and `ops_object_write.rs` and house `io_uring` process-slot helpers in `crates/soko-storage/src/read_backend_slot.rs`.",
+        "rationale": "Keeps every Rust source and test file strictly under the 1000-line limit while preserving existing public module facades."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Oversized `io_uring` batches (`slices.len() > sq_capacity`) bypass the ring directly to `PreadBackend` rather than multi-wave ring chunking, keeping 1-to-1 CQE attribution simple and sound.",
+      "Unsettled `io_uring` retirement permanently transitions the process-wide slot to `Retired` and retains leaked buffers/FDs in `RETIRED_URING_SINK` rather than risking kernel DMA into freed memory.",
+      "Existing large test files (`packed_and_compaction.rs`, `e2e_phase2_sendfile_packed.rs`, `e2e_phase2_derivatives.rs`, `phase3_read_paths.rs`) remain untouched; new regression suites live in dedicated `audit_*.rs` files, with only minimal compatibility fixture edits in `read_backend.rs`, `xml_parser_invariants.rs`, and `sendfile_framing.rs`."
+    ],
+    "supportedEdgeCases": [
+      "HTTP/1.0 requests without `Host`, HTTP/1.1 IPv6 bracketed `[::1]:port` hosts, HTTP/2 `:authority` normalization and conflict rejection, and identical duplicate HTTP/1.1 `Host` rejection.",
+      "RFC 9110 all-digit `u64` overflow clamping for `Range` closed `<last>` and suffix `<count>` vs `416` for overflowing `<first>`, plus all three RFC 9110 §5.6.7 HTTP-date formats (IMF-fixdate, RFC 850, asctime).",
+      "Concurrent bucket delete-and-recreate across `get_pinned_with_bucket` retries, copy source authorization, and vacant-key derivative publication (packed and blob).",
+      "Compaction when all copied candidates are concurrently overwritten/deleted (`live_bytes == 0` omits unused replacement segment and unlinks it).",
+      "Unknown-length stdin multipart exact-cap EOF (`max_parts * stream_part_size`) vs 1-byte overflow abort without issuing part `max_parts + 1`, plus HTTP `200` `CompleteMultipartUpload` embedded `<Error>` retry/abort."
+    ],
+    "outOfScopeEdgeCases": [
+      "Unsupported S3 subresources (`?acl`, `?policy`, `?lifecycle`, `?cors`, `?tagging`, `?versioning`, `?location`, `?list-type=1`, `UploadPartCopy`) are explicitly rejected with `400`/`501` rather than implemented.",
+      "Multi-node distributed consensus, cross-region replication, object versioning, and full-text search remain out of scope."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/design-soko-client.md",
+      "design-docs/specs/design-storage-engine.md",
+      "design-docs/specs/notes.md",
+      "impl-plans/active/audit-plan-0-deps-foundation.md",
+      "impl-plans/active/audit-plan-1-lean-verification.md",
+      "impl-plans/active/audit-plan-2-s3-core-hardening.md",
+      "impl-plans/active/audit-plan-3-storage-hardening.md",
+      "impl-plans/active/audit-plan-4-server-hardening.md",
+      "impl-plans/active/audit-plan-5-client-hardening.md",
+      "impl-plans/active/audit-plan-6-docs-and-e2e-verification.md"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "audit-plan-0-deps-foundation",
+      "planPath": "impl-plans/active/audit-plan-0-deps-foundation.md",
+      "dependsOn": [],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/soko-s3-core/Cargo.toml",
+        "crates/soko-s3-core/src/xml_tree.rs",
+        "crates/soko-server/Cargo.toml",
+        "crates/soko-server/src/tls.rs",
+        "crates/soko-client/Cargo.toml",
+        "crates/soko-client/src/transport.rs",
+        "impl-plans/active/audit-plan-0-deps-foundation.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "`quick-xml >= 0.41` locked in `Cargo.toml` and `Cargo.lock`.",
+        "`rustls-pemfile` completely removed from `Cargo.toml`, `Cargo.lock`, `crates/soko-server/Cargo.toml`, and `crates/soko-client/Cargo.toml`; replaced with `rustls-pki-types` (`PemObject`) in `tls.rs` and `transport.rs`.",
+        "Yanked `pin-project-lite 0.2.18` replaced with non-yanked release in `Cargo.lock`.",
+        "Unused dependencies removed from `soko-s3-core`, `soko-server`, and `soko-client` manifests.",
+        "`cargo check --workspace --all-targets --locked` exits `0` without modifying `Cargo.lock`.",
+        "`cargo audit --no-fetch` reports `0` vulnerabilities and `0` warnings.",
+        "Targeted XML and TLS nextest suites pass (`0` failed, `0` skipped).",
+        "Owned Rust files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-0 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-0 RUSTC_WRAPPER= cargo check --workspace --all-targets --locked",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-0 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-0 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-s3-core --test xml_parser_invariants --test sigv4_and_xml",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-0 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-0 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-server --test config_and_tls --test e2e_phase2_tls_h2",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-0 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-0 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-client --test tls_http2",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-0 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-0 RUSTC_WRAPPER= cargo audit --no-fetch",
+        "CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-s3-core/src/xml_tree.rs crates/soko-server/src/tls.rs crates/soko-client/src/transport.rs"
+      ]
+    },
+    {
+      "planId": "audit-plan-1-lean-verification",
+      "planPath": "impl-plans/active/audit-plan-1-lean-verification.md",
+      "dependsOn": [],
+      "writePaths": [
+        "verification/AuthCapability.lean",
+        "verification/ByteRange.lean",
+        "verification/ClientRangePlan.lean",
+        "verification/Conditional.lean",
+        "verification/StorageEngine.lean",
+        "impl-plans/active/audit-plan-1-lean-verification.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "`verification/AuthCapability.lean` models and proves `ListBuckets` alignment, bucket-instance-bound read/copy auth, missing-bucket zero-grant, commit-time live-instance derivative publication (including vacant keys), cross-bucket provenance, pre-grouping LIST filtering, and dedicated-bucket audience containment.",
+        "`verification/Conditional.lean` models and proves `evalIfRange` (strong ETag, weak ETag, mismatched ETag, unproven date fallback, strong date match).",
+        "`verification/StorageEngine.lean` models and proves 40-byte packed footprint + `liveBytes <= committedLen`, full `reserve` FD partitioning, Phase 3 L1 tail cache immutable-key + eligibility + synchronous budget preservation, and Phase 2 Darwin header-first `sendfile` framing invariants.",
+        "`verification/ByteRange.lean` proves `resolveRange_closed_clamps_last`.",
+        "`verification/ClientRangePlan.lean` proves `contained_interval_preserves_exact_slice`.",
+        "Every `verification/*.lean` file passes `mise exec -- lean -DwarningAsError=true -- <file>` with `0` errors, `0` warnings, `0` `sorry`, and `0` custom axioms."
+      ],
+      "verification": [
+        "for proof in verification/*.lean; do mise exec -- lean -DwarningAsError=true -- \"$proof\" || exit $?; done",
+        "! rg -n '^\\s*axiom\\b|\\bsorry\\b|\\badmit\\b' verification/*.lean"
+      ]
+    },
+    {
+      "planId": "audit-plan-2-s3-core-hardening",
+      "planPath": "impl-plans/active/audit-plan-2-s3-core-hardening.md",
+      "dependsOn": [
+        "audit-plan-0-deps-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-s3-core/src/auth.rs",
+        "crates/soko-s3-core/src/conditional.rs",
+        "crates/soko-s3-core/src/protocol.rs",
+        "crates/soko-s3-core/src/range.rs",
+        "crates/soko-s3-core/src/range_plan.rs",
+        "crates/soko-s3-core/src/sigv4.rs",
+        "crates/soko-s3-core/src/types.rs",
+        "crates/soko-s3-core/src/xml.rs",
+        "crates/soko-s3-core/src/xml_tree.rs",
+        "crates/soko-s3-core/tests/xml_parser_invariants.rs",
+        "crates/soko-s3-core/tests/audit_regressions.rs",
+        "impl-plans/active/audit-plan-2-s3-core-hardening.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "All `soko-s3-core` fixes implemented with zero `unsafe` and zero async dependencies.",
+        "All regression cases added in `crates/soko-s3-core/tests/audit_regressions.rs` and depth-64 fixture updated in `crates/soko-s3-core/tests/xml_parser_invariants.rs`.",
+        "`cargo nextest run --locked -p soko-s3-core` passes (`0` failed, `0` skipped).",
+        "`cargo clippy --locked -p soko-s3-core --all-targets -- -D warnings` exits `0`.",
+        "Owned files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-2 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-2 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-s3-core",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-2 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-2 RUSTC_WRAPPER= cargo clippy --locked -p soko-s3-core --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-s3-core/src/*.rs crates/soko-s3-core/tests/xml_parser_invariants.rs crates/soko-s3-core/tests/audit_regressions.rs"
+      ]
+    },
+    {
+      "planId": "audit-plan-3-storage-hardening",
+      "planPath": "impl-plans/active/audit-plan-3-storage-hardening.md",
+      "dependsOn": [
+        "audit-plan-0-deps-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/compaction.rs",
+        "crates/soko-storage/src/config.rs",
+        "crates/soko-storage/src/engine.rs",
+        "crates/soko-storage/src/fd.rs",
+        "crates/soko-storage/src/io_ops.rs",
+        "crates/soko-storage/src/lease.rs",
+        "crates/soko-storage/src/lib.rs",
+        "crates/soko-storage/src/multipart.rs",
+        "crates/soko-storage/src/operations.rs",
+        "crates/soko-storage/src/packed.rs",
+        "crates/soko-storage/src/platform.rs",
+        "crates/soko-storage/src/read_backend.rs",
+        "crates/soko-storage/src/read_backend_slot.rs",
+        "crates/soko-storage/src/read_ops.rs",
+        "crates/soko-storage/tests/read_backend.rs",
+        "crates/soko-storage/tests/audit_storage_regressions.rs",
+        "crates/soko-storage/tests/audit_read_backend_soundness.rs",
+        "impl-plans/active/audit-plan-3-storage-hardening.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Lock-free `get_pinned`, `BucketReadSnapshot` (`get_pinned_with_bucket`), RAM `buckets` cache, and diff-based `ensure_index_consistent` implemented.",
+        "Unconditional commit-time live source & destination `bucket_id` validation implemented on both packed and blob derivative publication paths (including vacant destination keys).",
+        "`PlatformIo` `EINTR`, advisory cold hints, compaction (`live_bytes == 0` replacement omission/unlink and non-`NotFound` error preservation), `list_objects_v2_filtered` B-tree range scan, and multipart fixes implemented.",
+        "Exclusive `ProcessIoUringLease` admission (`try_new`/`try_new_with_slot`/`probe_and_select_backend_with_slot`), per-batch `<= sq_capacity` cap, whole-batch unwind guard, stray-CQE attribution, and strict park-before-replenish implemented.",
+        "All regression tests in `audit_storage_regressions.rs` and `audit_read_backend_soundness.rs` plus existing `soko-storage` tests pass (`0` failed, `0` skipped).",
+        "`cargo clippy --locked -p soko-storage --all-targets -- -D warnings` exits `0`.",
+        "Every file under `crates/soko-storage/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-3 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-storage",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-3 RUSTC_WRAPPER= cargo clippy --locked -p soko-storage --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-storage/src/*.rs crates/soko-storage/tests/read_backend.rs crates/soko-storage/tests/audit_storage_regressions.rs crates/soko-storage/tests/audit_read_backend_soundness.rs",
+        "test \"$(wc -l < crates/soko-storage/tests/read_backend.rs)\" -lt 1000"
+      ]
+    },
+    {
+      "planId": "audit-plan-4-server-hardening",
+      "planPath": "impl-plans/active/audit-plan-4-server-hardening.md",
+      "dependsOn": [
+        "audit-plan-0-deps-foundation",
+        "audit-plan-2-s3-core-hardening",
+        "audit-plan-3-storage-hardening"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/cli.rs",
+        "crates/soko-server/src/config.rs",
+        "crates/soko-server/src/derivatives.rs",
+        "crates/soko-server/src/derivatives_codec.rs",
+        "crates/soko-server/src/fast_read.rs",
+        "crates/soko-server/src/lib.rs",
+        "crates/soko-server/src/ops_multipart.rs",
+        "crates/soko-server/src/ops_object.rs",
+        "crates/soko-server/src/ops_object_read.rs",
+        "crates/soko-server/src/ops_object_write.rs",
+        "crates/soko-server/src/response.rs",
+        "crates/soko-server/src/sendfile.rs",
+        "crates/soko-server/src/server.rs",
+        "crates/soko-server/src/tls.rs",
+        "crates/soko-server/tests/sendfile_framing.rs",
+        "crates/soko-server/tests/audit_host_and_framing.rs",
+        "crates/soko-server/tests/audit_bucket_instance_and_derivatives.rs",
+        "crates/soko-server/tests/audit_server_hardening.rs",
+        "impl-plans/active/audit-plan-4-server-hardening.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "`ops_object.rs` cleanly split into `ops_object.rs`, `ops_object_read.rs`, `ops_object_write.rs` (every file strictly `< 1000` lines).",
+        "Soko-owned HTTP/1.1 `Host` validation (`validate_and_normalize_request_host` preserving 2-arg `normalize_request_host`) & `fast_read` handoff parity implemented and tested across `--zero-copy auto` and `off`.",
+        "Authorize-before-absence `BucketReadSnapshot` read/copy auth and commit-time packed/blob derivative instance checks (with 1-FD `WriteMaintenancePermit` on packed puts/derivatives) implemented and tested.",
+        "`sendfile` timeout/shutdown/`ConnectionPermit`, accept loop + `cli.rs::serve` `select!`, TLS timeout, `verified_xml` cap, `<RequestId>` on 412/416, `BucketAlreadyOwnedByYou`, `--log-level`, and CLI validations implemented.",
+        "`cargo nextest run --locked -p soko-server` passes (`0` failed, `0` skipped).",
+        "`cargo clippy --locked -p soko-server --all-targets -- -D warnings` exits `0`.",
+        "Every file under `crates/soko-server/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-4 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-4 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-server",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-4 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-4 RUSTC_WRAPPER= cargo clippy --locked -p soko-server --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-server/src/*.rs crates/soko-server/tests/sendfile_framing.rs crates/soko-server/tests/audit_*.rs"
+      ]
+    },
+    {
+      "planId": "audit-plan-5-client-hardening",
+      "planPath": "impl-plans/active/audit-plan-5-client-hardening.md",
+      "dependsOn": [
+        "audit-plan-0-deps-foundation",
+        "audit-plan-2-s3-core-hardening"
+      ],
+      "writePaths": [
+        "crates/soko-client/src/bench.rs",
+        "crates/soko-client/src/cache.rs",
+        "crates/soko-client/src/cli.rs",
+        "crates/soko-client/src/client.rs",
+        "crates/soko-client/src/download.rs",
+        "crates/soko-client/src/lib.rs",
+        "crates/soko-client/src/main.rs",
+        "crates/soko-client/src/reader.rs",
+        "crates/soko-client/src/transport.rs",
+        "crates/soko-client/src/upload.rs",
+        "crates/soko-client/tests/audit_client_regressions.rs",
+        "impl-plans/active/audit-plan-5-client-hardening.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Transport timeouts, case-insensitive HTTPS + userinfo rejection (`ClientError::InvalidUri`), non-retry TLS cert errors, `HEAD 404` classification, and response draining implemented.",
+        "`get_object_stream_with_options` and `list_objects_v2_page` implemented.",
+        "Bounded `upload_reader` / `put -` with upfront `multipart_threshold <= stream_part_size` validation, exact-cap probe, abort before illegal part `10_001`, and HTTP `200` embedded `<Error>` handling implemented.",
+        "`download_file`, `AsyncObjectReader`, `CachedClient` (preserving 3-arg `CachedClient::new`), `bench-read`, and CLI (`ls`, `cat --range`, `put -`, `AWS_SESSION_TOKEN=\"\"`, `RUST_LOG`, exit `1` vs `2`) fixes implemented.",
+        "`cargo nextest run --locked -p soko-client` passes (`0` failed, `0` skipped).",
+        "`cargo clippy --locked -p soko-client --all-targets -- -D warnings` exits `0`.",
+        "Every file under `crates/soko-client/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-5 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-5 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-client",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-5 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-5 RUSTC_WRAPPER= cargo clippy --locked -p soko-client --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-client/src/*.rs crates/soko-client/tests/audit_client_regressions.rs"
+      ]
+    },
+    {
+      "planId": "audit-plan-6-docs-and-e2e-verification",
+      "planPath": "impl-plans/active/audit-plan-6-docs-and-e2e-verification.md",
+      "dependsOn": [
+        "audit-plan-0-deps-foundation",
+        "audit-plan-1-lean-verification",
+        "audit-plan-2-s3-core-hardening",
+        "audit-plan-3-storage-hardening",
+        "audit-plan-4-server-hardening",
+        "audit-plan-5-client-hardening"
+      ],
+      "writePaths": [
+        "README.md",
+        "crates/soko-server/tests/audit_e2e_final.rs",
+        "impl-plans/active/audit-plan-6-docs-and-e2e-verification.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "`README.md` accurately documents Phases 1-3, audit hardening, CLI exit codes, and verification commands.",
+        "`crates/soko-server/tests/audit_e2e_final.rs` passes cleanly and stays strictly `< 1000` lines.",
+        "`cargo fmt --all -- --check` exits `0`.",
+        "`cargo clippy --locked --workspace --all-targets -- -D warnings` exits `0`.",
+        "`cargo nextest run --locked --workspace` passes (`0` failed, `0` skipped).",
+        "`cargo build --locked --workspace --release` exits `0`.",
+        "`cargo audit --no-fetch` reports `0` vulnerabilities and `0` warnings.",
+        "All 6 `verification/*.lean` files pass `mise exec -- lean -DwarningAsError=true -- <file>` with `0` `sorry` and `0` custom axioms.",
+        "Every `.rs` file under `crates/` is strictly `< 1000` lines with zero `TODO`/`FIXME`/`todo!()`/`unimplemented!()` placeholders.",
+        "Zero build/cache artifacts created under `target/` or `.mise/cache/sccache/`."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo fmt --all -- --check",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-6 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-6 RUSTC_WRAPPER= cargo clippy --locked --workspace --all-targets -- -D warnings",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-6 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-6 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked --workspace",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-6 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-6 RUSTC_WRAPPER= cargo build --locked --workspace --release",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-6 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-6 RUSTC_WRAPPER= cargo audit --no-fetch",
+        "for proof in verification/*.lean; do mise exec -- lean -DwarningAsError=true -- \"$proof\" || exit $?; done",
+        "! rg -n '^\\s*axiom\\b|\\bsorry\\b|\\badmit\\b' verification/*.lean",
+        "! find crates -name '*.rs' -print0 | xargs -0 wc -l | awk '$2 != \"total\" && $1 >= 1000 { print; found=1 } END { exit !found }'",
+        "! rg -n '\\b(TODO|FIXME)\\b|\\b(todo|unimplemented)!\\s*\\(' crates/"
+      ]
+    }
+  ]
+}

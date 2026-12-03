@@ -13,10 +13,10 @@ This document defines the CLI command interfaces for both binaries in this repos
 | Command | Description |
 |---------|-------------|
 | `soko serve` | Start the S3-compatible HTTP server |
-| `soko bucket create <name>` | Create a bucket against the data directory |
+| `soko bucket create <name>` | Create a bucket against the data directory (validates `BucketName` before opening storage; exits `2` on invalid name) |
 | `soko bucket list` | List buckets in `metadata.db` |
-| `soko bucket delete <name>` | Delete an empty bucket |
-| `soko key generate [--caps <list>] [--buckets <list>]` | Generate a new access key / secret key pair with coarse capabilities (`read,write,delete,list,admin`) and optional bucket allowlist, printing a `[[keys]]` TOML snippet |
+| `soko bucket delete <name>` | Delete an empty bucket (validates `BucketName` before opening storage; exits `2` on invalid name) |
+| `soko key generate [--caps <list>] [--buckets <list>]` | Generate a new access key / secret key pair with coarse capabilities (`read,write,delete,list,admin`) and optional bucket allowlist (either `"*"` alone or comma-separated valid bucket names; mixing `"*"` with other names exits `2`), printing a `[[keys]]` TOML snippet |
 | `soko compact [--min-dead-ratio <ratio>] [--force]` | Run offline packed-segment compaction against `--data-dir` (`--min-dead-ratio` defaults to `0.5`, valid `(0.0, 1.0]`; `--force` compacts any segment with dead bytes > 0) |
 | `soko gc` | Reclaim unreferenced blobs, retired segments, orphan blobs outside `tmp/`, and expired multipart parts |
 | `soko verify` | Non-mutating offline verification of `metadata.db` against on-disk objects and packed segments (uses `redb::ReadOnlyDatabase`'s writer-excluding shared lock without a separate exclusive lock, startup recovery, tail truncation, or in-place DB repair; exits `1` on writer lock conflict, exits `1` with an explicit repair-required diagnostic if `metadata.db` is unclean (`RepairAborted`), and when readable fails on missing, short, or trailing-byte segments and invalid packed headers/CRC32C while preserving all on-disk files untouched) |
@@ -56,7 +56,7 @@ Note: `soko bucket ...`, `soko compact`, and `soko gc` open `metadata.db` with `
 | `--derivatives-prefix <prefix>` | `String` | `_soko_derived/` | Reserved key prefix in source bucket used when `--derivatives-bucket` is unset (must be non-empty; inherits exact source bucket read permissions and preserves any pre-existing ordinary objects at colliding keys) |
 | `--thumbnail-sizes <csv>` | `String` | `256,512,1024` | Comma-separated max-dimension pixel sizes (`1..=4096`, up to 8 sizes) for WebP image thumbnails |
 | `--qpdf-bin <path>` | `PathBuf` | `qpdf` | Path to `qpdf` executable for optional PDF linearization (gracefully skips with warning if absent) |
-| `--log-level <level>` | `str` | `info` | Tracing log filter (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--log-level <level>` | `str` | `info` | Initializes `tracing-subscriber` log filter (`error`, `warn`, `info`, `debug`, `trace`; `RUST_LOG` overrides if explicitly set when `--log-level` is omitted; `--log-level` overrides `RUST_LOG` per CLI > env precedence) |
 
 ### Server TOML Configuration (`--config`) & Key Loading
 
@@ -111,11 +111,11 @@ buckets = ["photos", "parquet"]
 | Command | Description |
 |---------|-------------|
 | `soko-client get <s3-uri> [dest]` | Download an object via atomic staging file (auto-selects streaming or parallel ranged download). If `[dest]` is omitted, writes to the basename of `<key>` in the current directory (rejecting path traversal). Existing `[dest]` is untouched on `304` or error. |
-| `soko-client cat <s3-uri>` | Stream an object (or `--range`) directly to `stdout`. All progress, warnings, and errors are written strictly to `stderr`. If a stream fails mid-transfer after emitting bytes, exits non-zero and logs the object key and failed byte interval on `stderr`. |
+| `soko-client cat <s3-uri>` | Stream an object (or `--range`) directly to `stdout`. When `--range` is supplied, validates `206 Partial Content` and `Content-Range` before emitting bytes (never silently dumping a `200` full object). All progress, warnings, and errors are written strictly to `stderr`. If a stream or `stdout` write fails mid-transfer after emitting bytes, exits non-zero (`1`) and logs the object key and exact failed object byte interval on `stderr`. |
 | `soko-client head <s3-uri>` | Print object metadata (`Content-Length`, `ETag`, `Content-Type`, `Last-Modified`) |
-| `soko-client put <src> <s3-uri>` | Upload a file or stdin (auto-selects single PUT or multipart upload, scaling part size for >10,000 parts) |
+| `soko-client put <src> <s3-uri>` | Upload a file or stdin (`-`). Known-size files auto-select single PUT (`<= multipart_threshold`, default `8 MiB`) or multipart upload scaling `part_size = max(configured_part_size, 5 MiB, ceil(file_size / 10_000))`. Unknown-length stdin (`-`) validates options upfront (`stream_part_size = max(configured_part_size, 5 MiB) <= 5 GiB`, `concurrency >= 1`, and `multipart_threshold <= stream_part_size`, exiting `2` if invalid before reading) and uses fixed `stream_part_size` (default `8 MiB`): issues single PUT if EOF occurs at `<= multipart_threshold` (`8 MiB` default single-PUT threshold, buffering at most `multipart_threshold + 1` bytes), otherwise streams multipart parts `1..=10_000` with peak RAM bounded to `concurrency * stream_part_size + 1` bytes and a deterministic default multipart stream ceiling of `83,886,080,000` bytes (`78.125 GiB` = `10_000 * 8 MiB`); after full part `10_000`, probes for 1 additional byte and completes only on exact EOF, otherwise aborts the multipart upload without issuing part `10_001` and exits `1` (never silently truncating); mid-stream read errors also abort and exit `1`. |
 | `soko-client rm <s3-uri>` | Delete an object |
-| `soko-client ls [s3-uri]` | List buckets or objects by prefix |
+| `soko-client ls [s3-uri]` | List buckets (when neither `[s3-uri]` nor `--bucket` is given) or paginate across all `ListObjectsV2` pages by bucket/prefix (using `--bucket <name>` when `[s3-uri]` is omitted or bare) |
 | `soko-client mb <bucket>` | Create a bucket |
 | `soko-client rb <bucket>` | Remove an empty bucket |
 | `soko-client presign <s3-uri> [--method <GET\|PUT\|HEAD\|DELETE>] [--expires <sec>]` | Generate a SigV4 presigned URL signing `X-Amz-Date` and `X-Amz-Expires` (defaults: `--method GET`, `--expires 3600`; valid `--expires` range `1..=604800` seconds, exiting with code `2` outside bounds) |
@@ -176,11 +176,11 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 | `SOKO_DATA_DIR` | `soko` | No | `./data` | Server storage root |
 | `SOKO_ACCESS_KEY_ID` | `soko`, `soko-client` | No | (none) | Static access key (falls back to `AWS_ACCESS_KEY_ID`) |
 | `SOKO_SECRET_ACCESS_KEY` | `soko`, `soko-client` | No | (none) | Static secret key (falls back to `AWS_SECRET_ACCESS_KEY`) |
-| `AWS_SESSION_TOKEN` | `soko-client` | No | (none) | Temporary session token (`X-Amz-Security-Token`) for AWS/STS endpoints |
+| `AWS_SESSION_TOKEN` | `soko-client` | No | (none) | Temporary session token (`X-Amz-Security-Token`) for AWS/STS endpoints (empty value `""` is treated as unset) |
 | `SOKO_ENDPOINT` | `soko-client` | No | (none) | S3 endpoint URL (falls back to `AWS_ENDPOINT_URL`) |
 | `SOKO_CA_CERT` | `soko-client` | No | (none) | Custom PEM CA certificate path for self-hosted HTTPS endpoints |
 | `AWS_REGION` | `soko-client` | No | `us-east-1` | SigV4 region |
-| `RUST_LOG` | Both | No | `info` | Logging filter |
+| `RUST_LOG` | Both | No | `info` | Initializes `tracing-subscriber` logging filter (emitted to `stderr` so `stdout` remains clean for `cat`/`--json`/`key generate`) |
 
 ---
 
@@ -189,8 +189,8 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 | Code | Meaning |
 |------|---------|
 | `0` | Success (including `304 Not Modified` unless `--fail-on-304` is set) |
-| `1` | General runtime, network, or partial-stream I/O error |
-| `2` | Invalid CLI arguments, TOML configuration, unsupported explicit `--io-engine io_uring`, URI, or byte-range syntax |
+| `1` | General runtime, network, malformed server XML/ETag/protocol response, or partial-stream I/O error |
+| `2` | Invalid CLI arguments, TOML configuration, unsupported explicit `--io-engine io_uring`, URI, or byte-range syntax (never used for malformed server responses) |
 | `3` | Authentication / SigV4 failure (`403`) |
 | `4` | Resource not found (`404 NoSuchBucket` / `NoSuchKey`) |
 | `5` | Precondition or range failure (`412 Precondition Failed` / `416 Range Not Satisfiable`) |
