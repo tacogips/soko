@@ -58,7 +58,7 @@ Both **macOS (Darwin/APFS)** and **Linux (ext4/XFS/btrfs/NVMe)** are first-class
 
 Theoretical single-link ceilings (excluding protocol overhead): `1 GbE` (~125 MB/s), `2.5 GbE` (~312.5 MB/s), `10 GbE` (~1,250 MB/s), `25 GbE` (~3,125 MB/s).
 
-Rather than assuming throughput without measurement, each Phase 2/3 optimization is gated on reproducible `soko-client bench-read` benchmarks measuring **throughput (MB/s), CPU utilization, and p50/p99 latency** across four profiles on both macOS and Linux:
+Rather than assuming throughput without measurement, each Phase 2/3 optimization is gated on reproducible `soko-client bench-read --profile sequential|range|tail` benchmarks measuring **throughput (MB/s), ops/s, CPU utilization, and p50/p95/p99 latency** (text and `--json`) across four profiles on both macOS and Linux so operators can compare `pread` vs `sendfile` vs L1 tail cache vs `io_uring`:
 1. Warm OS cache — large sequential reads (64 MiB–1 GiB objects).
 2. Cold OS cache — large sequential reads.
 3. Warm OS cache — small concurrent Parquet/PDF-style `Range GET` (16 KiB–256 KiB slices).

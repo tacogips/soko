@@ -1,0 +1,302 @@
+{
+  "taskId": "phase3-extreme-nvme-scaling-20261203-1",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "main",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "7dd881350d7d626c9da9b68e49d2adbeb34ee03e",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/design-storage-engine.md",
+    "design-docs/specs/notes.md"
+  ],
+  "evidenceRoot": "tmp/phase3-extreme-nvme-scaling-20261203-1",
+  "reviewContext": {
+    "issueReference": "phase3-extreme-nvme-scaling",
+    "userProblem": "Implement and verify soko Phase 3 (Extreme NVMe Scaling, Benchmark-Gated) across soko-storage, soko-server, and soko-client according to design-docs/specs/, adding an opt-in hard-byte-bounded L1 tail/footer slice cache, advisory OS read-ahead and cache-hint tuning, a feature- and runtime-gated Linux io_uring batched read backend behind ReadBackend, and enhanced soko-client bench-read workload profiles.",
+    "requiredOutcomes": [
+      "Cargo workspace builds cleanly with mise exec -- cargo build --workspace.",
+      "All workspace tests pass with mise exec -- cargo nextest run --workspace, including comprehensive unit and E2E tests for the opt-in L1 tail/footer cache (hit/miss, eviction/weight bound, disabled by default, immutability across overwrites, cross-bucket auth still enforced before cache hits), OS read-hint policy (auto/sequential/random/off, advisory non-failure), ReadBackend / --io-engine CLI validation and fallback behavior, and soko-client bench-read profiles (--profile sequential|range|tail, --json).",
+      "Formatting and lints pass with mise run fmt-check and mise run clippy.",
+      "All 6 Lean 4 proofs in verification/*.lean pass with mise run verify:lean."
+    ],
+    "nonGoals": [
+      "Distributed consensus, replication, erasure coding, or full-text/metadata search indexing.",
+      "Replacing the OS Page Cache / Unified Buffer Cache with a general-purpose full-object data cache.",
+      "Adding Linux-only dependencies outside [target.'cfg(target_os = \"linux\")'.dependencies] or breaking first-class macOS builds.",
+      "Modifying soko-s3-core Sans I/O protocol logic or verification/*.lean models."
+    ],
+    "constraints": [
+      "Follow AGENTS.md: use CARGO_TERM_QUIET=true and mise exec for Cargo commands; keep all Rust source files strictly under 1000 lines; follow .claude/skills/rust-coding-standards/.",
+      "Preserve all Phase 1 and Phase 2 functionality, CLI flags, security invariants (cross-bucket derivative provenance auth, RLIMIT_NOFILE FD budget, off-pool permit acquisition), and Lean 4 formal verification alignment.",
+      "Keep macOS (Darwin/APFS) and Linux as first-class targets: gate Linux-only io_uring crate/code cleanly behind target_os = \"linux\" and an optional Cargo feature `io-uring` so macOS builds have zero Linux-only dependencies.",
+      "Keep all commits local (gitPush: false) and obey the Git Email Privacy Gate in AGENTS.md without AI attribution or Co-Authored-By lines."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Hard synchronous byte-budget admission in TailSliceCache via accounted_bytes AtomicU64 + TailCacheReservation bound to ReservedSlice and Moka 0.12 atomic entry().or_insert_with(...).",
+        "rationale": "Prevents Moka's lazy eviction maintenance from allowing concurrent fills or live HTTP response Bytes clones to exceed tail_cache_bytes; dropping losing duplicate fills synchronously keeps accounted_bytes exact (PH3-PLAN-002)."
+      },
+      {
+        "decision": "Immutable (FileKey, phys_offset, len) tail-cache keying consulted strictly after authentication, get_pinned, cross-bucket derivative provenance verification, and RFC 9110 conditional/range evaluation.",
+        "rationale": "Guarantees zero stale reads across overwrites or compaction without O(N) invalidation scans and preserves all authorization and conditional 304/412/416 invariants on both Hyper and fast_read paths."
+      },
+      {
+        "decision": "Advisory PlatformIo read hints (Linux posix_fadvise + O_NOATIME with EPERM fallback; macOS fcntl F_RDAHEAD/F_RDADVISE) with per-CachedFd AtomicU8 mode deduplication.",
+        "rationale": "Improves sequential and random range read locality while ensuring unsupported filesystems or overflowing offsets never fail reads and cached FDs avoid redundant mode syscalls."
+      },
+      {
+        "decision": "Portable ManagedRingBackend<RingDriver> state machine with 1-to-1 READ CQE attribution (no AsyncCancel), active error settlement, and permanent ring retirement retaining RetiredRetention (ring/driver before unsettled buffers, OwnedReadFd, PinnedObject), BufferLease::detach_and_replenish, and one-time FdProvider::replenish_retired_read_permit.",
+        "rationale": "Allows 100% deterministic fault-injection testing of settlement, retirement retention, 1-permit/1-chunk fallback, and startup-probe retirement on macOS while keeping Linux io_uring strictly feature- and target-gated (PH3-PLAN-001)."
+      },
+      {
+        "decision": "Sibling soko-client binary resolution via Path::new(env!(\"CARGO_BIN_EXE_soko\")).with_file_name(\"soko-client\") in E2E tests and external CARGO_TARGET_DIR per wave.",
+        "rationale": "Matches existing crates/soko-server/tests/e2e_cli.rs convention without relying on cross-package Cargo env vars and keeps target/ and sccache clean during parallel wave runs (PH3-PLAN-003)."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 (phase3-foundation) locks Cargo.toml/Cargo.lock, shared config/error/hint types, PlatformIo/FdProvider/BufferPool primitives, and compiling stubs for tail_cache.rs and read_backend.rs so all four Wave 2 plans run in parallel with zero file overlap.",
+      "Native Linux execution of LinuxIoUringDriver, O_NOATIME, and posix_fadvise requires a Linux host; macOS verification covers the portable ManagedRingBackend<RingDriver> state machine, advisory hint classification/macOS fcntl paths, and explicit --io-engine io_uring exit code 2 rejection.",
+      "L1 tail cache is disabled by default (--tail-cache-bytes 0) and capped by effective_max_slice = min(tail_cache_max_slice, tail_cache_bytes, inline_read_threshold, 16 MiB) so operators opt in only after benchmarking."
+    ],
+    "supportedEdgeCases": [
+      "Disabled tail cache default (tail_cache_bytes = 0) with zero stats mutation and zero memory allocation.",
+      "Concurrent tail-cache fills, paused-fill cancellation, live HTTP response Bytes clones across eviction, and duplicate-key insert races under a 1-slice budget.",
+      "Oversized/unadmitted tail reads bypassing cleanly to streaming (--zero-copy off) or sendfile (--zero-copy auto) without corrupting HTTP/1.1 keep-alive framing.",
+      "ReadBackend len == 0 slices, offset == u64::MAX / overflow rejection, partial SQE submissions, short-read/EINTR/EAGAIN retries, premature EOF draining while keeping healthy ring active, untrustworthy CQE retirement, and 1-permit/1-chunk fallback after retirement.",
+      "Unsettled startup-probe retirement preserving RetiredRetention across both Auto (returning retired ManagedRingBackend reporting ActiveReadBackend::Pread) and IoUring (parking RetiredRetention before Err(UnsupportedIoEngine)).",
+      "soko-client bench-read --tail-bytes > object_size clamping, 0-byte object 416 InvalidRange exit code 5 for range/tail profiles, and conflicting --profile tail --range exit code 2."
+    ],
+    "outOfScopeEdgeCases": [
+      "io_uring registered fixed buffers or SQPOLL kernel threads.",
+      "AsyncCancel CQE cancellation during error drain.",
+      "Multi-range multipart/byteranges caching or responses.",
+      "Linux kernel live io_uring integration tests on macOS hosts."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/design-storage-engine.md",
+      "design-docs/specs/notes.md",
+      "impl-plans/README.md",
+      "impl-plans/active/phase3-foundation.md",
+      "impl-plans/active/phase3-storage-tail-cache.md",
+      "impl-plans/active/phase3-storage-read-backend.md",
+      "impl-plans/active/phase3-server-config.md",
+      "impl-plans/active/phase3-client-bench.md",
+      "impl-plans/active/phase3-storage-engine-wiring.md",
+      "impl-plans/active/phase3-server-read-wiring.md",
+      "impl-plans/active/phase3-e2e-verification.md",
+      "verification/Smoke.lean",
+      "verification/ByteRange.lean",
+      "verification/Conditional.lean",
+      "verification/StorageEngine.lean",
+      "verification/ClientRangePlan.lean",
+      "verification/AuthCapability.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "phase3-foundation",
+      "planPath": "impl-plans/active/phase3-foundation.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/soko-storage/Cargo.toml",
+        "crates/soko-server/Cargo.toml",
+        "Cargo.lock",
+        "crates/soko-storage/src/config.rs",
+        "crates/soko-storage/src/platform.rs",
+        "crates/soko-storage/src/fd.rs",
+        "crates/soko-storage/src/tail_cache.rs",
+        "crates/soko-storage/src/read_backend.rs",
+        "crates/soko-storage/src/lib.rs",
+        "crates/soko-storage/tests/platform_read_hints.rs",
+        "impl-plans/active/phase3-foundation.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Optional io-uring feature gated on target_os = \"linux\" in crates/soko-storage/Cargo.toml and forwarded in crates/soko-server/Cargo.toml; Cargo.lock updated cleanly.",
+        "Phase 3 config/error types, classify_read_hint, PlatformIo advisory methods, CachedFd/FdProvider/BufferPool extensions, and compiling stubs in tail_cache.rs and read_backend.rs implemented.",
+        "platform_read_hints, fd_cache_and_budget, durability, and clippy -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-foundation RUSTC_WRAPPER= cargo check --workspace --all-targets",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-foundation RUSTC_WRAPPER= cargo nextest run -p soko-storage --test platform_read_hints --test fd_cache_and_budget --test durability",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-foundation CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-foundation RUSTC_WRAPPER= cargo clippy -p soko-storage --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase3-storage-tail-cache",
+      "planPath": "impl-plans/active/phase3-storage-tail-cache.md",
+      "dependsOn": [
+        "phase3-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/tail_cache.rs",
+        "crates/soko-storage/tests/tail_cache.rs",
+        "impl-plans/active/phase3-storage-tail-cache.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "TailSliceCache, ReservedSlice, TailCacheReservation, and TailCacheKey fully implemented in crates/soko-storage/src/tail_cache.rs.",
+        "Hard synchronous byte cap, per-fill guard, eviction-assisted admission, and allocation-bound drop release verified by all tests in crates/soko-storage/tests/tail_cache.rs.",
+        "cargo clippy -p soko-storage --all-targets -- -D warnings passes cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-tail-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-tail-cache RUSTC_WRAPPER= cargo nextest run -p soko-storage --test tail_cache",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-tail-cache CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-tail-cache RUSTC_WRAPPER= cargo clippy -p soko-storage --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase3-storage-read-backend",
+      "planPath": "impl-plans/active/phase3-storage-read-backend.md",
+      "dependsOn": [
+        "phase3-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/read_backend.rs",
+        "crates/soko-storage/tests/read_backend.rs",
+        "impl-plans/active/phase3-storage-read-backend.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "ReadBackend, PreadBackend, ManagedRingBackend<RingDriver>, startup probe/selector, and gated Linux io_uring driver implemented in crates/soko-storage/src/read_backend.rs (< 800 lines).",
+        "All fault-injection, 1-permit/1-chunk retirement, ReservedSlice retention, and premature-EOF ring-reuse tests in crates/soko-storage/tests/read_backend.rs pass.",
+        "cargo clippy -p soko-storage --all-targets -- -D warnings passes cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-read-backend CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-read-backend RUSTC_WRAPPER= cargo nextest run -p soko-storage --test read_backend",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-read-backend CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-read-backend RUSTC_WRAPPER= cargo clippy -p soko-storage --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase3-server-config",
+      "planPath": "impl-plans/active/phase3-server-config.md",
+      "dependsOn": [
+        "phase3-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/config.rs",
+        "crates/soko-server/src/cli.rs",
+        "crates/soko-server/tests/phase3_config_cli.rs",
+        "impl-plans/active/phase3-server-config.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "ServerConfig, FileConfig, validate(), and ServeArgs/serve() support all 4 Phase 3 flags/TOML fields with exit code 2 on invalid values and unsupported explicit io_uring.",
+        "phase3_config_cli, server_cli, config_and_tls, and clippy -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-server-cfg CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-server-cfg RUSTC_WRAPPER= cargo nextest run -p soko-server --test phase3_config_cli --test server_cli --test config_and_tls",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-server-cfg CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-server-cfg RUSTC_WRAPPER= cargo clippy -p soko-server --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase3-client-bench",
+      "planPath": "impl-plans/active/phase3-client-bench.md",
+      "dependsOn": [
+        "phase3-foundation"
+      ],
+      "writePaths": [
+        "crates/soko-client/src/bench.rs",
+        "crates/soko-client/src/lib.rs",
+        "crates/soko-client/src/cli.rs",
+        "crates/soko-client/tests/bench_read_profiles.rs",
+        "impl-plans/active/phase3-client-bench.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "crates/soko-client/src/bench.rs implemented and wired into cli.rs and lib.rs.",
+        "All existing soko-client tests and new bench_read_profiles tests pass cleanly.",
+        "cargo clippy -p soko-client --all-targets -- -D warnings passes cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-client-bench CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-client-bench RUSTC_WRAPPER= cargo nextest run -p soko-client",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-client-bench CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-client-bench RUSTC_WRAPPER= cargo clippy -p soko-client --all-targets -- -D warnings"
+      ]
+    },
+    {
+      "planId": "phase3-storage-engine-wiring",
+      "planPath": "impl-plans/active/phase3-storage-engine-wiring.md",
+      "dependsOn": [
+        "phase3-storage-tail-cache",
+        "phase3-storage-read-backend"
+      ],
+      "writePaths": [
+        "crates/soko-storage/src/engine.rs",
+        "crates/soko-storage/src/read_ops.rs",
+        "crates/soko-storage/src/lib.rs",
+        "crates/soko-storage/tests/phase3_engine_reads.rs",
+        "impl-plans/active/phase3-storage-engine-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "crates/soko-storage/src/read_ops.rs and minimal engine.rs/lib.rs wiring implemented; all files < 1000 lines.",
+        "All soko-storage tests (Phase 1, Phase 2, and Phase 3) and clippy -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-storage-wiring CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-storage-wiring RUSTC_WRAPPER= cargo nextest run -p soko-storage",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-storage-wiring CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-storage-wiring RUSTC_WRAPPER= cargo clippy -p soko-storage --all-targets -- -D warnings",
+        "wc -l crates/soko-storage/src/*.rs | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
+      ]
+    },
+    {
+      "planId": "phase3-server-read-wiring",
+      "planPath": "impl-plans/active/phase3-server-read-wiring.md",
+      "dependsOn": [
+        "phase3-storage-engine-wiring",
+        "phase3-server-config"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/ops_object.rs",
+        "crates/soko-server/src/fast_read.rs",
+        "crates/soko-server/tests/phase3_read_paths.rs",
+        "impl-plans/active/phase3-server-read-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "ops_object.rs (< 1000 lines) and fast_read.rs wire L1 tail cache (hit/admitted miss/bypass), advise_read, and batched ReadBackend streaming while preserving all auth, provenance, conditional, and framing invariants.",
+        "All tests in phase3_read_paths, sendfile_framing, e2e_phase2_sendfile_packed, e2e_phase2_derivatives, and clippy -D warnings pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-server-read CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-server-read RUSTC_WRAPPER= cargo nextest run -p soko-server --test phase3_read_paths --test sendfile_framing --test e2e_phase2_sendfile_packed --test e2e_phase2_derivatives",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-server-read CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-server-read RUSTC_WRAPPER= cargo clippy -p soko-server --all-targets -- -D warnings",
+        "wc -l crates/soko-server/src/*.rs | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
+      ]
+    },
+    {
+      "planId": "phase3-e2e-verification",
+      "planPath": "impl-plans/active/phase3-e2e-verification.md",
+      "dependsOn": [
+        "phase3-server-read-wiring",
+        "phase3-client-bench"
+      ],
+      "writePaths": [
+        "crates/soko-server/tests/e2e_phase3.rs",
+        "impl-plans/active/phase3-e2e-verification.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "crates/soko-server/tests/e2e_phase3.rs implemented and passing.",
+        "Full workspace build, nextest, fmt-check, clippy -D warnings, < 1000-line check, and all 6 Lean 4 proofs pass cleanly."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-e2e CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-e2e RUSTC_WRAPPER= cargo build --workspace",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-e2e CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-e2e RUSTC_WRAPPER= cargo nextest run --workspace",
+        "CARGO_TERM_QUIET=true mise run fmt-check",
+        "CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-p3-e2e CARGO_BUILD_BUILD_DIR=/tmp/soko-p3-e2e RUSTC_WRAPPER= cargo clippy --workspace --all-targets -- -D warnings",
+        "for f in verification/Smoke.lean verification/ByteRange.lean verification/Conditional.lean verification/StorageEngine.lean verification/ClientRangePlan.lean verification/AuthCapability.lean; do mise run verify:lean \"$f\" || exit 1; done",
+        "wc -l crates/*/src/*.rs | awk '$1 >= 1000 && $2 != \"total\" { exit 1 }'"
+      ]
+    }
+  ]
+}

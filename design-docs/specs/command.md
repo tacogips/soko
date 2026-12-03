@@ -42,7 +42,11 @@ Note: `soko bucket ...`, `soko compact`, and `soko gc` open `metadata.db` with `
 | `--segment-max-bytes <bytes>` | `u64` | `268435456` (256 MiB) | Target maximum packed segment file size before sealing and rolling to a new segment (must be `> 0`, exits `2` otherwise) |
 | `--compact-interval-secs <secs>` | `u64` | `60` | Background online compaction sweep interval in seconds (`0` disables background compaction timer) |
 | `--compact-dead-ratio <ratio>` | `f64` | `0.5` | Minimum dead-byte ratio `(committed_len - live_bytes) / committed_len` in `(0.0, 1.0]` before online compaction rewrites a segment |
-| `--zero-copy <mode>` | `auto\|off` | `auto` | Enable OS `sendfile()` fast path on eligible plaintext HTTP/1.1 connections (`off` forces Hyper-managed `pread` streaming; TLS/HTTP/2 always use `pread`) |
+| `--zero-copy <mode>` | `auto\|off` | `auto` | Enable OS `sendfile()` fast path on eligible plaintext HTTP/1.1 connections (`off` forces Hyper-managed `ReadBackend` streaming; TLS/HTTP/2 always use `ReadBackend`) |
+| `--tail-cache-bytes <bytes>` | `u64` | `0` (off) | Hard synchronous byte cap for the opt-in L1 `moka` tail/footer slice cache, covering resident cached payloads, admitted in-flight fills, and evicted payloads still held by active responses (`0` disables caching; unadmitted misses bypass to bounded streaming or `sendfile`; keyed strictly by immutable `(FileKey, phys_offset, len)` after auth/provenance/conditional checks) |
+| `--tail-cache-max-slice <bytes>` | `u64` | `262144` (256 KiB) | Maximum slice length eligible for the L1 tail/footer cache (must be in `1..=u32::MAX`, exits `2` otherwise; per-fill guard caps admitted fills to `min(tail_cache_max_slice, tail_cache_bytes, inline_read_threshold, 16 MiB)`, routing larger requests through bounded streaming or `sendfile`) |
+| `--read-hint <mode>` | `auto\|sequential\|random\|off` | `auto` | Advisory OS read-ahead & cache-hint policy (`auto`: random+prefetch on packed/range reads, sequential on large full blobs; `sequential`/`random`: forced mode; `off`: skip hints and Linux `O_NOATIME`; never fails reads on unsupported filesystems) |
+| `--io-engine <mode>` | `auto\|pread\|io_uring` | `auto` | Positioned-read backend (`auto`: `pread` on macOS, probes Linux `io_uring` setup plus a real bounded positioned `READ` completion at startup when compiled with Cargo feature `io-uring` and falls back to `pread` on any probe failure; `pread`: force portable `pread`; explicit `io_uring` exits `2` before serving when unsupported on current platform/build or if the startup positioned-`READ` probe fails) |
 | `--sync-mode <mode>` | `strict\|barrier\|relaxed` | `strict` | Durability sync mode (`strict`: `fsync`/`F_FULLFSYNC` + dir sync; `barrier`: `F_BARRIERFSYNC` on macOS; `relaxed`: cache-only writes) |
 | `--public-read` | `bool` | `false` | Allow unauthenticated `GET`/`HEAD`/`HeadBucket` (self-hosted static asset mode) |
 | `--tls-cert <path>` | `PathBuf` | (none) | Optional PEM TLS certificate chain enabling built-in `rustls` TLS + HTTP/2 (`h2` ALPN); must be paired with `--tls-key` (exits `2` if only one is supplied) |
@@ -68,6 +72,10 @@ segment_max_bytes = 268435456
 compact_interval_secs = 60
 compact_dead_ratio = 0.5
 zero_copy = "auto"
+tail_cache_bytes = 0
+tail_cache_max_slice = 262144
+read_hint = "auto"
+io_engine = "auto"
 # tls_cert = "/path/to/cert.pem"
 # tls_key = "/path/to/key.pem"
 virtual_host_domains = ["s3.local"]
@@ -111,7 +119,7 @@ buckets = ["photos", "parquet"]
 | `soko-client mb <bucket>` | Create a bucket |
 | `soko-client rb <bucket>` | Remove an empty bucket |
 | `soko-client presign <s3-uri> [--method <GET\|PUT\|HEAD\|DELETE>] [--expires <sec>]` | Generate a SigV4 presigned URL signing `X-Amz-Date` and `X-Amz-Expires` (defaults: `--method GET`, `--expires 3600`; valid `--expires` range `1..=604800` seconds, exiting with code `2` outside bounds) |
-| `soko-client bench-read <s3-uri> [--iterations <n>]` | Benchmark sequential and ranged read throughput (MB/s) and p50/p99 latency (supports `--range`, `--concurrency`, `--chunk-size`, `--json`) |
+| `soko-client bench-read <s3-uri> [--iterations <n>] [--profile <sequential\|range\|tail>] [--tail-bytes <n>]` | Benchmark read workloads reporting throughput (MB/s), ops/s, and p50/p95/p99 latency in text or `--json` format (supports `--range`, `--concurrency`, `--chunk-size`, `--json`) |
 
 URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied.
 
@@ -133,6 +141,30 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 | `--fail-on-304` | `bool` | `false` | Exit with code `6` when server returns `304 Not Modified` |
 | `--cache-dir <path>` | `PathBuf` | (none) | Enable local ETag-validated read cache (scoped by endpoint + auth + bucket + key + range) |
 | `--json` | `bool` | `false` | Emit structured JSON output for `head`, `ls`, `bench-read` |
+
+### `soko-client bench-read` Profiles & Output Schema
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--iterations <n>` | `u32` | `1` | Number of benchmark iterations/operations to execute (must be `>= 1`, exits `2` otherwise) |
+| `--profile <mode>` | `sequential\|range\|tail` | `sequential` | Workload profile: `sequential` reads full object (or explicit `--range`) in ETag-pinned chunks across `--iterations` (`0`-byte object without `--range` issues full `GET`); `range` executes `--iterations` concurrent ETag-pinned `Range GET` operations (using explicit `--range` if given, or deterministically striding `min(chunk_size, size)` slices across `[0, size)`; `0`-byte object exits `5`); `tail` executes `--iterations` concurrent ETag-pinned tail `Range GET` reads of the last `min(tail_bytes, size)` bytes |
+| `--tail-bytes <bytes>` | `u64` | `65536` (64 KiB) | Tail slice length for `--profile tail` (must be `>= 1`, exits `2` otherwise; combining `--profile tail` with `--range` exits `2`; `0`-byte object exits `5`) |
+
+- **Text Output**: `profile=<profile> <throughput_mb_s:.2> MB/s <ops_per_sec:.2> ops/s p50=<p50_ms:.2>ms p95=<p95_ms:.2>ms p99=<p99_ms:.2>ms`
+- **JSON Output (`--json`)**:
+  ```json
+  {
+    "profile": "tail",
+    "iterations": 100,
+    "bytes_transferred": 6553600,
+    "elapsed_ms": 12.34,
+    "throughput_mb_s": 531.09,
+    "ops_per_sec": 8103.73,
+    "p50_ms": 0.11,
+    "p95_ms": 0.18,
+    "p99_ms": 0.25
+  }
+  ```
 
 ---
 
@@ -158,7 +190,7 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 |------|---------|
 | `0` | Success (including `304 Not Modified` unless `--fail-on-304` is set) |
 | `1` | General runtime, network, or partial-stream I/O error |
-| `2` | Invalid CLI arguments, URI, or byte-range syntax |
+| `2` | Invalid CLI arguments, TOML configuration, unsupported explicit `--io-engine io_uring`, URI, or byte-range syntax |
 | `3` | Authentication / SigV4 failure (`403`) |
 | `4` | Resource not found (`404 NoSuchBucket` / `NoSuchKey`) |
 | `5` | Precondition or range failure (`412 Precondition Failed` / `416 Range Not Satisfiable`) |
