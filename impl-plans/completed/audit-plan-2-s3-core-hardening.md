@@ -162,11 +162,11 @@ test "$(wc -l < crates/soko-s3-core/tests/sigv4_and_xml.rs)" -lt 1000
 
 ## Completion Criteria
 
-- [ ] All `soko-s3-core` fixes implemented with zero `unsafe` and zero async dependencies (including `ListObjectsV2Result::{start_after, continuation_token}` and coordinated caller updates in `sigv4_and_xml.rs` and `ops_bucket.rs`)
-- [ ] All regression cases added in `crates/soko-s3-core/tests/audit_regressions.rs`
-- [ ] `cargo nextest run --locked -p soko-s3-core` passes (`0` failed, `0` skipped)
-- [ ] `cargo clippy --locked -p soko-s3-core --all-targets -- -D warnings` exits `0`
-- [ ] Owned files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines
+- [x] All `soko-s3-core` fixes implemented with zero `unsafe` and zero async dependencies (including `ListObjectsV2Result::{start_after, continuation_token}` and coordinated caller updates in `sigv4_and_xml.rs` and `ops_bucket.rs`)
+- [x] All regression cases added in `crates/soko-s3-core/tests/audit_regressions.rs`
+- [x] `cargo nextest run --locked -p soko-s3-core` passes (`0` failed, `0` skipped)
+- [x] `cargo clippy --locked -p soko-s3-core --all-targets -- -D warnings` exits `0`
+- [x] Owned files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines
 
 ---
 
@@ -208,3 +208,13 @@ pub struct ListObjectsV2Result {
 
 - Final-source verification: nextest 49 passed, 0 failed, 0 skipped; clippy and rustfmt exited 0. Logs: `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-2-s3-core-hardening/verification/*-final-2.log`.
 - Open ownership issue: `ListObjectsV2Result` has no fields for decoded `StartAfter` and `ContinuationToken`; exposing them requires migrating struct literals in `crates/soko-server/src/ops_bucket.rs` and `crates/soko-s3-core/tests/sigv4_and_xml.rs`, outside this plan’s write scope. Values are currently validated then discarded.
+
+### Session: 2026-12-03 — amended scope implementation
+- Resolved the earlier ownership issue using the authorized caller paths: listing fields are exposed, encoded, decoded, and covered by regression assertions.
+- Current shared-tree verification: 49 tests passed, none failed or skipped; clippy, rustfmt, and owned-file line limits passed. Logs: `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-2-s3-core-hardening/verification/*-redispatch-1.log`.
+- Formal review and server integration verification remain downstream.
+
+### Session: 2026-12-03 — test integrity repairs
+- TEST-INTEGRITY-PLAN2-001: depth-65 start and empty-element fixtures contain a valid object and assert the XML parser error; depth-64 remains accepted.
+- TEST-INTEGRITY-PLAN2-002: added containment coverage for a span exceeding the configured maximum, preserving existing checks.
+- Shared-tree nextest passed 49 tests with 0 failures and 0 skipped; clippy, rustfmt, and line-count checks exited 0. Logs: `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-2-s3-core-hardening/verification/*-integrity-repair-1.log`. Independent review remains pending.

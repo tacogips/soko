@@ -71,8 +71,17 @@ impl AsyncObjectReader {
             if workers.len() >= self.client.concurrency
                 && let Some(result) = workers.join_next().await
             {
-                let (index, bytes) =
-                    result.map_err(|e| ClientError::Transport(e.to_string()))??;
+                let (index, bytes) = match result
+                    .map_err(|e| ClientError::Transport(e.to_string()))
+                    .and_then(|result| result)
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        workers.abort_all();
+                        while workers.join_next().await.is_some() {}
+                        return Err(error);
+                    }
+                };
                 spans[index] = bytes;
             }
             let client = self.client.clone();
@@ -111,7 +120,17 @@ impl AsyncObjectReader {
             });
         }
         while let Some(result) = workers.join_next().await {
-            let (index, bytes) = result.map_err(|e| ClientError::Transport(e.to_string()))??;
+            let (index, bytes) = match result
+                .map_err(|e| ClientError::Transport(e.to_string()))
+                .and_then(|result| result)
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    workers.abort_all();
+                    while workers.join_next().await.is_some() {}
+                    return Err(error);
+                }
+            };
             spans[index] = bytes;
         }
         Ok(plan

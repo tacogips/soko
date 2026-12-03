@@ -5,12 +5,16 @@ use http::Method;
 use soko_s3_core::{
     types::{BucketName, ObjectKey, S3Op},
     xml::{
-        CompletedPart, encode_complete_multipart_request_xml, parse_complete_multipart_result_xml,
-        parse_create_multipart_xml,
+        CompletedPart, encode_complete_multipart_request_xml,
+        parse_complete_multipart_result_or_error_xml, parse_create_multipart_xml,
     },
 };
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+
+pub const MAX_MULTIPART_PARTS: usize = 10_000;
+pub const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
+pub const MAX_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UploadOptions {
@@ -38,6 +42,12 @@ impl SokoClient {
         key: &ObjectKey,
         options: &UploadOptions,
     ) -> Result<(), ClientError> {
+        if !soko_s3_core::auth::check_client_guardrail(self.caps, S3Op::PutObject) {
+            return Err(ClientError::CapabilityDenied(S3Op::PutObject));
+        }
+        if !soko_s3_core::auth::check_client_guardrail(self.caps, S3Op::MultipartUpload) {
+            return Err(ClientError::CapabilityDenied(S3Op::MultipartUpload));
+        }
         let size = tokio::fs::metadata(src).await?.len();
         if size <= options.multipart_threshold {
             let mut headers = Vec::new();
@@ -53,6 +63,8 @@ impl SokoClient {
                 headers,
                 Bytes::from(tokio::fs::read(src).await?),
             )
+            .await?
+            .bytes()
             .await?;
             return Ok(());
         }
@@ -79,8 +91,8 @@ impl SokoClient {
         let result = self
             .upload_parts(src, bucket, key, options, size, &encoded)
             .await;
-        if result.is_err() {
-            let _ = self
+        if result.is_err()
+            && let Ok(response) = self
                 .request(
                     S3Op::MultipartUpload,
                     Method::DELETE,
@@ -90,7 +102,9 @@ impl SokoClient {
                     Vec::new(),
                     Bytes::new(),
                 )
-                .await;
+                .await
+        {
+            let _ = response.bytes().await;
         }
         result
     }
@@ -167,24 +181,245 @@ impl SokoClient {
             }
         }
         parts.sort_by_key(|p| p.part_number);
-        let body = encode_complete_multipart_request_xml(&parts)?;
-        let response = self
+        self.complete_multipart(bucket, key, upload_id, &parts)
+            .await
+    }
+
+    async fn complete_multipart(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        upload_id: &str,
+        parts: &[CompletedPart],
+    ) -> Result<(), ClientError> {
+        let body = Bytes::from(encode_complete_multipart_request_xml(parts)?);
+        for attempt in 0..=self.max_retries {
+            let (_, response) = self
+                .request(
+                    S3Op::MultipartUpload,
+                    Method::POST,
+                    Some(bucket),
+                    Some(key),
+                    &format!("uploadId={upload_id}"),
+                    Vec::new(),
+                    body.clone(),
+                )
+                .await?
+                .bytes()
+                .await?;
+            let xml = std::str::from_utf8(&response)
+                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            match parse_complete_multipart_result_or_error_xml(xml) {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if attempt < self.max_retries
+                        && soko_s3_core::types::classify_retry(error.status, Some(&error.code))
+                            == soko_s3_core::types::RetryClass::Retryable =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        50u64.saturating_mul(1u64 << attempt.min(6)),
+                    ))
+                    .await;
+                }
+                Err(error) => return Err(ClientError::S3(error)),
+            }
+        }
+        Err(ClientError::Transport(
+            "multipart completion retry exhausted".into(),
+        ))
+    }
+
+    pub async fn upload_reader<R: AsyncRead + Unpin>(
+        &self,
+        reader: R,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        options: &UploadOptions,
+    ) -> Result<(), ClientError> {
+        self.upload_reader_with_limits(
+            reader,
+            bucket,
+            key,
+            options,
+            MIN_MULTIPART_PART_SIZE,
+            MAX_MULTIPART_PARTS,
+        )
+        .await
+    }
+
+    pub async fn upload_reader_with_limits<R: AsyncRead + Unpin>(
+        &self,
+        mut reader: R,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        options: &UploadOptions,
+        min_part_size: u64,
+        max_parts: usize,
+    ) -> Result<(), ClientError> {
+        for op in [S3Op::PutObject, S3Op::MultipartUpload] {
+            if !soko_s3_core::auth::check_client_guardrail(self.caps, op) {
+                return Err(ClientError::CapabilityDenied(op));
+            }
+        }
+        let part_size = options.part_size.max(min_part_size);
+        if part_size == 0
+            || part_size > MAX_MULTIPART_PART_SIZE
+            || options.concurrency == 0
+            || options.multipart_threshold > part_size
+            || max_parts == 0
+            || max_parts > MAX_MULTIPART_PARTS
+        {
+            return Err(ClientError::InvalidInput(
+                "invalid streaming multipart options".into(),
+            ));
+        }
+        let capacity = usize::try_from(part_size)
+            .map_err(|_| ClientError::InvalidInput("part size exceeds platform limits".into()))?;
+        let threshold = usize::try_from(options.multipart_threshold)
+            .map_err(|_| ClientError::InvalidInput("threshold exceeds platform limits".into()))?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity).map_err(|_| {
+            ClientError::InvalidInput("cannot allocate streaming part buffer".into())
+        })?;
+        while buf.len() < threshold {
+            let old = buf.len();
+            let next = (threshold - old).min(64 * 1024);
+            buf.resize(old + next, 0);
+            let count = reader.read(&mut buf[old..]).await?;
+            buf.truncate(old + count);
+            if count == 0 {
+                break;
+            }
+        }
+        let mut probe = [0];
+        let has_extra = buf.len() == threshold && reader.read(&mut probe).await? != 0;
+        if !has_extra {
+            let mut headers = Vec::new();
+            if let Some(value) = &options.content_type {
+                headers.push(("content-type".into(), value.clone()));
+            }
+            self.request(
+                S3Op::PutObject,
+                Method::PUT,
+                Some(bucket),
+                Some(key),
+                "",
+                headers,
+                Bytes::from(buf),
+            )
+            .await?
+            .bytes()
+            .await?;
+            return Ok(());
+        }
+        let mut carry = if buf.len() == capacity {
+            Some(probe[0])
+        } else {
+            buf.push(probe[0]);
+            None
+        };
+        let mut headers = Vec::new();
+        if let Some(value) = &options.content_type {
+            headers.push(("content-type".into(), value.clone()));
+        }
+        let (_, body) = self
             .request(
                 S3Op::MultipartUpload,
                 Method::POST,
                 Some(bucket),
                 Some(key),
-                &format!("uploadId={upload_id}"),
-                Vec::new(),
-                Bytes::from(body),
+                "uploads=",
+                headers,
+                Bytes::new(),
             )
+            .await?
+            .bytes()
             .await?;
-        let (head, body) = response.bytes().await?;
-        parse_complete_multipart_result_xml(
-            head.status,
-            std::str::from_utf8(&body).map_err(|e| ClientError::Transport(e.to_string()))?,
-        )
-        .map_err(ClientError::S3)?;
-        Ok(())
+        let xml = std::str::from_utf8(&body).map_err(|e| ClientError::Transport(e.to_string()))?;
+        let id = crate::client::percent_encode(
+            parse_create_multipart_xml(xml)?.upload_id.as_bytes(),
+            false,
+        );
+        let result: Result<(), ClientError> = async {
+            let mut parts = Vec::new();
+            for index in 1..=max_parts {
+                if index > 1 {
+                    buf = Vec::new();
+                    buf.try_reserve_exact(capacity).map_err(|_| {
+                        ClientError::InvalidInput("cannot allocate streaming part buffer".into())
+                    })?;
+                    if let Some(byte) = carry.take() {
+                        buf.push(byte);
+                    }
+                }
+                while buf.len() < capacity {
+                    let left = capacity - buf.len();
+                    let old = buf.len();
+                    buf.resize(old + left.min(64 * 1024), 0);
+                    let n = reader.read(&mut buf[old..]).await?;
+                    buf.truncate(old + n);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if buf.is_empty() {
+                    break;
+                }
+                let short = buf.len() < capacity;
+                let part = std::mem::take(&mut buf);
+                let (head, _) = self
+                    .request(
+                        S3Op::MultipartUpload,
+                        Method::PUT,
+                        Some(bucket),
+                        Some(key),
+                        &format!("partNumber={index}&uploadId={id}"),
+                        Vec::new(),
+                        Bytes::from(part),
+                    )
+                    .await?
+                    .bytes()
+                    .await?;
+                let etag = head
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+                    .map(|(_, value)| value.clone())
+                    .ok_or_else(|| ClientError::ChunkValidation("part missing ETag".into()))?;
+                parts.push(CompletedPart {
+                    part_number: index as u16,
+                    etag,
+                });
+                if short {
+                    break;
+                }
+                if index == max_parts {
+                    let mut probe = [0];
+                    if carry.is_some() || reader.read(&mut probe).await? != 0 {
+                        return Err(ClientError::Transport(
+                            "multipart upload exceeds maximum size".into(),
+                        ));
+                    }
+                }
+            }
+            self.complete_multipart(bucket, key, &id, &parts).await
+        }
+        .await;
+        if result.is_err()
+            && let Ok(response) = self
+                .request(
+                    S3Op::MultipartUpload,
+                    Method::DELETE,
+                    Some(bucket),
+                    Some(key),
+                    &format!("uploadId={id}"),
+                    Vec::new(),
+                    Bytes::new(),
+                )
+                .await
+        {
+            let _ = response.bytes().await;
+        }
+        result
     }
 }

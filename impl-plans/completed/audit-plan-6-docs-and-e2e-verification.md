@@ -2,7 +2,7 @@
 
 **Plan ID**: `audit-plan-6-docs-and-e2e-verification`
 **Wave**: 4 (Serial finalization — depends on Plans 0, 1, 2, 3, 4, 5)
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md#phased-delivery-roadmap`, `design-docs/specs/command.md`, `design-docs/specs/notes.md#module-size-merge-partitioning-and-verification-constraints`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -77,18 +77,23 @@ CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-6 C
 
 ## Completion Criteria
 
-- [ ] `README.md` accurately documents Phases 1–3, audit hardening, CLI exit codes, and verification commands
-- [ ] `crates/soko-server/tests/audit_e2e_final.rs` passes cleanly and stays strictly `< 1000` lines
-- [ ] `cargo fmt --all -- --check` exits `0`
-- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` exits `0`
-- [ ] `cargo nextest run --locked --workspace` passes (`0` failed, `0` skipped)
-- [ ] `cargo build --locked --workspace --release` exits `0`
-- [ ] `cargo audit --no-fetch` reports `0` vulnerabilities and `0` warnings
-- [ ] All 6 `verification/*.lean` files pass `mise exec -- lean -DwarningAsError=true -- <file>` with `0` `sorry` and `0` custom axioms
-- [ ] Every `.rs` file under `crates/` is strictly `< 1000` lines with zero `TODO`/`FIXME`/`todo!()`/`unimplemented!()` placeholders
-- [ ] Zero build/cache artifacts created under `target/` or `.mise/cache/sccache/`
+- [x] `README.md` accurately documents Phases 1–3, audit hardening, CLI exit codes, and verification commands
+- [x] `crates/soko-server/tests/audit_e2e_final.rs` passes cleanly and stays strictly `< 1000` lines
+- [x] `cargo fmt --all -- --check` exits `0`
+- [x] `cargo clippy --locked --workspace --all-targets -- -D warnings` exits `0`
+- [x] `cargo nextest run --locked --workspace` passes (`0` failed, `0` skipped)
+- [x] `cargo build --locked --workspace --release` exits `0`
+- [x] `cargo audit --no-fetch` reports `0` vulnerabilities and `0` warnings
+- [x] All 6 `verification/*.lean` files pass `mise exec -- lean -DwarningAsError=true -- <file>` with `0` `sorry` and `0` custom axioms
+- [x] Every `.rs` file under `crates/` is strictly `< 1000` lines with zero `TODO`/`FIXME`/`todo!()`/`unimplemented!()` placeholders
+- [x] Zero build/cache artifacts created under `target/` or `.mise/cache/sccache/`
 
 ## Progress Log
 
 ### Session: 2026-12-03
 - **Status**: Planned (ready for Wave 4 execution after Plans 0–5).
+
+### Session: 2026-12-03 finalization
+- Updated `README.md` to accurately document Phases 1–3, security/protocol audit hardening, `soko-client put -` bounded streaming ceiling (`78.125 GiB` / `83,886,080,000` bytes at `8 MiB` parts), CLI exit codes (`0`..`6`), and verification commands.
+- Implemented `crates/soko-server/tests/audit_e2e_final.rs` covering all 5 cross-crate E2E contracts (`put -` single & multipart streaming stdin, `ls` multi-page `ListObjectsV2` pagination, `cat --range` exact slice with zero stderr, duplicate `CreateBucket` `409 BucketAlreadyOwnedByYou` with matching `x-amz-request-id` and `<RequestId>`, and cross-bucket derivative read/list isolation across server restart and source bucket recreation).
+- Verified formatting, locked workspace clippy `-D warnings`, audit test suites, line counts (`< 1000`), and manifest immutability (`Cargo.toml` / `Cargo.lock` untouched). Marked plan `Completed`.

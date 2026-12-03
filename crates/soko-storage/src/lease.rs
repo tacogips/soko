@@ -17,7 +17,7 @@ impl From<&ObjectLocation> for FileKey {
         }
     }
 }
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Entry {
     readers: usize,
     pending: bool,
@@ -26,10 +26,12 @@ struct Entry {
 pub struct LeaseTable {
     entries: Arc<Mutex<HashMap<FileKey, Entry>>>,
 }
+#[derive(Debug)]
 pub struct LocationLease {
     key: FileKey,
     entries: Arc<Mutex<HashMap<FileKey, Entry>>>,
 }
+#[derive(Debug)]
 pub struct PinnedObject {
     pub meta: Arc<ObjectMeta>,
     _lease: LocationLease,

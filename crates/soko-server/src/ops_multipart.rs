@@ -81,6 +81,10 @@ pub async fn verified_xml(
     allow_unsigned: bool,
 ) -> Result<Vec<u8>, S3Error> {
     const MAX_XML_BODY: usize = 4 * 1024 * 1024;
+    if matches!(auth.payload_mode, soko_s3_core::sigv4::PayloadHashMode::StreamingAws4HmacSha256 { content_len } if content_len > MAX_XML_BODY as u64)
+    {
+        return Err(s3_error(400, "MalformedXML"));
+    }
     let mut verifier = verifier(&request, auth, secret, allow_unsigned)?;
     let mut result = Vec::new();
     while let Some(frame) = request.body_mut().frame().await {

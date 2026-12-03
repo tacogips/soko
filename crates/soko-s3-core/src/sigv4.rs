@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 type HmacSha256 = Hmac<Sha256>;
 const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 const STREAMING: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+pub const MAX_STREAMING_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PayloadHashMode {
     ExactSha256(String),
@@ -74,6 +75,9 @@ fn canonical_query(query: Option<&str>, omit_signature: bool) -> Result<String, 
     let mut pairs = Vec::new();
     if let Some(query) = query {
         for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let k = percent_encode(&percent_decode(k)?, false);
             let v = percent_encode(&percent_decode(v)?, false);
@@ -262,6 +266,7 @@ pub fn presign_url(
     expires_secs: u64,
     now: Timestamp,
 ) -> Result<String, CoreError> {
+    endpoint.validate()?;
     if !(1..=604_800).contains(&expires_secs) {
         return Err(invalid());
     }
@@ -348,7 +353,26 @@ where
     let bad = || signature_error("AuthorizationQueryParametersError");
     let uri: http::Uri = head.uri.parse().map_err(|_| denied())?;
     let query = query_pairs(&uri).map_err(|_| denied())?;
-    let presigned = unique(&query, "X-Amz-Algorithm").is_some();
+    let auth_params = [
+        "X-Amz-Algorithm",
+        "X-Amz-Credential",
+        "X-Amz-Date",
+        "X-Amz-Expires",
+        "X-Amz-SignedHeaders",
+        "X-Amz-Signature",
+        "X-Amz-Security-Token",
+    ];
+    let presigned = query
+        .iter()
+        .any(|(name, _)| auth_params.contains(&name.as_str()));
+    if presigned
+        && (header(head, "authorization").is_some()
+            || auth_params
+                .iter()
+                .any(|name| query.iter().filter(|(key, _)| key == name).count() > 1))
+    {
+        return Err(bad());
+    }
     let mut auth_fields = Vec::new();
     if !presigned {
         let auth = header(head, "authorization").ok_or_else(denied)?;
@@ -392,10 +416,11 @@ where
         return Err(denied());
     }
     if presigned {
-        let expires = unique(&query, "X-Amz-Expires")
-            .ok_or_else(bad)?
-            .parse::<u64>()
-            .map_err(|_| bad())?;
+        let raw_expires = unique(&query, "X-Amz-Expires").ok_or_else(bad)?;
+        if raw_expires.is_empty() || !raw_expires.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let expires = raw_expires.parse::<u64>().map_err(|_| bad())?;
         if !(1..=604_800).contains(&expires) {
             return Err(bad());
         }
@@ -479,7 +504,9 @@ where
         .ok_or_else(denied)?;
     let signature = field("X-Amz-Signature", "Signature").ok_or_else(denied)?;
     let given = hex::decode(signature).map_err(|_| denied())?;
-    let canonical = canonical_request(head, &names, payload, presigned).map_err(|_| denied())?;
+    let canonical_payload = if presigned { UNSIGNED } else { payload };
+    let canonical =
+        canonical_request(head, &names, canonical_payload, presigned).map_err(|_| denied())?;
     let scope = format!("{day}/{region}/s3/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
@@ -539,13 +566,17 @@ impl StreamingSigV4Verifier {
         if self.finished && !wire_chunk.is_empty() {
             return Err(invalid_stream());
         }
-        self.buffer.extend_from_slice(wire_chunk);
+        let mut remaining = wire_chunk;
         let mut output = Vec::new();
         loop {
-            let Some(line_end) = self.buffer.windows(2).position(|w| w == b"\r\n") else {
-                if self.buffer.len() > 1024 {
+            while !self.buffer.windows(2).any(|w| w == b"\r\n") && !remaining.is_empty() {
+                self.buffer.push(remaining[0]);
+                remaining = &remaining[1..];
+                if self.buffer.len() > 1026 {
                     return Err(invalid_stream());
                 }
+            }
+            let Some(line_end) = self.buffer.windows(2).position(|w| w == b"\r\n") else {
                 break;
             };
             if line_end > 1024 {
@@ -562,7 +593,18 @@ impl StreamingSigV4Verifier {
             {
                 return Err(invalid_stream());
             }
-            let length = usize::from_str_radix(length, 16).map_err(|_| invalid_stream())?;
+            let too_large = || S3Error {
+                status: 400,
+                code: "InvalidRequest".into(),
+                message: "streaming chunk exceeds size limit".into(),
+                resource: None,
+                request_id: None,
+            };
+            let length = usize::from_str_radix(length, 16).map_err(|_| too_large())?;
+            if length > MAX_STREAMING_CHUNK_BYTES {
+                return Err(too_large());
+            }
+            let signature = signature.to_string();
             let length64 = u64::try_from(length).map_err(|_| invalid_stream())?;
             let total = self
                 .decoded_len
@@ -574,6 +616,9 @@ impl StreamingSigV4Verifier {
                 .checked_add(length)
                 .and_then(|v| v.checked_add(2))
                 .ok_or_else(invalid_stream)?;
+            let take = remaining.len().min(frame_end - self.buffer.len());
+            self.buffer.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
             if self.buffer.len() < frame_end {
                 break;
             }
@@ -594,19 +639,25 @@ impl StreamingSigV4Verifier {
                 input.as_bytes(),
             )
             .map_err(|_| invalid_stream())?;
-            let given = hex::decode(signature).map_err(|_| invalid_stream())?;
+            let given = hex::decode(&signature).map_err(|_| invalid_stream())?;
             if given.len() != expected.len() || !bool::from(given.ct_eq(&expected)) {
                 return Err(invalid_stream());
             }
-            self.previous = signature.to_string();
+            self.previous = signature;
             self.decoded_len = total;
             output.extend_from_slice(&self.buffer[data_start..frame_end - 2]);
             self.buffer.drain(..frame_end);
             if length == 0 {
-                if self.decoded_len != self.expected_decoded_len || !self.buffer.is_empty() {
+                if self.decoded_len != self.expected_decoded_len
+                    || !self.buffer.is_empty()
+                    || !remaining.is_empty()
+                {
                     return Err(invalid_stream());
                 }
                 self.finished = true;
+                break;
+            }
+            if remaining.is_empty() {
                 break;
             }
         }

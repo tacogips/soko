@@ -9,6 +9,7 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo},
 };
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use soko_s3_core::{
     range_plan::{Chunk, ChunkExpectation, validate_range_chunk},
     types::{CoreError, HttpRequestHead, HttpResponseHead, S3Error, S3Op},
@@ -18,6 +19,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower_service::Service;
@@ -108,6 +110,7 @@ impl hyper::rt::Write for ConnectionStream {
 struct HttpOrHttpsConnector {
     http: HttpConnector,
     tls: tokio_rustls::TlsConnector,
+    connect_timeout: Duration,
 }
 impl Service<http::Uri> for HttpOrHttpsConnector {
     type Response = ConnectionStream;
@@ -117,7 +120,9 @@ impl Service<http::Uri> for HttpOrHttpsConnector {
         self.http.poll_ready(cx).map_err(Into::into)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let https = uri.scheme_str() == Some("https");
+        let https = uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
         let name = uri.host().map(|host| {
             host.trim_start_matches('[')
                 .trim_end_matches(']')
@@ -125,16 +130,23 @@ impl Service<http::Uri> for HttpOrHttpsConnector {
         });
         let connect = self.http.call(uri);
         let tls = self.tls.clone();
+        let timeout = self.connect_timeout;
         Box::pin(async move {
-            let tcp = connect.await?.into_inner();
-            let stream = if https {
-                let name = name.ok_or("missing URI host")?;
-                let name = rustls::pki_types::ServerName::try_from(name)?;
-                MaybeTlsStream::Tls(Box::new(tls.connect(name, tcp).await?))
-            } else {
-                MaybeTlsStream::Plain(tcp)
-            };
-            Ok(ConnectionStream(TokioIo::new(stream)))
+            tokio::time::timeout(timeout, async move {
+                let tcp = connect.await?.into_inner();
+                let stream = if https {
+                    let name = name.ok_or("missing URI host")?;
+                    let name = rustls::pki_types::ServerName::try_from(name)?;
+                    MaybeTlsStream::Tls(Box::new(tls.connect(name, tcp).await?))
+                } else {
+                    MaybeTlsStream::Plain(tcp)
+                };
+                Ok(ConnectionStream(TokioIo::new(stream)))
+            })
+            .await
+            .map_err(|_| -> Self::Error {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out").into()
+            })?
         })
     }
 }
@@ -153,6 +165,10 @@ pub enum ClientError {
     ChunkValidation(String),
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("TLS validation error: {0}")]
+    TlsValidation(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid URI: {0}")]
@@ -214,6 +230,7 @@ pub trait AsyncTransport: Send + Sync {
 }
 pub struct HyperTransport {
     client: Client<HttpOrHttpsConnector, Full<Bytes>>,
+    request_timeout: Duration,
 }
 impl HyperTransport {
     #[must_use]
@@ -226,13 +243,27 @@ impl HyperTransport {
         max_idle_per_host: usize,
         ca_pem: Option<&[u8]>,
     ) -> Result<Self, ClientError> {
+        Self::with_timeouts(
+            max_idle_per_host,
+            ca_pem,
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        )
+    }
+
+    pub fn with_timeouts(
+        max_idle_per_host: usize,
+        ca_pem: Option<&[u8]>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, ClientError> {
         let mut roots = rustls::RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
         for cert in native.certs {
             let _ = roots.add(cert);
         }
         if let Some(pem) = ca_pem {
-            let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(pem))
+            let certs = CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
             if certs.is_empty() {
@@ -260,12 +291,16 @@ impl HyperTransport {
         let connector = HttpOrHttpsConnector {
             http,
             tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
+            connect_timeout,
         };
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(max_idle_per_host)
             .http2_adaptive_window(true)
             .build(connector);
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            request_timeout,
+        })
     }
 }
 impl AsyncTransport for HyperTransport {
@@ -283,11 +318,26 @@ impl AsyncTransport for HyperTransport {
             let request = builder
                 .body(Full::new(req.body))
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
-            let response = self
-                .client
-                .request(request)
+            let response = tokio::time::timeout(self.request_timeout, self.client.request(request))
                 .await
-                .map_err(|e| ClientError::Transport(e.to_string()))?;
+                .map_err(|_| ClientError::Transport("request timed out".into()))?
+                .map_err(|e| {
+                    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+                    while let Some(error) = current {
+                        if error.downcast_ref::<rustls::Error>().is_some()
+                            || error
+                                .downcast_ref::<std::io::Error>()
+                                .and_then(std::io::Error::get_ref)
+                                .is_some_and(|inner| {
+                                    inner.downcast_ref::<rustls::Error>().is_some()
+                                })
+                        {
+                            return ClientError::TlsValidation(error.to_string());
+                        }
+                        current = error.source();
+                    }
+                    ClientError::Transport(e.to_string())
+                })?;
             let (parts, body) = response.into_parts();
             let headers = parts
                 .headers

@@ -24,6 +24,15 @@ pub struct CoalesceConfig {
     pub max_merged_span_bytes: u64,
     pub max_overfetch_bytes: u64,
 }
+impl Default for CoalesceConfig {
+    fn default() -> Self {
+        Self {
+            gap_bytes: 64 * 1024,
+            max_merged_span_bytes: 8 * 1024 * 1024,
+            max_overfetch_bytes: 256 * 1024,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SliceMapping {
     pub span_index: Option<usize>,
@@ -85,7 +94,9 @@ pub fn plan_coalesced_ranges(
             let end = span.last.max(last);
             let span_len = end.checked_sub(span.first).and_then(|v| v.checked_add(1));
             let new_overfetch = overfetch.checked_add(gap);
-            if gap <= cfg.gap_bytes
+            if last <= span.last {
+                merged = true;
+            } else if gap <= cfg.gap_bytes
                 && span_len.is_some_and(|n| n <= cfg.max_merged_span_bytes)
                 && new_overfetch.is_some_and(|n| n <= cfg.max_overfetch_bytes)
             {
@@ -136,13 +147,17 @@ pub fn validate_range_chunk(
         .and_then(|n| n.checked_add(1))
         .ok_or_else(fail)?;
     let range = format!(
-        "bytes {}-{}/{}",
+        "{}-{}/{}",
         expected.first, expected.last, expected.total_size
     );
+    let valid_range = header("content-range")
+        .map(|value| value.trim_matches([' ', '\t']))
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(unit, value)| unit.eq_ignore_ascii_case("bytes") && value == range);
     let etag = header("etag").and_then(|v| ETag::parse(v).ok());
     if head.status != 206
         || expected.last >= expected.total_size
-        || header("content-range") != Some(range.as_str())
+        || !valid_range
         || received_len != len
         || !etag.is_some_and(|tag| tag.strong_eq(&expected.etag))
     {

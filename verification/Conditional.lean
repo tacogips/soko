@@ -192,4 +192,44 @@ theorem version_pinned_read_proceeds_iff
         · have hne : tag ≠ expected := fun heq => h heq.symm
           simp [evalConditional, evalStep1Failed, matchesIfMatch, strongEq, h, hne]
 
+inductive IfRangeHeader where
+  | etag (tag : ETag)
+  | httpDate (date : Nat)
+  deriving Repr, DecidableEq
+
+inductive IfRangeOutcome where
+  | applyRange
+  | fullObject200
+  deriving Repr, DecidableEq
+
+/-- Dates authorize a range only when their validator is known to be strong. -/
+def evalIfRange (header : IfRangeHeader) (currentEtag : ETag)
+    (lastModified : Nat) (dateIsStrong : Bool) : IfRangeOutcome :=
+  match header with
+  | .etag tag => if strongEq tag currentEtag then .applyRange else .fullObject200
+  | .httpDate date =>
+    if dateIsStrong && decide (date = lastModified) then .applyRange else .fullObject200
+
+theorem ifRange_strong_etag_match_applies_range (tag : String) (lm : Nat) (strong : Bool) :
+    evalIfRange (.etag ⟨false, tag⟩) ⟨false, tag⟩ lm strong = .applyRange := by
+  simp [evalIfRange, strongEq]
+
+theorem ifRange_weak_etag_falls_back_200 (tag : String) (current : ETag)
+    (lm : Nat) (strong : Bool) :
+    evalIfRange (.etag ⟨true, tag⟩) current lm strong = .fullObject200 := by
+  simp [evalIfRange, strongEq]
+
+theorem ifRange_mismatched_etag_falls_back_200 (tag current : ETag)
+    (lm : Nat) (strong : Bool) (h : tag.opaqueTag ≠ current.opaqueTag) :
+    evalIfRange (.etag tag) current lm strong = .fullObject200 := by
+  simp [evalIfRange, strongEq, h]
+
+theorem ifRange_unproven_date_falls_back_200 (date lm : Nat) (current : ETag) :
+    evalIfRange (.httpDate date) current lm false = .fullObject200 := by
+  simp [evalIfRange]
+
+theorem ifRange_strong_date_exact_match_applies_range (date lm : Nat) (current : ETag) :
+    evalIfRange (.httpDate date) current lm true = .applyRange ↔ date = lm := by
+  simp [evalIfRange]
+
 end Soko.Conditional

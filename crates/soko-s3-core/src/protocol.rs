@@ -50,6 +50,7 @@ impl S3Protocol {
         req: &GetObjectInput,
         now: Timestamp,
     ) -> Result<HttpRequestHead, CoreError> {
+        self.endpoint.validate()?;
         let endpoint: http::Uri = self
             .endpoint
             .endpoint_url
@@ -144,6 +145,17 @@ impl S3Protocol {
             resource: None,
             request_id: None,
         };
+        for name in ["content-length", "etag", "last-modified"] {
+            if head
+                .headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .count()
+                > 1
+            {
+                return Err(error());
+            }
+        }
         let content_length = get("content-length")
             .map(|value| value.parse().map_err(|_| error()))
             .transpose()?;

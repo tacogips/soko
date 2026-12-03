@@ -192,6 +192,11 @@ fn run(cli: Cli) -> CliResult {
             let buckets =
                 buckets.map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>());
             if let Some(values) = &buckets {
+                if values.len() != 1 && values.iter().any(|name| name == "*") {
+                    return Err(invalid(anyhow::anyhow!(
+                        "wildcard bucket scope must stand alone"
+                    )));
+                }
                 for name in values {
                     if name != "*" {
                         BucketName::new(name).map_err(invalid)?;
@@ -215,6 +220,12 @@ fn run(cli: Cli) -> CliResult {
         }
         Command::Serve(args) => serve(cli.data_dir, *args),
         command => {
+            if let Command::Bucket {
+                command: BucketCommand::Create { name } | BucketCommand::Delete { name },
+            } = &command
+            {
+                BucketName::new(name).map_err(invalid)?;
+            }
             let data_dir = cli.data_dir.unwrap_or_else(|| PathBuf::from("./data"));
             let engine = StorageEngine::open(StorageConfig::new(data_dir)).map_err(runtime)?;
             match command {
@@ -248,6 +259,16 @@ fn run(cli: Cli) -> CliResult {
 }
 
 fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
+    let filter = args
+        .log_level
+        .clone()
+        .or_else(|| std::env::var("RUST_LOG").ok())
+        .unwrap_or_else(|| "info".to_owned());
+    let filter = tracing_subscriber::EnvFilter::try_new(filter).map_err(invalid)?;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
     let mut config = match args.config {
         Some(path) => ServerConfig::from_toml(&std::fs::read_to_string(path).map_err(invalid)?)
             .map_err(invalid)?,
@@ -372,9 +393,11 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
         .build()
         .map_err(runtime)?;
     rt.block_on(async move {
-        let server = start_server(config, engine).await?;
-        tokio::signal::ctrl_c().await?;
-        server.shutdown().await
+        let mut server = start_server(config, engine).await?;
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => { signal?; server.shutdown().await }
+            result = &mut server.handle => result?,
+        }
     })
     .map_err(runtime)
 }

@@ -5,7 +5,7 @@ use http::Method;
 use http_body_util::BodyExt;
 use soko_s3_core::{
     range::{RangeSpec, resolve_range},
-    range_plan::{ChunkExpectation, plan_range_chunks, validate_range_chunk},
+    range_plan::{ChunkExpectation, validate_range_chunk},
     types::{BucketName, ObjectKey, S3Op},
 };
 use std::{
@@ -50,10 +50,12 @@ fn temp_path(dest: &Path) -> Result<PathBuf, ClientError> {
     Ok(PathBuf::from(name))
 }
 
-struct StagingCleanup(PathBuf);
+struct StagingCleanup(Option<PathBuf>);
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -120,6 +122,15 @@ impl SokoClient {
                 .ok_or_else(|| ClientError::ChunkValidation("missing content-length".into()))?
                 .parse()
                 .map_err(|_| ClientError::ChunkValidation("invalid content-length".into()))?;
+            if head
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("etag"))
+                .count()
+                != 1
+            {
+                return Err(ClientError::ChunkValidation("ambiguous ETag".into()));
+            }
             let etag = soko_s3_core::types::ETag::parse(
                 header("etag")
                     .ok_or_else(|| ClientError::ChunkValidation("missing ETag".into()))?,
@@ -152,21 +163,30 @@ impl SokoClient {
                 .write(true)
                 .create_new(true)
                 .open(&staging)?;
-            let _cleanup = StagingCleanup(staging.clone());
+            let mut cleanup = StagingCleanup(Some(staging.clone()));
             file.set_len(length)?;
             let file = Arc::new(file);
             let parallel = length > options.parallel_threshold || options.range.is_some();
-            let chunks = if parallel {
-                plan_range_chunks(first, last, options.chunk_size)
-            } else {
-                vec![soko_s3_core::range_plan::Chunk { first, last }]
-            };
-            let mut pending = chunks.into_iter();
+            let mut next = Some(first);
             let mut workers = tokio::task::JoinSet::new();
             let mut failed = None;
             loop {
                 while workers.len() < options.concurrency.clamp(1, 64) {
-                    let Some(chunk) = pending.next() else { break };
+                    let Some(chunk_first) = next else { break };
+                    let chunk_last = if parallel {
+                        chunk_first.saturating_add(options.chunk_size - 1).min(last)
+                    } else {
+                        last
+                    };
+                    let chunk = soko_s3_core::range_plan::Chunk {
+                        first: chunk_first,
+                        last: chunk_last,
+                    };
+                    next = if chunk_last == last {
+                        None
+                    } else {
+                        Some(chunk_last + 1)
+                    };
                     let client = self.clone();
                     let bucket = bucket.clone();
                     let key = key.clone();
@@ -204,7 +224,15 @@ impl SokoClient {
                                 )
                                 .into());
                             }
-                            if !response_tag.is_some_and(|tag| tag.strong_eq(&etag)) {
+                            if response
+                                .head
+                                .headers
+                                .iter()
+                                .filter(|(name, _)| name.eq_ignore_ascii_case("etag"))
+                                .count()
+                                != 1
+                                || !response_tag.is_some_and(|tag| tag.strong_eq(&etag))
+                            {
                                 return Err(DownloadWorkerError {
                                     error: ClientError::ChunkValidation(
                                         "invalid full response ETag".into(),
@@ -215,7 +243,11 @@ impl SokoClient {
                             let mut stream = response.body;
                             let mut offset = 0_u64;
                             while let Some(frame) = stream.frame().await {
-                                if let Ok(data) = frame?.into_data() {
+                                let frame = frame.map_err(|error| DownloadWorkerError {
+                                    error,
+                                    retryable: true,
+                                })?;
+                                if let Ok(data) = frame.into_data() {
                                     let end = offset
                                         .checked_add(data.len() as u64)
                                         .filter(|&n| n <= size)
@@ -274,7 +306,12 @@ impl SokoClient {
                                 retryable: true,
                             },
                         )?;
-                        let body = read_validated_range_body(response, &expectation).await?;
+                        let body = read_validated_range_body(response, &expectation)
+                            .await
+                            .map_err(|error| DownloadWorkerError {
+                                error,
+                                retryable: true,
+                            })?;
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::FileExt;
@@ -323,6 +360,7 @@ impl SokoClient {
             file.sync_all()?;
             drop(file);
             std::fs::rename(staging, dest)?;
+            cleanup.0 = None;
             return Ok(DownloadOutcome::Downloaded);
         }
         Err(ClientError::ChunkValidation(

@@ -26,7 +26,7 @@ use sha2::Sha256;
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     os::fd::{AsFd, BorrowedFd},
     sync::{Arc, Mutex},
 };
@@ -133,11 +133,37 @@ impl StagedBlobWriter {
             transferred: false,
         })
     }
+    pub(crate) fn append_part(
+        &mut self,
+        src: BorrowedFd<'_>,
+        len: u64,
+    ) -> Result<(), StorageError> {
+        let size = self
+            .size
+            .checked_add(len)
+            .ok_or(StorageError::CorruptedObject)?;
+        let start = self.file.stream_position()?;
+        loop {
+            match self.io.copy_file_seam(src, self.file.as_fd(), len) {
+                Ok(copied) if copied == len => break,
+                Ok(_) => return Err(StorageError::CorruptedObject),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    self.file.set_len(start)?;
+                    self.file.seek(SeekFrom::Start(start))?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.size = size;
+        Ok(())
+    }
     pub fn finish(mut self) -> Result<StagedBlob, StorageError> {
         self.file.flush()?;
         self.io.sync_file(self.file.as_fd(), self.mode)?;
-        if self.cold {
-            self.io.post_sync_cold_hint(self.file.as_fd())?;
+        if self.cold
+            && let Err(error) = self.io.post_sync_cold_hint(self.file.as_fd())
+        {
+            tracing::trace!(%error, "post-sync cold hint ignored");
         }
         let name = hex::encode(self.blob_id);
         self.io

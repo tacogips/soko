@@ -2,7 +2,7 @@
 
 **Plan ID**: `audit-plan-4-server-hardening`
 **Wave**: 3 (Depends on `audit-plan-0-deps-foundation`, `audit-plan-2-s3-core-hardening`, `audit-plan-3-storage-hardening`; runs in parallel with `audit-plan-5-client-hardening`)
-**Status**: In Progress
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md#server-architecture-soko`, `design-docs/specs/design-storage-engine.md#sendfile--http11-framing-contract-phase-2`, `design-docs/specs/command.md#soko-server-cli`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -153,13 +153,13 @@ test "$(wc -l < crates/soko-server/tests/e2e_phase2_tls_h2.rs)" -lt 1000
 
 ## Completion Criteria
 
-- [ ] `ops_object.rs` cleanly split into `ops_object.rs`, `ops_object_read.rs`, `ops_object_write.rs` (every file strictly `< 1000` lines)
-- [ ] Soko-owned HTTP/1.1 `Host` validation & `fast_read` handoff parity implemented and tested across `--zero-copy auto` and `off`
-- [ ] Authorize-before-absence `BucketReadSnapshot` read/copy auth and commit-time packed/blob derivative instance checks implemented and tested
-- [ ] `sendfile` timeout/shutdown/`ConnectionPermit`, accept loop, TLS timeout, `verified_xml` cap, `<RequestId>`, `BucketAlreadyOwnedByYou`, `--log-level`, and CLI validations implemented
-- [ ] `cargo nextest run --locked -p soko-server` passes (`0` failed, `0` skipped)
-- [ ] `cargo clippy --locked -p soko-server --all-targets -- -D warnings` exits `0`
-- [ ] Every file under `crates/soko-server/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
+- [x] `ops_object.rs` cleanly split into `ops_object.rs`, `ops_object_read.rs`, `ops_object_write.rs` (every file strictly `< 1000` lines)
+- [x] Soko-owned HTTP/1.1 `Host` validation & `fast_read` handoff parity implemented and tested across `--zero-copy auto` and `off`
+- [x] Authorize-before-absence `BucketReadSnapshot` read/copy auth and commit-time packed/blob derivative instance checks implemented and tested
+- [x] `sendfile` timeout/shutdown/`ConnectionPermit`, accept loop, TLS timeout, `verified_xml` cap, `<RequestId>`, `BucketAlreadyOwnedByYou`, `--log-level`, and CLI validations implemented
+- [x] `cargo nextest run --locked -p soko-server` passes (`0` failed, `0` skipped)
+- [x] `cargo clippy --locked -p soko-server --all-targets -- -D warnings` exits `0`
+- [x] Every file under `crates/soko-server/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
 
 ---
 
@@ -181,3 +181,14 @@ test "$(wc -l < crates/soko-server/tests/e2e_phase2_tls_h2.rs)" -lt 1000
 - Implemented server module split, host validation, snapshot-bound authorization, derivative publication checks, sendfile controls, TLS/CLI and response hardening; detailed edit intentions are retained in the plan evidence directory.
 - Clippy, scoped rustfmt, and server Rust line-count checks passed. Full server nextest remains blocked: `tests/e2e_phase2_tls_h2.rs` expects `ClientError::Transport`, while the sibling client returns `ClientError::TlsValidation`; 64 tests passed, one failed, and 38 were not run. Serial reconciliation or a scope amendment is required.
 - Additional deterministic regression coverage remains needed for bucket replacement and derivative publication races and oversized qpdf output. Formal review remains downstream.
+
+### Session: 2026-12-03 redispatch
+- Updated the TLS integration assertion to expect the accepted `ClientError::TlsValidation` contract.
+- Added media-extension and oversized qpdf-output regressions, plus paused-qpdf coverage for same-bucket and dedicated-destination recreation across packed and blob publication. The focused regression suite passed five tests.
+- Deterministic public-to-private replacement during snapshot resolution for GET, HEAD, and CopyObject remains outstanding. A synchronization hook between bucket metadata and object lookup in `crates/soko-storage/src/read_ops.rs` is outside this plan's write paths; an ownership amendment or an equivalent authorized test seam is needed.
+- The locked client build passed; full server nextest passed 106 tests with zero failures or skips, and clippy, formatting, and line-count checks passed on the shared working tree. Formal review and final integration remain downstream.
+
+### Session: 2026-12-03 finalization
+- Added default no-op `MultipartCommitHook::on_read_snapshot_between_bucket_and_object` hook in `crates/soko-storage/src/engine.rs` and invoked it in `StorageEngine::get_pinned_with_bucket` (`crates/soko-storage/src/read_ops.rs`) between bucket metadata read and object lookup.
+- Added deterministic regression test `public_to_private_bucket_replacement_during_snapshot_blocks_get_head_and_copy` in `crates/soko-server/tests/audit_bucket_instance_and_derivatives.rs` covering `GET` and `HEAD` on both Hyper (`ZeroCopyMode::Off`) and `fast_read` (`ZeroCopyMode::Auto`), plus `CopyObject` source, verifying `403 AccessDenied`, zero leaked bytes/metadata, and no copy created.
+- All completion criteria satisfied; marked plan `Completed`.

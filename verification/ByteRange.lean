@@ -123,6 +123,15 @@ theorem resolveRange_closed_inverted {first last size : Nat} (h : last < first) 
     · omega
     · rfl
 
+/-- A closed range ending beyond the object clamps its last byte. -/
+theorem resolveRange_closed_clamps_last {first last size : Nat}
+    (hfirst : first < size) (hlast : size ≤ last) :
+    resolveRange (.closed first last) size = some { first := first, last := size - 1 } := by
+  have hne : size ≠ 0 := by omega
+  have horder : first ≤ last := by omega
+  have hmin : min last (size - 1) = size - 1 := by omega
+  simp [resolveRange, hne, hfirst, horder, hmin]
+
 /-- A suffix range of 0 bytes (`bytes=-0`) is rejected (`416`). -/
 theorem resolveRange_suffix_zero (size : Nat) :
     resolveRange (.suffix 0) size = none := by

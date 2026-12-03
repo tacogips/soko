@@ -280,8 +280,8 @@ async fn tls_h2_sdk_operations_and_untrusted_ca_rejection() {
         .await
         .expect_err("untrusted CA must fail");
     assert!(
-        matches!(err, ClientError::Transport(_)),
-        "expected transport TLS error, got {err:?}"
+        matches!(err, ClientError::TlsValidation(_)),
+        "expected TLS validation error, got {err:?}"
     );
 
     server.shutdown().await.expect("shutdown");

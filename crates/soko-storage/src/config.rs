@@ -93,6 +93,8 @@ impl StorageConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("bucket instance changed concurrently")]
+    BucketInstanceChanged,
     #[error("bucket already exists")]
     BucketAlreadyExists,
     #[error("bucket is not empty")]

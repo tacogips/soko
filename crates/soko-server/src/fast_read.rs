@@ -1,6 +1,14 @@
 //! Plaintext HTTP/1.1 zero-copy fast path with seamless Hyper handoff.
 
-use std::{os::fd::AsFd, sync::Arc};
+use std::{
+    ops::{Deref, DerefMut},
+    os::fd::{AsFd, BorrowedFd},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -11,7 +19,7 @@ use soko_s3_core::{
     types::{S3Error, S3Op},
     xml::encode_error_xml,
 };
-use soko_storage::StorageEngine;
+use soko_storage::{BucketReadSnapshot, StorageEngine};
 use tokio::{io::AsyncReadExt, net::TcpStream};
 
 use crate::{
@@ -19,8 +27,9 @@ use crate::{
     derivatives::DerivativeHandle,
     ops_object,
     sendfile::{
-        PrefixedIo, RawParseOutcome, SendOutcome, format_http1_headers, sendfile_response_blocking,
-        try_parse_eligible_request, write_all_raw_response,
+        PrefixedIo, RawParseOutcome, SendControl, SendOutcome, format_http1_headers,
+        sendfile_response_with_control, try_parse_eligible_request,
+        write_all_raw_response_with_control,
     },
     server::{
         Clock, authorize_read_request, handle_request, next_request_id, s3_error, storage_error,
@@ -29,15 +38,51 @@ use crate::{
 
 const MAX_HEADER_BYTES: usize = 65_536;
 
+struct FastConnection {
+    stream: TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    control: SendControl,
+}
+impl Deref for FastConnection {
+    type Target = TcpStream;
+    fn deref(&self) -> &Self::Target {
+        &self.stream
+    }
+}
+impl DerefMut for FastConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.stream
+    }
+}
+impl AsFd for FastConnection {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Serves a plaintext HTTP/1.1 connection using zero-copy `sendfile` for eligible reads
 /// and handing off all other requests to Hyper before emitting any raw bytes.
 pub(crate) async fn serve_plaintext_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
+    permit: tokio::sync::OwnedSemaphorePermit,
     config: Arc<ServerConfig>,
     engine: Arc<StorageEngine>,
     clock: Clock,
     derivatives: Option<DerivativeHandle>,
 ) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+    let mut stream = FastConnection {
+        stream,
+        _permit: permit,
+        control: SendControl::new(cancelled, Duration::from_secs(30)),
+    };
     let mut read_buf = BytesMut::with_capacity(4096);
     loop {
         match try_parse_eligible_request(&read_buf, MAX_HEADER_BYTES) {
@@ -110,12 +155,17 @@ pub(crate) async fn serve_plaintext_connection(
 
 async fn handoff_to_hyper(
     read_buf: BytesMut,
-    stream: TcpStream,
+    stream: FastConnection,
     config: Arc<ServerConfig>,
     engine: Arc<StorageEngine>,
     clock: Clock,
     derivatives: Option<DerivativeHandle>,
 ) {
+    let FastConnection {
+        stream,
+        _permit,
+        control: _,
+    } = stream;
     let prefixed = PrefixedIo::new(read_buf.freeze(), stream);
     let service = service_fn(move |request| {
         handle_request(
@@ -135,7 +185,7 @@ async fn handoff_to_hyper(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_fast_object_read(
-    stream: TcpStream,
+    stream: FastConnection,
     head: &soko_s3_core::types::HttpRequestHead,
     bucket: &str,
     key: &str,
@@ -145,8 +195,42 @@ async fn handle_fast_object_read(
     config: &Arc<ServerConfig>,
     engine: &Arc<StorageEngine>,
     clock: &Clock,
-) -> Option<TcpStream> {
-    let provenance = match authorize_read_request(head, bucket, op, config, engine, clock, false)
+) -> Option<FastConnection> {
+    let engine_pin = Arc::clone(engine);
+    let b = bucket.to_owned();
+    let k = key.to_owned();
+    let snapshot = match tokio::task::spawn_blocking(move || {
+        engine_pin.get_pinned_with_bucket(&b, &k)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(error)) => {
+            return send_raw_error(
+                stream,
+                &head.method,
+                &storage_error(error),
+                &[],
+                request_id,
+                keep_alive,
+            )
+            .await;
+        }
+        Err(_) => {
+            return send_raw_error(
+                stream,
+                &head.method,
+                &s3_error(500, "InternalError"),
+                &[],
+                request_id,
+                keep_alive,
+            )
+            .await;
+        }
+    };
+    let public =
+        matches!(&snapshot, BucketReadSnapshot::Present { bucket, .. } if bucket.public_read);
+    let provenance = match authorize_read_request(head, bucket, op, config, public, clock, false)
         .await
     {
         Ok(provenance) => provenance,
@@ -169,26 +253,37 @@ async fn handle_fast_object_read(
         }
     };
 
-    let engine_pin = Arc::clone(engine);
-    let b = bucket.to_owned();
-    let k = key.to_owned();
-    let pinned = match tokio::task::spawn_blocking(move || {
-        let pinned = engine_pin
-            .get_pinned(&b, &k)
-            .map_err(storage_error)?
-            .ok_or_else(|| s3_error(404, "NoSuchKey"))?;
-        ops_object::check_provenance(&engine_pin, &b, &pinned.meta, &provenance)?;
-        Ok::<_, S3Error>(pinned)
-    })
-    .await
-    .map_err(|_| s3_error(500, "InternalError"))
-    .and_then(|res| res)
-    {
-        Ok(pinned) => pinned,
-        Err(err) => {
-            return send_raw_error(stream, &head.method, &err, &[], request_id, keep_alive).await;
+    let pinned = match snapshot {
+        BucketReadSnapshot::MissingBucket => {
+            return send_raw_error(
+                stream,
+                &head.method,
+                &s3_error(404, "NoSuchBucket"),
+                &[],
+                request_id,
+                keep_alive,
+            )
+            .await;
         }
+        BucketReadSnapshot::Present { object: None, .. } => {
+            return send_raw_error(
+                stream,
+                &head.method,
+                &s3_error(404, "NoSuchKey"),
+                &[],
+                request_id,
+                keep_alive,
+            )
+            .await;
+        }
+        BucketReadSnapshot::Present {
+            object: Some(object),
+            ..
+        } => object,
     };
+    if let Err(err) = ops_object::check_provenance(engine, bucket, &pinned.meta, &provenance) {
+        return send_raw_error(stream, &head.method, &err, &[], request_id, keep_alive).await;
+    }
 
     let mut plan = match ops_object::evaluate_get_head(
         &head.method,
@@ -289,12 +384,13 @@ async fn handle_fast_object_read(
             physical_offset,
             length,
         );
-        let result = sendfile_response_blocking(
+        let result = sendfile_response_with_control(
             stream.as_fd(),
             &header_bytes,
             reader.cached_fd.fd.as_fd(),
             physical_offset,
             length,
+            &stream.control,
         );
         (stream, result)
     })
@@ -318,18 +414,20 @@ fn build_header_map(headers: &[(String, String)]) -> Result<HeaderMap, S3Error> 
 }
 
 async fn send_raw_error(
-    stream: TcpStream,
+    stream: FastConnection,
     method: &Method,
     err: &S3Error,
     extra_headers: &[(String, String)],
     request_id: &str,
     keep_alive: bool,
-) -> Option<TcpStream> {
+) -> Option<FastConnection> {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut error = err.clone();
+    error.request_id = Some(request_id.to_owned());
     let body = if *method == Method::HEAD {
         Vec::new()
     } else {
-        encode_error_xml(err).into_bytes()
+        encode_error_xml(&error).into_bytes()
     };
     let mut headers = Vec::with_capacity(extra_headers.len() + 3);
     for (name, value) in extra_headers {
@@ -351,12 +449,17 @@ async fn send_raw_error(
 }
 
 async fn write_raw_blocking(
-    stream: TcpStream,
+    stream: FastConnection,
     header_bytes: Vec<u8>,
     body_bytes: Vec<u8>,
-) -> Option<TcpStream> {
+) -> Option<FastConnection> {
     let outcome = tokio::task::spawn_blocking(move || {
-        let result = write_all_raw_response(stream.as_fd(), &header_bytes, &body_bytes);
+        let result = write_all_raw_response_with_control(
+            stream.as_fd(),
+            &header_bytes,
+            &body_bytes,
+            &stream.control,
+        );
         (stream, result)
     })
     .await;
@@ -367,12 +470,17 @@ async fn write_raw_blocking(
 }
 
 async fn write_raw_blocking_bytes(
-    stream: TcpStream,
+    stream: FastConnection,
     header_bytes: Vec<u8>,
     body_bytes: Bytes,
-) -> Option<TcpStream> {
+) -> Option<FastConnection> {
     let outcome = tokio::task::spawn_blocking(move || {
-        let result = write_all_raw_response(stream.as_fd(), &header_bytes, &body_bytes);
+        let result = write_all_raw_response_with_control(
+            stream.as_fd(),
+            &header_bytes,
+            &body_bytes,
+            &stream.control,
+        );
         (stream, result)
     })
     .await;

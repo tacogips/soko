@@ -76,7 +76,7 @@ inductive AuthDecision where
 Server-side authorization decision:
 - If the bucket has `publicRead = true` and `op` is a read-only op, allow without auth.
 - Otherwise, require a valid SigV4 signature (`sigValid = true`), a matching `KeyEntry`,
-  bucket scope membership, and the required capability bit.
+  the required capability bit, and bucket scope membership except for ListBuckets.
 -/
 def authorizeServer
     (publicRead : Bool)
@@ -92,7 +92,7 @@ def authorizeServer
     match key with
     | none => .deny403
     | some entry =>
-      if entry.scope.allowsBucket bucket && entry.caps.allows op then
+      if (op == .listBuckets || entry.scope.allowsBucket bucket) && entry.caps.allows op then
         .allow
       else
         .deny403
@@ -179,5 +179,173 @@ theorem readOnly_sdk_rejects_nonRead
     checkClientGuardrail readOnlyCaps op = false := by
   cases op <;> simp [isPublicReadOp] at hNotRead <;>
     simp [checkClientGuardrail, Capabilities.allows, readOnlyCaps]
+
+/-- ListBuckets checks capability at request time and filters the response by scope. -/
+def filterListedBuckets (scope : BucketScope) (buckets : List String) : List String :=
+  buckets.filter scope.allowsBucket
+
+theorem listed_bucket_in_scope (scope : BucketScope) (buckets : List String) (b : String)
+    (h : b ∈ filterListedBuckets scope buckets) : scope.allowsBucket b = true := by
+  simpa [filterListedBuckets] using (List.mem_filter.mp h).2
+
+theorem listBuckets_scope_independent (entry : KeyEntry) (bucket : String)
+    (h : entry.caps.canList = true) :
+    authorizeServer false true (some entry) bucket .listBuckets = .allow := by
+  simp [authorizeServer, Capabilities.allows, h]
+
+structure BucketInstance where
+  bucketId : Nat
+  publicRead : Bool
+  deriving Repr, DecidableEq
+
+/-- The bucket whose policy was authorized must be the pinned, live instance. -/
+def authorizePinnedRead (bucketInstance : Option BucketInstance) (pinnedBucketId : Nat)
+    (sigValid : Bool) (key : Option KeyEntry) (bucket : String) : AuthDecision :=
+  match bucketInstance with
+  | none => .deny403
+  | some auth =>
+    if pinnedBucketId = auth.bucketId ∧ auth.bucketId ≠ 0 then
+      authorizeServer auth.publicRead sigValid key bucket .getObject
+    else .deny403
+
+def authorizePinnedCopy (bucketInstance : Option BucketInstance) (pinnedBucketId : Nat)
+    (sigValid : Bool) (key : Option KeyEntry) (src dst : String) : AuthDecision :=
+  match bucketInstance with
+  | none => .deny403
+  | some auth =>
+    if pinnedBucketId = auth.bucketId ∧ auth.bucketId ≠ 0 then
+      authorizeCopy auth.publicRead sigValid key src dst
+    else .deny403
+
+theorem stale_instance_read_denied (idA idB : Nat) (h : idA ≠ idB)
+    (sig : Bool) (key : Option KeyEntry) (bucket : String) :
+    authorizePinnedRead (some ⟨idB, false⟩) idA sig key bucket = .deny403 := by
+  simp [authorizePinnedRead, h]
+
+theorem stale_instance_copy_denied (idA idB : Nat) (h : idA ≠ idB)
+    (sig : Bool) (key : Option KeyEntry) (src dst : String) :
+    authorizePinnedCopy (some ⟨idB, false⟩) idA sig key src dst = .deny403 := by
+  simp [authorizePinnedCopy, h]
+
+theorem missing_bucket_grants_no_public_read (id : Nat) (sig : Bool)
+    (key : Option KeyEntry) (bucket : String) :
+    authorizePinnedRead none id sig key bucket = .deny403 := rfl
+
+structure DerivedSource where
+  srcBucket : String
+  srcBucketId : Nat
+  srcKey : String
+  srcGeneration : Nat
+  deriving Repr, DecidableEq
+
+/-- Outer option is key presence; inner option distinguishes an ordinary object. -/
+def canPublishDerivative (d : DerivedSource) (expectedDstBucketId : Nat)
+    (liveSrc liveDst : Option Nat) (existing : Option (Option DerivedSource)) : Bool :=
+  decide (d.srcBucketId ≠ 0 ∧ expectedDstBucketId ≠ 0 ∧
+    liveSrc = some d.srcBucketId ∧ liveDst = some expectedDstBucketId) &&
+    (match existing with
+    | none => true
+    | some none => false
+    | some (some prev) => decide (prev.srcBucket = d.srcBucket ∧ prev.srcKey = d.srcKey ∧
+        (prev.srcBucketId ≠ d.srcBucketId ∨ prev.srcGeneration ≤ d.srcGeneration)))
+
+theorem stale_src_instance_blocks_vacant_derivative_publish (d : DerivedSource) (dst : Nat)
+    (srcLive dstLive : Option Nat) (h : srcLive ≠ some d.srcBucketId) :
+    canPublishDerivative d dst srcLive dstLive none = false := by
+  simp [canPublishDerivative, h]
+
+theorem stale_dst_instance_blocks_vacant_derivative_publish (d : DerivedSource) (dst : Nat)
+    (srcLive dstLive : Option Nat) (h : dstLive ≠ some dst) :
+    canPublishDerivative d dst srcLive dstLive none = false := by
+  simp [canPublishDerivative, h]
+
+theorem zero_source_blocks_derivative (d : DerivedSource) (dst : Nat)
+    (srcLive dstLive : Option Nat) (existing : Option (Option DerivedSource))
+    (h : d.srcBucketId = 0) :
+    canPublishDerivative d dst srcLive dstLive existing = false := by
+  simp [canPublishDerivative, h]
+
+theorem zero_destination_blocks_derivative (d : DerivedSource)
+    (srcLive dstLive : Option Nat) (existing : Option (Option DerivedSource)) :
+    canPublishDerivative d 0 srcLive dstLive existing = false := by
+  simp [canPublishDerivative]
+
+theorem ordinary_object_blocks_derivative (d : DerivedSource) (dst : Nat)
+    (srcLive dstLive : Option Nat) :
+    canPublishDerivative d dst srcLive dstLive (some none) = false := by
+  simp [canPublishDerivative]
+
+def authorizeCrossBucketDerivativeRead (d : DerivedSource) (liveSrc : Option Nat)
+    (targetAllowed sourceAllowed : Bool) : Bool :=
+  targetAllowed && decide (d.srcBucketId ≠ 0 ∧ liveSrc = some d.srcBucketId) && sourceAllowed
+
+theorem stale_cross_bucket_source_denied (d : DerivedSource) (live : Option Nat)
+    (target source : Bool) (h : live ≠ some d.srcBucketId) :
+    authorizeCrossBucketDerivativeRead d live target source = false := by
+  simp [authorizeCrossBucketDerivativeRead, h]
+
+theorem zero_cross_bucket_source_denied (d : DerivedSource) (live : Option Nat)
+    (target source : Bool) (h : d.srcBucketId = 0) :
+    authorizeCrossBucketDerivativeRead d live target source = false := by
+  simp [authorizeCrossBucketDerivativeRead, h]
+
+/-- Filtering happens before any delimiter grouping, so groups cannot reveal denied keys. -/
+def filterListEntries (allowed : α → Bool) (entries : List α) : List α :=
+  entries.filter allowed
+
+theorem listed_entry_authorized (allowed : α → Bool) (entries : List α) (entry : α)
+    (h : entry ∈ filterListEntries allowed entries) : allowed entry = true := by
+  simpa [filterListEntries] using (List.mem_filter.mp h).2
+
+/-- LIST is already authorized for the target; only cross-bucket provenance needs
+    an additional source check. Ordinary and same-bucket entries remain visible. -/
+structure ListedEntry where
+  source : Option DerivedSource
+  deriving Repr, DecidableEq
+
+def listEntryAllowed (targetBucket : String) (liveSrc : String → Option Nat)
+    (sourceAllowed : String → Bool) (entry : ListedEntry) : Bool :=
+  match entry.source with
+  | none => true
+  | some d => if d.srcBucket = targetBucket then true else
+      authorizeCrossBucketDerivativeRead d (liveSrc d.srcBucket) true (sourceAllowed d.srcBucket)
+
+def filterAuthorizedListEntries (targetBucket : String) (liveSrc : String → Option Nat)
+    (sourceAllowed : String → Bool) (entries : List ListedEntry) : List ListedEntry :=
+  filterListEntries (listEntryAllowed targetBucket liveSrc sourceAllowed) entries
+
+theorem stale_cross_bucket_not_listed (targetBucket : String) (liveSrc : String → Option Nat)
+    (sourceAllowed : String → Bool) (entries : List ListedEntry) (d : DerivedSource)
+    (cross : d.srcBucket ≠ targetBucket) (stale : liveSrc d.srcBucket ≠ some d.srcBucketId) :
+    (⟨some d⟩ : ListedEntry) ∉ filterAuthorizedListEntries targetBucket liveSrc sourceAllowed entries := by
+  intro member
+  have allowed : listEntryAllowed targetBucket liveSrc sourceAllowed ⟨some d⟩ = true :=
+    listed_entry_authorized _ _ _ member
+  simp [listEntryAllowed, cross, authorizeCrossBucketDerivativeRead, stale] at allowed
+
+theorem unauthorized_cross_bucket_not_listed (targetBucket : String) (liveSrc : String → Option Nat)
+    (sourceAllowed : String → Bool) (entries : List ListedEntry) (d : DerivedSource)
+    (cross : d.srcBucket ≠ targetBucket) (denied : sourceAllowed d.srcBucket = false) :
+    (⟨some d⟩ : ListedEntry) ∉ filterAuthorizedListEntries targetBucket liveSrc sourceAllowed entries := by
+  intro member
+  have allowed : listEntryAllowed targetBucket liveSrc sourceAllowed ⟨some d⟩ = true :=
+    listed_entry_authorized _ _ _ member
+  simp [listEntryAllowed, cross, authorizeCrossBucketDerivativeRead, denied] at allowed
+
+/-- Audience includes anonymous access and all keys permitted on the destination. -/
+def dedicatedAudienceContained (srcPublic dstPublic : Bool)
+    (srcKeys dstKeys : String → Bool) : Prop :=
+  (dstPublic = true → srcPublic = true) ∧
+  ∀ key, dstKeys key = true → srcKeys key = true
+
+theorem dedicated_bucket_no_key_gain (srcPublic dstPublic : Bool)
+    (srcKeys dstKeys : String → Bool)
+    (h : dedicatedAudienceContained srcPublic dstPublic srcKeys dstKeys)
+    (key : String) (allowed : dstKeys key = true) : srcKeys key = true := h.2 key allowed
+
+theorem dedicated_bucket_no_anonymous_gain (srcPublic dstPublic : Bool)
+    (srcKeys dstKeys : String → Bool)
+    (h : dedicatedAudienceContained srcPublic dstPublic srcKeys dstKeys)
+    (allowed : dstPublic = true) : srcPublic = true := h.1 allowed
 
 end Soko.AuthCapability

@@ -113,16 +113,19 @@ CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-s3
 
 ## Completion Criteria
 
-- [ ] `quick-xml >= 0.41` locked in `Cargo.toml` and `Cargo.lock`
-- [ ] `rustls-pemfile` completely removed from `Cargo.toml`, `Cargo.lock`, `crates/soko-server/Cargo.toml`, and `crates/soko-client/Cargo.toml`; replaced with `rustls-pki-types` (`PemObject`) in `tls.rs` and `transport.rs`
-- [ ] Yanked `pin-project-lite 0.2.18` replaced with non-yanked release in `Cargo.lock`
-- [ ] Unused dependencies removed from `soko-s3-core`, `soko-server`, and `soko-client` manifests
-- [ ] `cargo check --workspace --all-targets --locked` exits `0` without modifying `Cargo.lock`
-- [ ] `cargo audit --no-fetch` reports `0` vulnerabilities and `0` warnings
-- [ ] Targeted XML and TLS nextest suites pass (`0` failed, `0` skipped)
-- [ ] Owned Rust files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines
+- [x] `quick-xml >= 0.41` locked in `Cargo.toml` and `Cargo.lock`
+- [x] `rustls-pemfile` completely removed from `Cargo.toml`, `Cargo.lock`, `crates/soko-server/Cargo.toml`, and `crates/soko-client/Cargo.toml`; replaced with `rustls-pki-types` (`PemObject`) in `tls.rs` and `transport.rs`
+- [x] Yanked `pin-project-lite 0.2.18` replaced with non-yanked release in `Cargo.lock`
+- [x] Unused dependencies removed from `soko-s3-core`, `soko-server`, and `soko-client` manifests
+- [x] `cargo check --workspace --all-targets --locked` exits `0` without modifying `Cargo.lock`
+- [x] `cargo audit --no-fetch` reports `0` vulnerabilities and `0` warnings
+- [x] Targeted XML and TLS nextest suites pass (`0` failed, `0` skipped)
+- [x] Owned Rust files pass `rustfmt --edition 2024 --check` and stay strictly `< 1000` lines
 
 ## Progress Log
 
 ### Session: 2026-12-03
-- **Status**: Planned (ready for Wave 1 execution).
+- **Status**: Implementation verified; formal reviews remain pending.
+- Upgraded quick-xml to 0.41.0 and pin-project-lite to 0.2.19; replaced rustls-pemfile with rustls-pki-types and removed unused dependencies.
+- Locked workspace check, clean dependency audit, rustfmt, and XML/TLS suites passed (17, 8, and 4 tests respectively; no failures or skips). The server suite required building the client binary in the prescribed external target directory.
+- Final logs: `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-0-deps-foundation/verification/`. Formal review and workflow finalization remain downstream.

@@ -87,11 +87,9 @@ pub fn parse_error_xml(status: u16, input: &str) -> Result<S3Error, CoreError> {
     Ok(S3Error {
         status,
         code: tree.value("Code")?,
-        message: tree
-            .child("Message")
-            .map_or_else(String::new, |v| v.text.clone()),
-        resource: tree.child("Resource").map(|v| v.text.clone()),
-        request_id: tree.child("RequestId").map(|v| v.text.clone()),
+        message: tree.optional_value("Message")?.unwrap_or_default(),
+        resource: tree.optional_value("Resource")?,
+        request_id: tree.optional_value("RequestId")?,
     })
 }
 
@@ -137,16 +135,25 @@ pub fn parse_complete_multipart_result_xml(
     }
     Ok(CompleteMultipartResult {
         location: tree
-            .child("Location")
-            .map_or_else(String::new, |v| v.text.clone()),
+            .optional_value("Location")
+            .map_err(|_| invalid())?
+            .unwrap_or_default(),
         bucket: tree
-            .child("Bucket")
-            .map_or_else(String::new, |v| v.text.clone()),
+            .optional_value("Bucket")
+            .map_err(|_| invalid())?
+            .unwrap_or_default(),
         key: tree
-            .child("Key")
-            .map_or_else(String::new, |v| v.text.clone()),
+            .optional_value("Key")
+            .map_err(|_| invalid())?
+            .unwrap_or_default(),
         etag,
     })
+}
+
+pub fn parse_complete_multipart_result_or_error_xml(
+    input: &str,
+) -> Result<CompleteMultipartResult, S3Error> {
+    parse_complete_multipart_result_xml(200, input)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +172,8 @@ pub struct ObjectItem {
 pub struct ListObjectsV2Result {
     pub name: String,
     pub prefix: String,
+    pub start_after: Option<String>,
+    pub continuation_token: Option<String>,
     pub max_keys: u32,
     pub is_truncated: bool,
     pub next_continuation_token: Option<String>,
@@ -256,6 +265,12 @@ pub fn encode_list_objects_v2_xml(result: &ListObjectsV2Result) -> Result<String
             if result.is_truncated { "true" } else { "false" }
         )
     );
+    if let Some(value) = &result.start_after {
+        body.push_str(&element("StartAfter", value));
+    }
+    if let Some(value) = &result.continuation_token {
+        body.push_str(&element("ContinuationToken", value));
+    }
     if let Some(token) = &result.next_continuation_token {
         body.push_str(&element("NextContinuationToken", token));
     }
@@ -276,25 +291,71 @@ pub fn encode_list_objects_v2_xml(result: &ListObjectsV2Result) -> Result<String
     }
     checked_xml(format!("<ListBucketResult>{body}</ListBucketResult>"))
 }
-pub fn parse_list_objects_v2_xml(
-    input: &str,
-) -> Result<ListObjectsV2Result, crate::types::CoreError> {
+fn decode_list_value(value: String, encoded: bool) -> Result<String, CoreError> {
+    if !encoded {
+        return Ok(value);
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                let pair = bytes
+                    .get(i + 1..i + 3)
+                    .ok_or_else(|| CoreError::InvalidValue("invalid URL encoding".into()))?;
+                if !pair.iter().all(u8::is_ascii_hexdigit) {
+                    return Err(CoreError::InvalidValue("invalid URL encoding".into()));
+                }
+                let hex = std::str::from_utf8(pair)
+                    .map_err(|_| CoreError::InvalidValue("invalid URL encoding".into()))?;
+                out.push(
+                    u8::from_str_radix(hex, 16)
+                        .map_err(|_| CoreError::InvalidValue("invalid URL encoding".into()))?,
+                );
+                i += 3;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| CoreError::InvalidValue("invalid URL encoding".into()))
+}
+
+pub fn parse_list_objects_v2_xml(input: &str) -> Result<ListObjectsV2Result, CoreError> {
     let tree = root(input, "ListBucketResult")?;
-    let invalid = || crate::types::CoreError::InvalidValue("invalid list result".into());
+    let invalid = || CoreError::InvalidValue("invalid list result".into());
+    let encoded = match tree.optional_value("EncodingType")?.as_deref() {
+        None => false,
+        Some("url") => true,
+        _ => return Err(invalid()),
+    };
     let contents = tree
         .values("Contents")
         .map(|v| {
             Ok(ObjectItem {
-                key: v.value("Key")?,
+                key: decode_list_value(v.value("Key")?, encoded)?,
                 last_modified: v.value("LastModified")?,
                 etag: v.value("ETag")?,
                 size: v.value("Size")?.parse().map_err(|_| invalid())?,
             })
         })
-        .collect::<Result<Vec<_>, crate::types::CoreError>>()?;
+        .collect::<Result<Vec<_>, CoreError>>()?;
     let common_prefixes = tree
         .values("CommonPrefixes")
-        .map(|v| v.value("Prefix"))
+        .flat_map(|v| v.values("Prefix"))
+        .map(|v| {
+            if !v.children.is_empty() {
+                return Err(invalid());
+            }
+            decode_list_value(v.text.clone(), encoded)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let is_truncated = match tree.value("IsTruncated")?.as_str() {
         "true" => true,
@@ -303,10 +364,21 @@ pub fn parse_list_objects_v2_xml(
     };
     Ok(ListObjectsV2Result {
         name: tree.value("Name")?,
-        prefix: tree.value("Prefix")?,
+        prefix: decode_list_value(tree.optional_value("Prefix")?.unwrap_or_default(), encoded)?,
+        start_after: tree
+            .optional_value("StartAfter")?
+            .map(|v| decode_list_value(v, encoded))
+            .transpose()?,
+        continuation_token: tree
+            .optional_value("ContinuationToken")?
+            .map(|v| decode_list_value(v, encoded))
+            .transpose()?,
         max_keys: tree.value("MaxKeys")?.parse().map_err(|_| invalid())?,
         is_truncated,
-        next_continuation_token: tree.child("NextContinuationToken").map(|v| v.text.clone()),
+        next_continuation_token: tree
+            .optional_value("NextContinuationToken")?
+            .map(|v| decode_list_value(v, encoded))
+            .transpose()?,
         contents,
         common_prefixes,
     })
@@ -332,7 +404,11 @@ pub fn parse_delete_objects_request_xml(
         .values("Object")
         .map(|v| v.value("Key"))
         .collect::<Result<Vec<_>, _>>()?;
-    let quiet = match tree.child("Quiet").map(|v| v.text.as_str()) {
+    if !(1..=1000).contains(&keys.len()) {
+        return Err(CoreError::InvalidValue("invalid object count".into()));
+    }
+    let quiet_value = tree.optional_value("Quiet")?;
+    let quiet = match quiet_value.as_deref() {
         None | Some("false") => false,
         Some("true") => true,
         _ => {
@@ -432,14 +508,24 @@ pub fn parse_complete_multipart_request_xml(
     input: &str,
 ) -> Result<Vec<CompletedPart>, crate::types::CoreError> {
     let tree = root(input, "CompleteMultipartUpload")?;
-    tree.values("Part")
+    let parts = tree
+        .values("Part")
         .map(|part| {
+            let etag = part.value("ETag")?;
+            if etag.is_empty() {
+                return Err(CoreError::InvalidValue("empty part etag".into()));
+            }
             Ok(CompletedPart {
-                part_number: part.value("PartNumber")?.parse().map_err(|_| {
-                    crate::types::CoreError::InvalidValue("invalid part number".into())
-                })?,
-                etag: part.value("ETag")?,
+                part_number: part
+                    .value("PartNumber")?
+                    .parse()
+                    .map_err(|_| CoreError::InvalidValue("invalid part number".into()))?,
+                etag,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    if !(1..=10_000).contains(&parts.len()) {
+        return Err(CoreError::InvalidValue("invalid part count".into()));
+    }
+    Ok(parts)
 }

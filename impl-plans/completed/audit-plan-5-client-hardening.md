@@ -2,7 +2,7 @@
 
 **Plan ID**: `audit-plan-5-client-hardening`
 **Wave**: 3 (Depends on `audit-plan-0-deps-foundation`, `audit-plan-2-s3-core-hardening`; runs in parallel with `audit-plan-4-server-hardening`)
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-soko-client.md#layer-2-soko-client-async-sdk`, `design-docs/specs/command.md#soko-client-client-cli`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -172,15 +172,53 @@ CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-cl
 
 ## Completion Criteria
 
-- [ ] Transport timeouts, case-insensitive HTTPS, non-retry TLS cert errors, `HEAD 404` classification, and response draining implemented
-- [ ] `get_object_stream_with_options` and `list_objects_v2_page` implemented
-- [ ] Bounded `upload_reader` / `put -` with upfront `multipart_threshold <= stream_part_size` validation, exact-cap probe, abort before illegal part `10_001`, and HTTP `200` embedded `<Error>` handling implemented
-- [ ] `download_file`, `AsyncObjectReader`, `CachedClient`, `bench-read`, and CLI (`ls`, `cat --range`, `put -`, `AWS_SESSION_TOKEN=""`, `RUST_LOG`, exit `1` vs `2`) fixes implemented
-- [ ] `cargo nextest run --locked -p soko-client` passes (`0` failed, `0` skipped)
-- [ ] `cargo clippy --locked -p soko-client --all-targets -- -D warnings` exits `0`
-- [ ] Every file under `crates/soko-client/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
+- [x] Transport timeouts, case-insensitive HTTPS, non-retry TLS cert errors, `HEAD 404` classification, and response draining implemented
+- [x] `get_object_stream_with_options` and `list_objects_v2_page` implemented
+- [x] Bounded `upload_reader` / `put -` with upfront `multipart_threshold <= stream_part_size` validation, exact-cap probe, abort before illegal part `10_001`, and HTTP `200` embedded `<Error>` handling implemented
+- [x] `download_file`, `AsyncObjectReader`, `CachedClient`, `bench-read`, and CLI (`ls`, `cat --range`, `put -`, `AWS_SESSION_TOKEN=""`, `RUST_LOG`, exit `1` vs `2`) fixes implemented
+- [x] `cargo nextest run --locked -p soko-client` passes (`0` failed, `0` skipped)
+- [x] `cargo clippy --locked -p soko-client --all-targets -- -D warnings` exits `0`
+- [x] Every file under `crates/soko-client/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
 
 ## Progress Log
 
 ### Session: 2026-12-03
 - **Status**: Planned (ready for Wave 3 execution after Plans 0, 2).
+
+### Session: 2026-12-03 — implementation in progress
+- Added transport timeouts, endpoint and HEAD error validation, stream options and listing pagination APIs, bounded reader upload and completion retry, cache and download safeguards, reader cancellation, and CLI hardening.
+- Added focused client regressions; the full suite passed 42 tests with zero skipped before a subsequent abort-draining edit. Clippy passed after that edit. Final-source tests and the remaining specified regression matrix are pending.
+- Earlier nextest fixture failures were corrected by supplying required XML fields. See plan-local evidence logs.
+
+### Session: 2026-12-03 — client hardening verification
+- Added regression coverage for bounded uploads, aborts and embedded completion errors, TLS certificate non-retry, connection/request timeouts, HEAD resources, listing/stream options, cache identity and cleanup, CLI errors, and empty-object benchmark validation. The TLS regression exposed and verified repair of rustls errors wrapped inside `std::io::Error`.
+- `cargo nextest run --locked -p soko-client` passed 57 tests with zero skipped; clippy and rustfmt passed. One preceding run encountered two deadline-sensitive CLI fixture failures and a subsequent exact rerun passed. Complete plan-local logs retain both outcomes.
+- Review and remaining detailed behavior checks are pending; completion criteria remain unchecked until the implementation is independently assessed.
+
+### Session: 2026-12-03 — review follow-up
+- Retried downloads after body stream failures only after in-flight workers are aborted and joined; added a failed-body-then-success regression. Cat now tracks actual partial writes and reports object-relative failed intervals when response length is known; a truncated range regression checks the interval.
+- Final source verification passed: 59 tests, zero skipped; clippy and rustfmt exited zero; all client Rust files are below 1000 lines. Formal independent review remains pending.
+
+### Session: 2026-12-03 — final implementation verification
+- Added the exact 1 GiB threshold / 8 MiB part pre-read rejection regression and a two-page CLI listing regression with `--bucket` and no URI.
+- Final-source checks passed: 61/61 client tests with zero skipped; clippy with `-D warnings`; rustfmt on all client source and test files; every client Rust file is under 1000 lines (largest: `audit_client_regressions.rs`, 997 lines). Independent review remains pending.
+
+### Session: 2026-12-03 — test integrity repairs
+- TEST-INTEGRITY-PLAN5-001: hold accepted connections until timeout responses and assert bounded, distinct connect and request timeout behavior.
+- TEST-INTEGRITY-PLAN5-002: use nonuniform payloads, reassemble parts by part number and assert exact bytes plus create, completion and abort outcomes at exact and overflow limits.
+- TEST-INTEGRITY-PLAN5-003: assert the 90-byte threshold-boundary upload creates, completes and publishes exactly two ordered parts after reading only threshold plus one before initiation.
+- Final-source verification passed 61 tests with zero skipped, clippy and rustfmt exited zero, and all client Rust files are below 1000 lines. Independent re-review remains pending.
+
+### Session: 2026-12-03 — timeout finding follow-up
+- Tightened the TLS connect-timeout test to explicitly reject a request-timeout error. Final-source nextest passed 61/61 with zero skipped; clippy, rustfmt and the strict line limit check exited zero. Independent re-review remains pending.
+
+### Session: 2026-12-03 — adversarial review repairs
+- ADV-PLAN5-001: validate unique Content-Range and optional unique Content-Length against the requested 206 range before stdout, accept case-insensitive bytes and HTTP whitespace, bound the streamed body, and reject short or excess data with object-relative diagnostics. Regression cases cover duplicate, mismatched and whitespace headers and short/excess chunked bodies.
+- ADV-PLAN5-002: duplicate stdin via safe Unix descriptor APIs, supporting socketpair input; an end-to-end socketpair upload test half-closes input and bounds server waits.
+- Final-source verification passed 63 client tests with zero skipped; clippy, rustfmt and the strict line-count gate exited zero. Independent re-review remains pending.
+
+### Session: 2026-12-03 — range diagnostic test follow-up
+- Strengthened short and overlong chunked response regressions to assert object-relative intervals 7–8 and 9–9, and added malformed Content-Length coverage. Final-source nextest passed 63/63 with zero skipped; clippy, rustfmt and the strict line limit check exited zero. Independent re-review remains pending.
+
+### Session: 2026-12-03 — macOS socket test repair
+- ADV-PLAN5-003: restored blocking mode on the accepted socket before setting its read timeout, avoiding inherited nonblocking behavior. The socketpair regression passed 10/10 focused runs; final-source nextest passed 63/63 with zero skipped, and clippy, rustfmt and the strict line-count gate exited zero. Independent re-review remains pending.

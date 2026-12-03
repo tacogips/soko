@@ -29,6 +29,8 @@ pub async fn list(
     key: Option<KeyEntry>,
 ) -> Result<Response<ResponseBody>, S3Error> {
     let prefix = options.prefix.clone();
+    let start_after = options.start_after.clone();
+    let continuation_token = options.continuation_token.clone();
     let bucket_copy = bucket.clone();
     let page = tokio::task::spawn_blocking(move || {
         engine.list_objects_v2_filtered(&bucket_copy, &options, |meta, lookup| {
@@ -64,6 +66,8 @@ pub async fn list(
     let result = ListObjectsV2Result {
         name: bucket,
         prefix,
+        start_after,
+        continuation_token,
         max_keys,
         is_truncated: page.next_continuation_token.is_some(),
         next_continuation_token: page.next_continuation_token,

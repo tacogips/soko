@@ -1,5 +1,5 @@
 //! RFC 9110 conditional request evaluation.
-use crate::types::{ETag, Timestamp};
+use crate::types::{CoreError, ETag, Timestamp};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ETagListCondition {
     Wildcard,
@@ -27,6 +27,38 @@ pub enum IfRangeHeader {
 pub enum IfRangeOutcome {
     ApplyRange,
     FullObject200,
+}
+pub fn parse_etag_list(raw: &str) -> Result<ETagListCondition, CoreError> {
+    let mut rest = raw.trim_matches([' ', '\t']);
+    if rest == "*" {
+        return Ok(ETagListCondition::Wildcard);
+    }
+    let invalid = || CoreError::InvalidValue("invalid ETag list".into());
+    let mut tags = Vec::new();
+    loop {
+        let quoted = rest.strip_prefix("W/").unwrap_or(rest);
+        let body = quoted.strip_prefix('"').ok_or_else(invalid)?;
+        let end = body.find('"').ok_or_else(invalid)?;
+        let consumed = rest.len() - body.len() + end + 1;
+        tags.push(ETag::parse(&rest[..consumed])?);
+        rest = rest[consumed..].trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return Ok(ETagListCondition::Tags(tags));
+        }
+        rest = rest
+            .strip_prefix(',')
+            .ok_or_else(invalid)?
+            .trim_start_matches([' ', '\t']);
+    }
+}
+
+pub fn parse_if_range(raw: &str) -> Result<IfRangeHeader, CoreError> {
+    let raw = raw.trim_matches([' ', '\t']);
+    if raw.starts_with('"') || raw.starts_with("W/") {
+        ETag::parse(raw).map(IfRangeHeader::ETag)
+    } else {
+        Timestamp::parse_http_date(raw).map(IfRangeHeader::HttpDate)
+    }
 }
 fn matches(cond: &ETagListCondition, current: Option<&ETag>, strong: bool) -> bool {
     current.is_some_and(|current| match cond {

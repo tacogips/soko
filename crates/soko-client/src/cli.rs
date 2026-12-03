@@ -149,7 +149,7 @@ fn status_code(error: &ClientError, fail_on_304: bool) -> u8 {
             304 => 0,
             _ => 1,
         },
-        ClientError::Core(_) | ClientError::InvalidUri(_) => 2,
+        ClientError::InvalidUri(_) | ClientError::InvalidInput(_) => 2,
         _ => 1,
     }
 }
@@ -267,7 +267,9 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             builder = builder.credentials(Credentials {
                 access_key_id,
                 secret_access_key,
-                session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
+                session_token: std::env::var("AWS_SESSION_TOKEN")
+                    .ok()
+                    .filter(|token| !token.is_empty()),
             });
         }
         (None, None) => {}
@@ -352,16 +354,131 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                     Bytes::new(),
                 )
                 .await?;
-            let mut offset = 0_u64;
+            let mut interval_start = 0_u64;
+            let mut expected_length = None;
+            let mut interval_end = response
+                .head
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+                .and_then(|length| length.checked_sub(1));
+            if let Some(spec) = range {
+                let invalid =
+                    || ClientError::ChunkValidation("invalid ranged response headers".into());
+                let mut ranges = response
+                    .head
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-range"));
+                let value = ranges
+                    .next()
+                    .ok_or_else(invalid)?
+                    .1
+                    .trim_matches([' ', '\t']);
+                if ranges.next().is_some() || response.head.status != 206 {
+                    return Err(invalid().into());
+                }
+                let (unit, rest) = value.split_once([' ', '\t']).ok_or_else(invalid)?;
+                if !unit.eq_ignore_ascii_case("bytes") {
+                    return Err(invalid().into());
+                }
+                let (interval, total) = rest
+                    .trim_matches([' ', '\t'])
+                    .split_once('/')
+                    .ok_or_else(invalid)?;
+                let (first, last) = interval.split_once('-').ok_or_else(invalid)?;
+                let number = |value: &str| -> Result<u64, ClientError> {
+                    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(invalid());
+                    }
+                    value.parse().map_err(|_| invalid())
+                };
+                let total = number(total)?;
+                let expected =
+                    soko_s3_core::range::resolve_range(spec, total).ok_or_else(invalid)?;
+                let length = expected.length().ok_or_else(invalid)?;
+                if number(first)? != expected.first || number(last)? != expected.last {
+                    return Err(invalid().into());
+                }
+                let mut lengths = response
+                    .head
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+                if let Some((_, value)) = lengths.next()
+                    && (number(value.trim_matches([' ', '\t']))? != length
+                        || lengths.next().is_some())
+                {
+                    return Err(invalid().into());
+                }
+                interval_start = expected.first;
+                interval_end = Some(expected.last);
+                expected_length = Some(length);
+            }
+            let mut received = 0_u64;
+            let mut offset = interval_start;
             while let Some(frame) = response.body.frame().await {
                 let frame = frame.map_err(|error| {
-                    eprintln!("stream failed for {key} at byte {offset} onward: {error}");
+                    if let Some(end) = interval_end.filter(|end| offset <= *end) {
+                        eprintln!("stream failed for {key} at bytes {offset}-{end}: {error}");
+                    } else {
+                        eprintln!("stream failed for {key} at byte {offset} onward: {error}");
+                    }
                     CliError::Client(error)
                 })?;
                 if let Ok(data) = frame.into_data() {
-                    std::io::stdout().write_all(&data)?;
-                    offset += data.len() as u64;
+                    if let Some(expected) = expected_length {
+                        let next = received.checked_add(data.len() as u64).ok_or_else(|| {
+                            ClientError::ChunkValidation("range body too long".into())
+                        })?;
+                        if next > expected {
+                            eprintln!(
+                                "stream failed for {key} at bytes {}-{}: range body too long",
+                                interval_start.saturating_add(expected),
+                                interval_start.saturating_add(next - 1)
+                            );
+                            return Err(
+                                ClientError::ChunkValidation("range body too long".into()).into()
+                            );
+                        }
+                        received = next;
+                    }
+                    let mut written = 0;
+                    while written < data.len() {
+                        match std::io::stdout().write(&data[written..]) {
+                            Ok(0) => {
+                                let error = std::io::Error::from(std::io::ErrorKind::WriteZero);
+                                eprintln!(
+                                    "output failed for {key} at bytes {offset}-{}: {error}",
+                                    offset + (data.len() - written) as u64 - 1
+                                );
+                                return Err(error.into());
+                            }
+                            Ok(count) => {
+                                written += count;
+                                offset = offset.saturating_add(count as u64);
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "output failed for {key} at bytes {offset}-{}: {error}",
+                                    offset + (data.len() - written) as u64 - 1
+                                );
+                                return Err(error.into());
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(expected) = expected_length
+                && received != expected
+            {
+                let end = interval_end.unwrap_or(offset);
+                eprintln!("stream failed for {key} at bytes {offset}-{end}: range body too short");
+                return Err(ClientError::ChunkValidation("range body too short".into()).into());
             }
         }
         Command::Head { uri } => {
@@ -404,16 +521,17 @@ async fn execute(args: &Args) -> Result<(), CliError> {
         }
         Command::Put { src, uri } => {
             let (bucket, key) = object(uri)?;
+            let opts = UploadOptions {
+                concurrency: args.concurrency,
+                ..UploadOptions::default()
+            };
             if src == Path::new("-") {
-                use std::io::Read;
-                let mut data = Vec::new();
-                std::io::stdin().read_to_end(&mut data)?;
-                client.put_object(&bucket, &key, Bytes::from(data)).await?;
+                use std::os::fd::AsFd;
+                let stdin = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+                client
+                    .upload_reader(tokio::fs::File::from_std(stdin), &bucket, &key, &opts)
+                    .await?;
             } else {
-                let opts = UploadOptions {
-                    concurrency: args.concurrency,
-                    ..UploadOptions::default()
-                };
                 client.upload_file(src, &bucket, &key, &opts).await?;
             }
         }
@@ -422,7 +540,9 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             client.delete_object(&bucket, &key).await?;
         }
         Command::Ls { uri } => {
-            if let Some(uri) = uri {
+            if uri.is_some() || args.bucket.is_some() {
+                let empty = String::new();
+                let uri = uri.as_ref().unwrap_or(&empty);
                 let (bucket, prefix) = if let Some(rest) = uri.strip_prefix("s3://") {
                     let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
                     (
@@ -440,22 +560,41 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                         uri.clone(),
                     )
                 };
-                let bytes = client.list_objects_v2(&bucket, &prefix).await?;
-                let text =
-                    std::str::from_utf8(&bytes).map_err(|e| CliError::Invalid(e.to_string()))?;
-                let listing = soko_s3_core::xml::parse_list_objects_v2_xml(text)
-                    .map_err(ClientError::Core)?;
+                let mut input = crate::client::ListObjectsV2Input {
+                    prefix: Some(prefix),
+                    ..Default::default()
+                };
+                let mut contents = Vec::new();
+                loop {
+                    let page = client.list_objects_v2_page(&bucket, &input).await?;
+                    contents.extend(page.contents);
+                    if !page.is_truncated {
+                        break;
+                    }
+                    let token = page.next_continuation_token.ok_or_else(|| {
+                        ClientError::ChunkValidation(
+                            "truncated listing missing continuation token".into(),
+                        )
+                    })?;
+                    if input.continuation_token.as_ref() == Some(&token) {
+                        return Err(ClientError::ChunkValidation(
+                            "repeated continuation token".into(),
+                        )
+                        .into());
+                    }
+                    input.continuation_token = Some(token);
+                }
                 if args.json {
-                    println!("{}", serde_json::json!(listing.contents.iter().map(|o| serde_json::json!({"key": o.key, "size": o.size, "etag": o.etag, "last_modified": o.last_modified})).collect::<Vec<_>>()));
+                    println!("{}", serde_json::json!(contents.iter().map(|o| serde_json::json!({"key": o.key, "size": o.size, "etag": o.etag, "last_modified": o.last_modified})).collect::<Vec<_>>()));
                 } else {
-                    for item in listing.contents {
+                    for item in contents {
                         println!("{}", item.key);
                     }
                 }
             } else {
                 let bytes = client.list_buckets().await?;
-                let text =
-                    std::str::from_utf8(&bytes).map_err(|e| CliError::Invalid(e.to_string()))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| ClientError::Transport(e.to_string()))?;
                 let buckets =
                     soko_s3_core::xml::parse_list_buckets_xml(text).map_err(ClientError::Core)?;
                 if args.json {

@@ -38,6 +38,19 @@ pub fn is_segment_eligible(seg: &SegmentMeta, opts: &CompactOptions) -> Result<b
     }
     Ok(opts.force || (dead as f64) / (seg.committed_len as f64) >= opts.min_dead_ratio)
 }
+fn pwrite_retry(
+    io: &dyn PlatformIo,
+    fd: BorrowedFd<'_>,
+    data: &[u8],
+    offset: u64,
+) -> std::io::Result<()> {
+    loop {
+        match io.pwrite_all(fd, data, offset) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub fn stream_copy_packed_record(
     io: &dyn PlatformIo,
@@ -62,7 +75,7 @@ pub fn stream_copy_packed_record(
         header.length,
         header.payload_crc32c,
     );
-    io.pwrite_all(dst, &bytes, cursor)?;
+    pwrite_retry(io, dst, &bytes, cursor)?;
     let mut buf = [0; 65536];
     let mut done = 0;
     let mut crc = 0;
@@ -77,7 +90,8 @@ pub fn stream_copy_packed_record(
                 .ok_or(StorageError::CorruptedObject)?,
         )?;
         crc = crc32c::crc32c_append(crc, &buf[..n]);
-        io.pwrite_all(
+        pwrite_retry(
+            io,
             dst,
             &buf[..n],
             new_offset
@@ -241,7 +255,13 @@ impl crate::engine::StorageEngine {
                     self.dirs.segments.as_fd(),
                     &packed::segment_file_name(source_id),
                 )
-                .map_err(|_| StorageError::CorruptedObject)?;
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        StorageError::CorruptedObject
+                    } else {
+                        StorageError::Io(error)
+                    }
+                })?;
             let dst = self.io.openat_segment_rw(
                 self.dirs.segments.as_fd(),
                 &replacement_name,
@@ -274,7 +294,13 @@ impl crate::engine::StorageEngine {
                     new_offset,
                 });
             }
+            if let Err(error) = self.io.post_sync_cold_hint(src.as_fd()) {
+                tracing::trace!(%error, "source cold hint failed");
+            }
             self.io.sync_file(dst.as_fd(), self.config.sync_mode)?;
+            if let Err(error) = self.io.post_sync_cold_hint(dst.as_fd()) {
+                tracing::trace!(%error, "replacement cold hint failed");
+            }
             self.io
                 .sync_dir(self.dirs.segments.as_fd(), self.config.sync_mode)?;
             drop(src);
@@ -330,14 +356,16 @@ impl crate::engine::StorageEngine {
                 segments
                     .insert(source_id, meta::encode(&source)?.as_slice())
                     .map_err(db_error)?;
-                let replacement = meta::SegmentMeta {
-                    committed_len: cursor,
-                    live_bytes,
-                    state: crate::SegmentState::Sealed,
-                };
-                segments
-                    .insert(replacement_id, meta::encode(&replacement)?.as_slice())
-                    .map_err(db_error)?;
+                if live_bytes != 0 {
+                    let replacement = meta::SegmentMeta {
+                        committed_len: cursor,
+                        live_bytes,
+                        state: crate::SegmentState::Sealed,
+                    };
+                    segments
+                        .insert(replacement_id, meta::encode(&replacement)?.as_slice())
+                        .map_err(db_error)?;
+                }
             }
             uncertain = true;
             if let Err(error) = txn.commit() {
@@ -352,10 +380,17 @@ impl crate::engine::StorageEngine {
             }
             self.leases.mark_pending(FileKey::Segment(source_id));
             drop(publication);
+            if live_bytes == 0 {
+                self.io
+                    .unlinkat_file(self.dirs.segments.as_fd(), &replacement_name)?;
+                created = false;
+            }
             Ok(crate::CompactReport {
                 segments_compacted: 1,
                 objects_relocated: relocated.len() as u64,
-                bytes_reclaimed: source_meta.committed_len.saturating_sub(cursor),
+                bytes_reclaimed: source_meta
+                    .committed_len
+                    .saturating_sub(if live_bytes == 0 { 0 } else { cursor }),
                 segments_retired: 1,
             })
         })();

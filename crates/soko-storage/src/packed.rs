@@ -206,8 +206,17 @@ pub fn write_and_sync_packed_record(
     offset
         .checked_add(payload.len() as u64)
         .ok_or(StorageError::CorruptedObject)?;
-    io.pwrite_all(fd, header, start)?;
-    io.pwrite_all(fd, payload, offset)?;
+    for (bytes, write_offset) in [(header.as_slice(), start), (payload, offset)] {
+        loop {
+            match io.pwrite_all(fd, bytes, write_offset) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+    }
     io.sync_file(fd, mode)?;
     Ok(())
 }
@@ -237,6 +246,58 @@ impl crate::engine::StorageEngine {
     where
         F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
     {
+        self.put_packed_inner(
+            bucket,
+            key,
+            payload,
+            content_type,
+            user_meta,
+            derived_source,
+            None,
+            precondition,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_packed_for_destination_instance<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        payload: &[u8],
+        content_type: String,
+        user_meta: std::collections::BTreeMap<String, String>,
+        derived_source: crate::DerivedSource,
+        expected_dst_bucket_id: [u8; 16],
+        precondition: F,
+    ) -> Result<ObjectMeta, StorageError>
+    where
+        F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
+    {
+        self.put_packed_inner(
+            bucket,
+            key,
+            payload,
+            content_type,
+            user_meta,
+            Some(derived_source),
+            Some(expected_dst_bucket_id),
+            precondition,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn put_packed_inner<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        payload: &[u8],
+        content_type: String,
+        user_meta: std::collections::BTreeMap<String, String>,
+        derived_source: Option<crate::DerivedSource>,
+        expected_dst_bucket_id: Option<[u8; 16]>,
+        precondition: F,
+    ) -> Result<ObjectMeta, StorageError>
+    where
+        F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
+    {
         use md5::{Digest, Md5};
         use redb::{ReadableDatabase, ReadableTable};
         use std::{
@@ -251,7 +312,6 @@ impl crate::engine::StorageEngine {
             .get(&(bucket.to_owned(), key.to_owned()))
             .map(|v| Arc::clone(v.value()));
         precondition(previous.as_deref())?;
-        self.check_derived_destination(previous.as_deref(), derived_source.as_ref())?;
         let mut state = self
             .active_segment
             .lock()
@@ -332,6 +392,19 @@ impl crate::engine::StorageEngine {
                 return Err(crate::engine::db_error(error));
             }
         };
+        if let Err(error) = self.check_derived_destination(
+            &txn,
+            bucket,
+            previous.as_deref(),
+            derived_source.as_ref(),
+            expected_dst_bucket_id,
+        ) {
+            if created {
+                state.fenced_segments.insert(id);
+                let _ = self.io.unlinkat_file(self.dirs.segments.as_fd(), &name);
+            }
+            return Err(error);
+        }
         let build = (|| -> Result<ObjectMeta, StorageError> {
             let generation = {
                 let mut seq = txn
@@ -466,7 +539,9 @@ impl crate::engine::StorageEngine {
             (bucket.to_owned(), key.to_owned()),
             Arc::new(object.clone()),
         );
-        if let Some(old) = previous {
+        if let Some(old) = previous
+            && matches!(old.location, ObjectLocation::Blob { .. })
+        {
             self.leases.mark_pending((&old.location).into());
         }
         Ok(object)

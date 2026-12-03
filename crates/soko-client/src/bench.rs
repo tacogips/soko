@@ -279,6 +279,11 @@ pub async fn run_bench_read(
             "concurrency must be positive".into(),
         ));
     }
+    if cfg.profile == BenchProfile::Tail && cfg.range.is_some() {
+        return Err(ClientError::InvalidInput(
+            "tail profile cannot be combined with a range".into(),
+        ));
+    }
     if cfg.profile == BenchProfile::Tail && cfg.tail_bytes == 0 {
         return Err(ClientError::ChunkValidation(
             "tail bytes must be positive".into(),
@@ -309,7 +314,36 @@ pub async fn run_bench_read(
                 let mut samples = Vec::with_capacity(cfg.iterations as usize);
                 for _ in 0..cfg.iterations {
                     let start = Instant::now();
-                    let body = client.get_object(bucket, key).await?;
+                    let (head, response) = client
+                        .get_object_stream_with_options(
+                            bucket,
+                            key,
+                            &crate::client::GetObjectStreamOptions {
+                                if_match: Some(target.etag.to_string()),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    let tags: Vec<_> = head
+                        .headers
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("etag"))
+                        .collect();
+                    if head.status != 200
+                        || tags.len() != 1
+                        || !soko_s3_core::types::ETag::parse(&tags[0].1)
+                            .is_ok_and(|tag| tag.strong_eq(&target.etag))
+                    {
+                        return Err(ClientError::ChunkValidation(
+                            "invalid zero-byte response ETag".into(),
+                        ));
+                    }
+                    let body = response.bytes().await?.1;
+                    if !body.is_empty() {
+                        return Err(ClientError::ChunkValidation(
+                            "invalid zero-byte response length".into(),
+                        ));
+                    }
                     total = total.checked_add(body.len() as u64).ok_or_else(|| {
                         ClientError::ChunkValidation("benchmark size overflow".into())
                     })?;

@@ -39,7 +39,23 @@ impl CachedClient {
         key: &ObjectKey,
         range: Option<(u64, u64)>,
     ) -> Result<Bytes, ClientError> {
+        if !soko_s3_core::auth::check_client_guardrail(self.inner.caps, S3Op::GetObject) {
+            return Err(ClientError::CapabilityDenied(S3Op::GetObject));
+        }
         let mut hash = Sha256::new();
+        if let Some(credentials) = &self.inner.credentials {
+            hash.update([1]);
+            for value in [
+                credentials.access_key_id.as_str(),
+                credentials.session_token.as_deref().unwrap_or(""),
+            ] {
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            }
+            hash.update([u8::from(credentials.session_token.is_some())]);
+        } else {
+            hash.update([0]);
+        }
         for value in [
             &self.inner.endpoint.endpoint_url,
             &self.auth_scope_id,
@@ -133,7 +149,22 @@ impl CachedClient {
             };
             crate::transport::read_validated_range_body(response, &expectation).await?
         } else {
-            response.bytes().await?.1
+            if head.status != 200 {
+                return Err(ClientError::ChunkValidation(
+                    "invalid full cache response status".into(),
+                ));
+            }
+            let expected = header("content-length")
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| ClientError::ChunkValidation("invalid content-length".into()))?;
+            let body = response.bytes().await?.1;
+            if expected.is_some_and(|len| len != body.len() as u64) {
+                return Err(ClientError::ChunkValidation(
+                    "invalid full cache response length".into(),
+                ));
+            }
+            body
         };
         if let Some(etag) = header("etag") {
             let meta = CacheMeta {
@@ -149,15 +180,26 @@ impl CachedClient {
             let suffix = hex::encode(random);
             let temp_data = self.cache_dir.join(format!("{name}.{suffix}.data.tmp"));
             let temp_meta = self.cache_dir.join(format!("{name}.{suffix}.meta.tmp"));
-            tokio::fs::write(&temp_data, &body).await?;
-            let json =
-                serde_json::to_vec(&meta).map_err(|e| ClientError::Transport(e.to_string()))?;
-            if let Err(e) = tokio::fs::write(&temp_meta, json).await {
-                let _ = tokio::fs::remove_file(&temp_data).await;
-                return Err(e.into());
+            let result: Result<(), ClientError> = async {
+                use tokio::io::AsyncWriteExt;
+                let mut data = tokio::fs::File::create(&temp_data).await?;
+                data.write_all(&body).await?;
+                data.sync_all().await?;
+                let json =
+                    serde_json::to_vec(&meta).map_err(|e| ClientError::Transport(e.to_string()))?;
+                let mut metadata = tokio::fs::File::create(&temp_meta).await?;
+                metadata.write_all(&json).await?;
+                metadata.sync_all().await?;
+                tokio::fs::rename(&temp_data, &data_path).await?;
+                tokio::fs::rename(&temp_meta, &meta_path).await?;
+                Ok(())
             }
-            tokio::fs::rename(&temp_data, &data_path).await?;
-            tokio::fs::rename(&temp_meta, &meta_path).await?;
+            .await;
+            if result.is_err() {
+                let _ = tokio::fs::remove_file(&temp_data).await;
+                let _ = tokio::fs::remove_file(&temp_meta).await;
+            }
+            result?;
         }
         Ok(body)
     }

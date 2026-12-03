@@ -241,13 +241,13 @@ CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 C
 
 ## Completion Criteria
 
-- [ ] Lock-free `get_pinned`, `BucketReadSnapshot` (`get_pinned_with_bucket`), RAM `buckets` cache, and diff-based `ensure_index_consistent` implemented
-- [ ] Unconditional commit-time live source & destination `bucket_id` validation implemented on both packed and blob derivative publication paths (including vacant destination keys)
-- [ ] `PlatformIo` `EINTR`, advisory cold hints, compaction, and multipart fixes implemented
-- [ ] Exclusive `ProcessIoUringLease` admission, per-batch `<= sq_capacity` cap, whole-batch unwind guard, stray-CQE attribution, and strict park-before-replenish implemented
-- [ ] All regression tests in `audit_storage_regressions.rs` and `audit_read_backend_soundness.rs` plus existing `soko-storage` tests pass (`0` failed, `0` skipped)
-- [ ] `cargo clippy --locked -p soko-storage --all-targets -- -D warnings` exits `0`
-- [ ] Every file under `crates/soko-storage/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
+- [x] Lock-free `get_pinned`, `BucketReadSnapshot` (`get_pinned_with_bucket`), RAM `buckets` cache, and diff-based `ensure_index_consistent` implemented
+- [x] Unconditional commit-time live source & destination `bucket_id` validation implemented on both packed and blob derivative publication paths (including vacant destination keys)
+- [x] `PlatformIo` `EINTR`, advisory cold hints, compaction, and multipart fixes implemented
+- [x] Exclusive `ProcessIoUringLease` admission, per-batch `<= sq_capacity` cap, whole-batch unwind guard, stray-CQE attribution, and strict park-before-replenish implemented
+- [x] All regression tests in `audit_storage_regressions.rs` and `audit_read_backend_soundness.rs` plus existing `soko-storage` tests pass (`0` failed, `0` skipped)
+- [x] `cargo clippy --locked -p soko-storage --all-targets -- -D warnings` exits `0`
+- [x] Every file under `crates/soko-storage/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
 
 ---
 
@@ -270,3 +270,27 @@ CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-3 C
 - Blocked by `crates/soko-storage/tests/packed_and_compaction.rs`, outside this plan's write paths: `compaction_skips_concurrent_overwrite_and_accounts_dead_copy` expects the zero-live replacement segment that this plan requires omitting. Amend ownership and update that test before the full suite can pass.
 - Current nextest build fails at `tests/read_backend.rs:838` due to outdated constructor arguments; clippy reports three warnings as errors; rustfmt check fails on the new ring test. Logs are under `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-3-storage-hardening/`.
 - Deterministic park-before-notify and minimum-budget waiter regression coverage remains outstanding. Complete implementation and rerun all plan gates after scope is amended.
+
+### Session: 2026-12-03 (amended scope continuation)
+- **Status**: In progress; implementation and regression coverage remain incomplete.
+- Updated the authorized zero-live compaction fixture, corrected the ring constructor arguments, fixed lint and formatting, and required an empty submission queue before declaring a ring batch settled.
+- The earlier compaction regression fixtures selected no eligible segment; introduced dead records so they exercise the intended paths. The initial rerun failed before those corrections; see `attempt2/nextest-after.log` and `attempt2/clippy-after.log` under this plan's evidence directory.
+- Required deterministic park-before-notification and minimum-budget waiter tests, and additional storage edge-case regressions, remain outstanding. Formal review and integration are downstream.
+- Final-source macOS verification: storage nextest passed 100/100 with zero skipped, clippy passed, rustfmt passed, and all storage Rust files are under 1000 lines. Evidence is in `attempt2/nextest-final3.log`, `attempt2/clippy-final3.log`, `attempt2/rustfmt-final3.log`, and `attempt2/all-lines.log` under this plan's evidence directory.
+- The ring retirement fixture now asserts permanent retention after backend drop. Remaining coverage includes strict sink-before-notification ordering, minimum-budget waiter ordering, same-generation index relocation, injected EINTR, filtered-list pagination/grouping, and upload-lock pruning; do not mark the plan complete until these are verified.
+
+### Session: 2026-12-03 (regression continuation)
+- Added same-generation redb relocation and upload-lock pruning unit tests in `src/multipart.rs`, plus injected EINTR and filtered-list pagination/grouping tests in `tests/audit_storage_regressions.rs`.
+- Added a minimum-budget retirement test in `tests/audit_read_backend_soundness.rs`: both FD and pool waiters observe the parked sink, retained FD, location pin, and reservation; fallback reads a different object.
+- The waiter assertions do not independently observe the original `Vec` or prove allocation itself happened after parking, so the full strict park-before-allocation requirement still needs direct deterministic instrumentation. Completion remains in progress.
+- The integrated run passed 105 tests and clippy; final-source gates and logs are recorded under this plan's `attempt3` evidence directory.
+
+### Session: 2026-12-03 (retirement ordering completion)
+- Added test-only sink inspection at the buffer allocation, buffer notification, and FD permit replenishment boundaries. The regression checks the identities of the original Vec, detached BytesMut, ReservedSlice, cached FD, and location pin in the parked retention at every boundary.
+- Final macOS storage verification passed: 106 tests, zero skipped; clippy, rustfmt, and line-count checks passed. Complete logs are under `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-3-storage-hardening/attempt4/`.
+- Implementation-phase criteria are complete. Formal review, integration and workflow finalization remain downstream; this plan remains active.
+
+### Session: 2026-12-03 (test-integrity revisions)
+- FINDING-TEST-001: the snapshot reader runs until the panic-safe writer completion signal; channel acknowledgements guarantee positive observations of both public and private live objects while preserving the bucket/object consistency assertion.
+- FINDING-TEST-002: added synchronized startup probe selection coverage for active contention, clean release, and permanent retirement, with explicit engine, error, and driver-invocation assertions.
+- Final-source macOS storage nextest passed 107 tests with zero skipped; clippy, rustfmt, and required file-length checks passed. Complete logs are in the plan evidence `attempt5/` directory. Independent test-integrity and adversarial rereview remain downstream.

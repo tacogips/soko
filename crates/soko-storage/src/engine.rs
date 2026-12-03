@@ -36,6 +36,7 @@ pub trait MultipartCommitHook: Send + Sync {
     fn on_reconcile_read(&self, _upload_id: &str) -> Result<(), StorageError> {
         Ok(())
     }
+    fn on_read_snapshot_between_bucket_and_object(&self, _bucket: &str, _key: &str) {}
 }
 pub struct NoopMultipartCommitHook;
 impl MultipartCommitHook for NoopMultipartCommitHook {}
@@ -49,9 +50,19 @@ pub struct OpenedReader {
     pub length: u64,
 }
 
+#[derive(Debug)]
+pub enum BucketReadSnapshot {
+    MissingBucket,
+    Present {
+        bucket: BucketMeta,
+        object: Option<crate::lease::PinnedObject>,
+    },
+}
+
 pub struct StorageEngine {
     pub(crate) db: redb::Database,
     pub(crate) index: DashMap<(String, String), Arc<ObjectMeta>>,
+    pub(crate) buckets: DashMap<String, BucketMeta>,
     pub(crate) publication: Mutex<()>,
     pub(crate) index_dirty: std::sync::atomic::AtomicBool,
     pub(crate) dirs: Arc<PinnedDirs>,
@@ -184,6 +195,7 @@ impl StorageEngine {
         let engine = Self {
             db,
             index: DashMap::new(),
+            buckets: DashMap::new(),
             publication: Mutex::new(()),
             index_dirty: std::sync::atomic::AtomicBool::new(false),
             dirs,
@@ -205,6 +217,13 @@ impl StorageEngine {
         engine.run_gc()?;
         {
             let read = engine.db.begin_read().map_err(db_error)?;
+            let buckets = read.open_table(meta::BUCKETS).map_err(db_error)?;
+            for entry in buckets.iter().map_err(db_error)? {
+                let (key, value) = entry.map_err(db_error)?;
+                engine
+                    .buckets
+                    .insert(key.value().to_owned(), meta::decode(value.value())?);
+            }
             let objects = read.open_table(meta::OBJECTS).map_err(db_error)?;
             for entry in objects.iter().map_err(db_error)? {
                 let (key, value) = entry.map_err(db_error)?;
@@ -220,24 +239,23 @@ impl StorageEngine {
     pub fn create_bucket(&self, bucket: &str, public_read: bool) -> Result<(), StorageError> {
         let _guard = self.publication.lock().map_err(db_error)?;
         let txn = self.db.begin_write().map_err(db_error)?;
+        let bucket_meta = BucketMeta {
+            created_at: now(),
+            public_read,
+            bucket_id: meta::new_bucket_id()?,
+        };
         {
             let mut table = txn.open_table(meta::BUCKETS).map_err(db_error)?;
             if table.get(bucket).map_err(db_error)?.is_some() {
                 return Err(StorageError::BucketAlreadyExists);
             }
             table
-                .insert(
-                    bucket,
-                    meta::encode(&BucketMeta {
-                        created_at: now(),
-                        public_read,
-                        bucket_id: meta::new_bucket_id()?,
-                    })?
-                    .as_slice(),
-                )
+                .insert(bucket, meta::encode(&bucket_meta)?.as_slice())
                 .map_err(db_error)?;
         }
-        txn.commit().map_err(db_error)
+        txn.commit().map_err(db_error)?;
+        self.buckets.insert(bucket.to_owned(), bucket_meta);
+        Ok(())
     }
     pub fn head_bucket(&self, bucket: &str) -> Result<BucketMeta, StorageError> {
         let txn = self.db.begin_read().map_err(db_error)?;
@@ -249,6 +267,11 @@ impl StorageEngine {
         meta::decode(value.value())
     }
     pub fn ensure_bucket_id(&self, bucket: &str) -> Result<BucketMeta, StorageError> {
+        if let Some(value) = self.buckets.get(bucket)
+            && value.bucket_id != [0; 16]
+        {
+            return Ok(value.clone());
+        }
         let _guard = self.publication.lock().map_err(db_error)?;
         let txn = self.db.begin_write().map_err(db_error)?;
         let result;
@@ -270,6 +293,7 @@ impl StorageEngine {
                 .map_err(db_error)?;
         }
         txn.commit().map_err(db_error)?;
+        self.buckets.insert(bucket.to_owned(), result.clone());
         Ok(result)
     }
     pub fn list_buckets(&self) -> Result<Vec<(String, BucketMeta)>, StorageError> {
@@ -331,19 +355,6 @@ impl StorageEngine {
             (Arc::clone(&self.io), Arc::clone(&self.staging)),
             permit,
         )
-    }
-    pub fn get_pinned(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<Option<crate::lease::PinnedObject>, StorageError> {
-        let _guard = self.publication.lock().map_err(db_error)?;
-        self.ensure_index_consistent()?;
-        self.head_bucket(bucket)?;
-        Ok(self
-            .index
-            .get(&(bucket.to_owned(), key.to_owned()))
-            .map(|value| self.leases.pin(Arc::clone(value.value()))))
     }
     pub fn open_blob_reader(
         &self,
@@ -490,13 +501,16 @@ impl StorageEngine {
         let mut data = vec![0_u8; usize::try_from(len).map_err(db_error)?];
         let mut done = 0;
         while done < data.len() {
-            let n = self.io.pread(
+            let n = match self.io.pread(
                 reader.cached_fd.fd.as_fd(),
                 &mut data[done..],
                 physical_offset
                     .checked_add(done as u64)
                     .ok_or(StorageError::CorruptedObject)?,
-            )?;
+            ) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if n == 0 {
                 return Err(StorageError::CorruptedObject);
             }
@@ -540,93 +554,174 @@ impl StorageEngine {
     where
         F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
     {
-        let _guard = self.publication.lock().map_err(db_error)?;
-        self.ensure_index_consistent()?;
-        self.head_bucket(bucket)?;
-        let previous = self
-            .index
-            .get(&(bucket.to_owned(), key.to_owned()))
-            .map(|v| Arc::clone(v.value()));
-        precondition(previous.as_deref())?;
-        self.check_derived_destination(previous.as_deref(), derived_source.as_ref())?;
-        let txn = self.db.begin_write().map_err(db_error)?;
-        let generation;
-        let meta;
-        {
-            let mut seq = txn.open_table(meta::META_SEQ).map_err(db_error)?;
-            generation = seq
-                .get("generation")
-                .map_err(db_error)?
-                .map_or(0, |v| v.value())
-                .checked_add(1)
-                .ok_or_else(|| StorageError::Metadata("generation overflow".into()))?;
-            seq.insert("generation", generation).map_err(db_error)?;
-            drop(seq);
-            meta = ObjectMeta {
-                generation,
-                location: meta::ObjectLocation::Blob {
-                    blob_id: staged.blob_id,
-                },
-                size: staged.size,
-                etag: staged.etag.clone(),
-                last_modified: now(),
-                content_type,
-                user_meta,
-                derived_source,
-            };
-            let mut objects = txn.open_table(meta::OBJECTS).map_err(db_error)?;
-            objects
-                .insert((bucket, key), meta::encode(&meta)?.as_slice())
-                .map_err(db_error)?;
-            if let Some(old) = &previous {
-                crate::operations::dereference_location_in_txn(&txn, &old.location)?;
+        self.publish_blob_inner(
+            bucket,
+            key,
+            staged,
+            content_type,
+            user_meta,
+            derived_source,
+            None,
+            precondition,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_blob_for_destination_instance<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        staged: crate::io_ops::StagedBlob,
+        content_type: String,
+        user_meta: std::collections::BTreeMap<String, String>,
+        derived_source: meta::DerivedSource,
+        expected_dst_bucket_id: [u8; 16],
+        precondition: F,
+    ) -> Result<ObjectMeta, StorageError>
+    where
+        F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
+    {
+        self.publish_blob_inner(
+            bucket,
+            key,
+            staged,
+            content_type,
+            user_meta,
+            Some(derived_source),
+            Some(expected_dst_bucket_id),
+            precondition,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn publish_blob_inner<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        staged: crate::io_ops::StagedBlob,
+        content_type: String,
+        user_meta: std::collections::BTreeMap<String, String>,
+        derived_source: DerivedPublishPolicy,
+        expected_dst_bucket_id: Option<[u8; 16]>,
+        precondition: F,
+    ) -> Result<ObjectMeta, StorageError>
+    where
+        F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
+    {
+        use std::os::fd::AsFd;
+        let mut commit_attempted = false;
+        let result = (|| {
+            let _guard = self.publication.lock().map_err(db_error)?;
+            self.ensure_index_consistent()?;
+            self.head_bucket(bucket)?;
+            let previous = self
+                .index
+                .get(&(bucket.to_owned(), key.to_owned()))
+                .map(|v| Arc::clone(v.value()));
+            precondition(previous.as_deref())?;
+            let txn = self.db.begin_write().map_err(db_error)?;
+            self.check_derived_destination(
+                &txn,
+                bucket,
+                previous.as_deref(),
+                derived_source.as_ref(),
+                expected_dst_bucket_id,
+            )?;
+            let generation;
+            let meta;
+            {
+                let mut seq = txn.open_table(meta::META_SEQ).map_err(db_error)?;
+                generation = seq
+                    .get("generation")
+                    .map_err(db_error)?
+                    .map_or(0, |v| v.value())
+                    .checked_add(1)
+                    .ok_or_else(|| StorageError::Metadata("generation overflow".into()))?;
+                seq.insert("generation", generation).map_err(db_error)?;
+                drop(seq);
+                meta = ObjectMeta {
+                    generation,
+                    location: meta::ObjectLocation::Blob {
+                        blob_id: staged.blob_id,
+                    },
+                    size: staged.size,
+                    etag: staged.etag.clone(),
+                    last_modified: now(),
+                    content_type,
+                    user_meta,
+                    derived_source,
+                };
+                let mut objects = txn.open_table(meta::OBJECTS).map_err(db_error)?;
+                objects
+                    .insert((bucket, key), meta::encode(&meta)?.as_slice())
+                    .map_err(db_error)?;
+                if let Some(old) = &previous {
+                    crate::operations::dereference_location_in_txn(&txn, &old.location)?;
+                }
             }
+            commit_attempted = true;
+            if let Err(error) = txn.commit() {
+                self.index_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let _ = self.ensure_index_consistent();
+                return Err(db_error(error));
+            }
+            self.index
+                .insert((bucket.to_owned(), key.to_owned()), Arc::new(meta.clone()));
+            if let Some(old) = previous
+                && matches!(old.location, meta::ObjectLocation::Blob { .. })
+            {
+                self.leases.mark_pending((&old.location).into());
+            }
+            Ok(meta)
+        })();
+        if result.is_err() && !commit_attempted {
+            let shard = self.dirs.shards[usize::from(staged.blob_id[0])].as_fd();
+            let _ = self.io.unlinkat_file(shard, &hex::encode(staged.blob_id));
         }
-        if let Err(error) = txn.commit() {
-            self.index_dirty
-                .store(true, std::sync::atomic::Ordering::Release);
-            let _ = self.ensure_index_consistent();
-            return Err(db_error(error));
-        }
-        self.index
-            .insert((bucket.to_owned(), key.to_owned()), Arc::new(meta.clone()));
-        if let Some(old) = previous {
-            self.leases.mark_pending((&old.location).into());
-        }
-        Ok(meta)
+        result
     }
     pub(crate) fn check_derived_destination(
         &self,
+        txn: &redb::WriteTransaction,
+        dst_bucket: &str,
         previous: Option<&ObjectMeta>,
         source: Option<&meta::DerivedSource>,
+        expected_dst_bucket_id: Option<[u8; 16]>,
     ) -> Result<(), StorageError> {
-        let (Some(previous), Some(source)) = (previous, source) else {
+        let Some(source) = source else {
             return Ok(());
         };
-        let prior = previous
-            .derived_source
-            .as_ref()
-            .ok_or(StorageError::PreconditionFailed)?;
-        if prior.src_bucket != source.src_bucket || prior.src_key != source.src_key {
+        let buckets = txn.open_table(meta::BUCKETS).map_err(db_error)?;
+        let lookup = |name: &str| -> Result<Option<BucketMeta>, StorageError> {
+            buckets
+                .get(name)
+                .map_err(db_error)?
+                .map(|v| meta::decode(v.value()))
+                .transpose()
+        };
+        if source.src_bucket_id == [0; 16]
+            || lookup(&source.src_bucket)?.is_none_or(|b| b.bucket_id != source.src_bucket_id)
+        {
             return Err(StorageError::PreconditionFailed);
         }
-        if prior.src_bucket_id == source.src_bucket_id {
-            return if prior.src_generation <= source.src_generation {
-                Ok(())
-            } else {
-                Err(StorageError::PreconditionFailed)
-            };
+        if let Some(dst_id) = expected_dst_bucket_id
+            && (dst_id == [0; 16] || lookup(dst_bucket)?.is_none_or(|b| b.bucket_id != dst_id))
+        {
+            return Err(StorageError::PreconditionFailed);
         }
-        let live_id = match self.head_bucket(&prior.src_bucket) {
-            Ok(bucket) => Some(bucket.bucket_id),
-            Err(StorageError::NoSuchBucket) => None,
-            Err(error) => return Err(error),
-        };
-        if live_id != Some(prior.src_bucket_id) {
-            Ok(())
-        } else {
-            Err(StorageError::PreconditionFailed)
+        if let Some(previous) = previous {
+            let prior = previous
+                .derived_source
+                .as_ref()
+                .ok_or(StorageError::PreconditionFailed)?;
+            if prior.src_bucket != source.src_bucket
+                || prior.src_key != source.src_key
+                || (prior.src_bucket_id == source.src_bucket_id
+                    && prior.src_generation > source.src_generation)
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
         }
+        Ok(())
     }
 }
 
@@ -683,13 +778,16 @@ impl StorageEngine {
         buffer.resize(len, 0);
         let mut done = 0;
         while done < len {
-            let n = self.io.pread(
+            let n = match self.io.pread(
                 fd,
                 &mut buffer[done..],
                 offset
                     .checked_add(done as u64)
                     .ok_or(StorageError::CorruptedObject)?,
-            )?;
+            ) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if n == 0 {
                 return Err(StorageError::CorruptedObject);
             }
@@ -809,17 +907,37 @@ impl StorageEngine {
                 Arc::new(meta::decode::<ObjectMeta>(value.value())?),
             );
         }
-        for entry in &self.index {
-            if current.get(entry.key()).is_none_or(|object| {
-                object.generation != entry.value().generation
-                    || object.location != entry.value().location
+        self.index.retain(|key, old| {
+            if current.get(key).is_some_and(|object| {
+                object.generation == old.generation && object.location == old.location
             }) {
-                self.leases.mark_pending((&entry.value().location).into());
+                return true;
+            }
+            if matches!(old.location, meta::ObjectLocation::Blob { .. }) {
+                self.leases.mark_pending((&old.location).into());
+            }
+            current.contains_key(key)
+        });
+        for (key, object) in current {
+            if self.index.get(&key).is_none_or(|old| {
+                old.generation != object.generation || old.location != object.location
+            }) {
+                self.index.insert(key, object);
             }
         }
-        self.index.clear();
-        for (key, object) in current {
-            self.index.insert(key, object);
+        let buckets = txn.open_table(meta::BUCKETS).map_err(db_error)?;
+        let mut current_buckets = HashMap::new();
+        for row in buckets.iter().map_err(db_error)? {
+            let (key, value) = row.map_err(db_error)?;
+            current_buckets.insert(
+                key.value().to_owned(),
+                meta::decode::<BucketMeta>(value.value())?,
+            );
+        }
+        self.buckets
+            .retain(|key, _| current_buckets.contains_key(key));
+        for (key, bucket) in current_buckets {
+            self.buckets.insert(key, bucket);
         }
         self.index_dirty.store(false, Ordering::Release);
         Ok(())

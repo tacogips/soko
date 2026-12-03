@@ -1,3 +1,16 @@
+use soko_storage::{
+    ActiveReadBackend, CachedFd, FdProvider, FileKey, IoEngineMode, NativePlatformIo,
+    ObjectLocation, ObjectMeta, PlatformIo, StorageError, SyncMode,
+    fd::{BufferPool, PinnedDirs},
+    lease::LeaseTable,
+    read_backend::{
+        ManagedRingBackend, OwnedReadBatch, OwnedReadBuf, OwnedReadFd, OwnedReadSlice,
+        PreadBackend, ProcessSlot, ReadBackend, RingDriver, build_read_backend,
+        probe_and_select_backend, probe_and_select_backend_with_slot,
+        retired_probe_retention_count,
+    },
+    tail_cache::{ReservedSlice, TailCacheReservation},
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs, io,
@@ -8,28 +21,13 @@ use std::{
     },
     time::Duration,
 };
-
-use soko_storage::{
-    ActiveReadBackend, CachedFd, FdProvider, FileKey, IoEngineMode, NativePlatformIo,
-    ObjectLocation, ObjectMeta, PlatformIo, StorageError, SyncMode,
-    fd::{BufferPool, PinnedDirs},
-    lease::LeaseTable,
-    read_backend::{
-        ManagedRingBackend, OwnedReadBatch, OwnedReadBuf, OwnedReadFd, OwnedReadSlice,
-        PreadBackend, ReadBackend, RingDriver, build_read_backend, probe_and_select_backend,
-        retired_probe_retention_count,
-    },
-    tail_cache::{ReservedSlice, TailCacheReservation},
-};
 use tempfile::TempDir;
-
 struct ShortPreadIo {
     inner: NativePlatformIo,
     max_chunk: usize,
     inject_eintr_every: usize,
     calls: AtomicUsize,
 }
-
 impl ShortPreadIo {
     fn new(max_chunk: usize, inject_eintr_every: usize) -> Self {
         Self {
@@ -40,7 +38,6 @@ impl ShortPreadIo {
         }
     }
 }
-
 impl PlatformIo for ShortPreadIo {
     fn sync_file(&self, fd: BorrowedFd<'_>, mode: SyncMode) -> io::Result<()> {
         self.inner.sync_file(fd, mode)
@@ -91,7 +88,6 @@ impl PlatformIo for ShortPreadIo {
         self.inner.copy_file_seam(src, dst, len)
     }
 }
-
 struct MockSqe {
     fd: RawFd,
     ptr: *mut u8,
@@ -99,11 +95,9 @@ struct MockSqe {
     offset: u64,
     user_data: u64,
 }
-
 // SAFETY: MockSqe is only accessed under ManagedRingBackend's Mutex while the owning
 // buffers remain pinned for the batch or in RetiredRetention.
 unsafe impl Send for MockSqe {}
-
 #[derive(Clone, Default)]
 struct MockCounters {
     submit_calls: Arc<AtomicUsize>,
@@ -111,7 +105,6 @@ struct MockCounters {
     reaped_cqes: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
 }
-
 enum SubmitAction {
     /// Submit up to `max_submit` queued SQEs (or all if None), completing each with `max_chunk`
     /// bytes (or full len if None), releasing at most `release_cqes` completions immediately.
@@ -131,7 +124,6 @@ enum SubmitAction {
     /// Complete all currently held/in-flight SQEs cleanly.
     CompleteInFlight,
 }
-
 struct MockRingDriver {
     sq_cap: usize,
     sq: VecDeque<MockSqe>,
@@ -140,7 +132,6 @@ struct MockRingDriver {
     script: VecDeque<SubmitAction>,
     counters: MockCounters,
 }
-
 impl MockRingDriver {
     fn new(sq_cap: usize, script: Vec<SubmitAction>) -> (Self, MockCounters) {
         let counters = MockCounters::default();
@@ -156,7 +147,6 @@ impl MockRingDriver {
             counters,
         )
     }
-
     fn execute_sqe(sqe: &MockSqe, max_chunk: Option<usize>) -> i32 {
         let to_read = (sqe.len as usize).min(max_chunk.unwrap_or(usize::MAX));
         // SAFETY: Test driver holds exclusive access while the batch owns the buffer.
@@ -168,22 +158,18 @@ impl MockRingDriver {
         }
     }
 }
-
 impl Drop for MockRingDriver {
     fn drop(&mut self) {
         self.counters.dropped.store(true, Ordering::Release);
     }
 }
-
 impl RingDriver for MockRingDriver {
     fn sq_capacity(&self) -> usize {
         self.sq_cap
     }
-
     fn sq_len(&mut self) -> usize {
         self.sq.len()
     }
-
     unsafe fn push_read(
         &mut self,
         fd: RawFd,
@@ -205,7 +191,6 @@ impl RingDriver for MockRingDriver {
         });
         Ok(())
     }
-
     fn submit_and_wait(&mut self, _want: usize) -> io::Result<usize> {
         self.counters.submit_calls.fetch_add(1, Ordering::Relaxed);
         let action = self.script.pop_front().unwrap_or(SubmitAction::Execute {
@@ -529,6 +514,7 @@ fn portable_startup_probe_selection_and_retirement() {
         "probe file must be unlinked immediately"
     );
 
+    drop(selected);
     // 4. Unrecoverable wait failure during startup probe -> retires ring safely, retains probe
     //    resources, does NOT touch FdProvider permits, and leaves zero files in tmp/.
     let permits_before = fd_provider.available_permits();
@@ -539,12 +525,13 @@ fn portable_startup_probe_selection_and_retirement() {
             errno: libc::EIO,
         }],
     );
-    let auto_retired = probe_and_select_backend(
+    let auto_retired = probe_and_select_backend_with_slot(
         IoEngineMode::Auto,
         Arc::clone(&io),
         &dirs,
         fd_provider.clone(),
         || Ok(driver_retire_auto),
+        Arc::new(ProcessSlot::new()),
     )
     .expect("auto returns retired fallback backend");
     assert_eq!(auto_retired.active_engine(), ActiveReadBackend::Pread);
@@ -587,12 +574,13 @@ fn portable_startup_probe_selection_and_retirement() {
             errno: libc::EIO,
         }],
     );
-    let err_retired = probe_and_select_backend(
+    let err_retired = probe_and_select_backend_with_slot(
         IoEngineMode::IoUring,
         Arc::clone(&io),
         &dirs,
         fd_provider.clone(),
         || Ok(driver_retire_explicit),
+        Arc::new(ProcessSlot::new()),
     )
     .err()
     .expect("explicit io_uring must fail on retired probe");
@@ -657,11 +645,13 @@ fn managed_ring_short_read_eintr_eagain_and_partial_submit() {
         ],
     );
 
-    let backend = ManagedRingBackend::new(
-        driver,
-        PreadBackend::new(Arc::new(NativePlatformIo)),
-        FdProvider::new(2),
-    );
+    let backend = ManagedRingBackend::try_new_with_slot(
+        Arc::new(ProcessSlot::new()),
+        || Ok(driver),
+        Arc::new(PreadBackend::new(Arc::new(NativePlatformIo))),
+        Arc::new(FdProvider::new(2)),
+    )
+    .expect("construct ring");
     let out = backend
         .read_batch(probe_vec_batch(fd, &[(0, 12), (20, 10)]))
         .expect("retries and partial submit succeed");
@@ -679,11 +669,10 @@ fn managed_ring_premature_eof_drains_peer_and_reuses_healthy_ring() {
     let (_, fd1) = write_test_blob(&dirs, "eof-drain-1", payload);
     let (_, fd2) = write_test_blob(&dirs, "eof-drain-2", payload);
 
-    // SQ capacity = 2, batch has 3 slices:
-    // - Slot 0 and Slot 1 are pushed to SQ. Slot 2 stays Pending.
+    // SQ capacity = 2, batch has 2 slices.
     // - First submit submits Slot 0 and Slot 1; Slot 0 returns res == 0 (premature EOF),
     //   while Slot 1 remains InFlight.
-    // - Active error settlement MUST NOT push Slot 2 and MUST reap Slot 1 before returning
+    // - Active error settlement MUST reap Slot 1 before returning
     //   CorruptedObject.
     // - Next batch MUST reuse the same healthy ring cleanly.
     let (driver, counters) = MockRingDriver::new(
@@ -700,21 +689,23 @@ fn managed_ring_premature_eof_drains_peer_and_reuses_healthy_ring() {
         ],
     );
 
-    let backend = ManagedRingBackend::new(
-        driver,
-        PreadBackend::new(Arc::new(NativePlatformIo)),
-        FdProvider::new(2),
-    );
+    let backend = ManagedRingBackend::try_new_with_slot(
+        Arc::new(ProcessSlot::new()),
+        || Ok(driver),
+        Arc::new(PreadBackend::new(Arc::new(NativePlatformIo))),
+        Arc::new(FdProvider::new(2)),
+    )
+    .expect("construct ring");
 
     let err = backend
-        .read_batch(probe_vec_batch(fd1, &[(0, 4), (4, 4), (8, 4)]))
+        .read_batch(probe_vec_batch(fd1, &[(0, 4), (4, 4)]))
         .err()
         .expect("premature EOF must return CorruptedObject");
     assert!(matches!(err, StorageError::CorruptedObject));
     assert_eq!(
         counters.pushed_sqes.load(Ordering::Relaxed),
         2,
-        "Pending slot 2 must not be pushed after first terminal error"
+        "both admitted slots were submitted"
     );
     assert_eq!(
         counters.reaped_cqes.load(Ordering::Relaxed),
@@ -749,11 +740,13 @@ fn managed_ring_untrustworthy_cqe_retires_permanently_and_falls_back() {
         }],
     );
 
-    let backend = ManagedRingBackend::new(
-        driver,
-        PreadBackend::new(Arc::new(NativePlatformIo)),
-        FdProvider::new(2),
-    );
+    let backend = ManagedRingBackend::try_new_with_slot(
+        Arc::new(ProcessSlot::new()),
+        || Ok(driver),
+        Arc::new(PreadBackend::new(Arc::new(NativePlatformIo))),
+        Arc::new(FdProvider::new(2)),
+    )
+    .expect("construct ring");
 
     let err = backend
         .read_batch(probe_vec_batch(fd1, &[(0, 4)]))
@@ -841,11 +834,15 @@ async fn managed_ring_retirement_under_min_budget_replenishes_pool_and_fd_permit
             errno: libc::EIO,
         }],
     );
-    let backend = Arc::new(ManagedRingBackend::new(
-        driver,
-        PreadBackend::new(Arc::new(NativePlatformIo)),
-        fd_provider.clone(),
-    ));
+    let backend = Arc::new(
+        ManagedRingBackend::try_new_with_slot(
+            Arc::new(ProcessSlot::new()),
+            || Ok(driver),
+            Arc::new(PreadBackend::new(Arc::new(NativePlatformIo))),
+            Arc::new(fd_provider.clone()),
+        )
+        .expect("construct ring"),
+    );
 
     let err = backend
         .read_batch(OwnedReadBatch {
@@ -942,11 +939,13 @@ fn managed_ring_retirement_retains_reserved_slice_and_keeps_tail_budget_charged(
             errno: libc::EIO,
         }],
     );
-    let backend = ManagedRingBackend::new(
-        driver,
-        PreadBackend::new(Arc::new(NativePlatformIo)),
-        fd_provider.clone(),
-    );
+    let backend = ManagedRingBackend::try_new_with_slot(
+        Arc::new(ProcessSlot::new()),
+        || Ok(driver),
+        Arc::new(PreadBackend::new(Arc::new(NativePlatformIo))),
+        Arc::new(fd_provider.clone()),
+    )
+    .expect("construct ring");
 
     let err = backend
         .read_batch(OwnedReadBatch {
@@ -974,7 +973,7 @@ fn managed_ring_retirement_retains_reserved_slice_and_keeps_tail_budget_charged(
         "retired CachedFd must be invalidated from moka cache"
     );
 
-    // Dropping the backend drops RetiredRetention and releases the tracked reservation cleanly.
+    // The retired ring and its kernel-visible reservation remain parked after backend drop.
     drop(backend);
-    assert_eq!(accounted_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(accounted_bytes.load(Ordering::Acquire), len as u64);
 }

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, io::Write, sync::Arc, time::Duration};
 
-use soko_storage::{DerivedSource, StorageEngine, StorageError};
+use soko_storage::{BucketReadSnapshot, DerivedSource, StorageEngine, StorageError};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
@@ -121,17 +121,24 @@ async fn process_job(config: Arc<ServerConfig>, engine: Arc<StorageEngine>, job:
         return;
     };
 
-    // 1. Re-pin source object and check generation, size, and recursion guards.
+    // 1. Bind the source bucket metadata and object to the same snapshot.
     let engine_pin = Arc::clone(&engine);
     let bucket_pin = job.bucket.clone();
     let key_pin = job.key.clone();
-    let pinned = match tokio::task::spawn_blocking(move || {
-        engine_pin.get_pinned(&bucket_pin, &key_pin)
+    let (src_meta, pinned) = match tokio::task::spawn_blocking(move || {
+        match engine_pin.ensure_bucket_id(&bucket_pin) {
+            Ok(_) => engine_pin.get_pinned_with_bucket(&bucket_pin, &key_pin),
+            Err(StorageError::NoSuchBucket) => Ok(BucketReadSnapshot::MissingBucket),
+            Err(err) => Err(err),
+        }
     })
     .await
     {
-        Ok(Ok(Some(pinned))) => pinned,
-        Ok(Ok(None)) => return,
+        Ok(Ok(BucketReadSnapshot::Present {
+            bucket,
+            object: Some(pinned),
+        })) => (bucket, pinned),
+        Ok(Ok(_)) => return,
         Ok(Err(err)) => {
             tracing::warn!(?err, bucket = %job.bucket, key = %job.key, "derivative re-pin failed");
             return;
@@ -155,22 +162,19 @@ async fn process_job(config: Arc<ServerConfig>, engine: Arc<StorageEngine>, job:
         return;
     }
 
-    // 2. Resolve source bucket identity and check dedicated-bucket audience containment.
+    // 2. Resolve destination identity and check dedicated-bucket audience containment.
     let engine_meta = Arc::clone(&engine);
-    let src_bucket_name = job.bucket.clone();
     let dst_bucket_opt = derivatives.target_bucket.clone();
     let bucket_check = tokio::task::spawn_blocking(move || {
-        let src_meta = engine_meta.ensure_bucket_id(&src_bucket_name)?;
-        let dst_meta = match dst_bucket_opt {
-            Some(ref dst) => Some(engine_meta.head_bucket(dst)?),
-            None => None,
-        };
-        Ok::<_, StorageError>((src_meta, dst_meta))
+        dst_bucket_opt
+            .as_deref()
+            .map(|dst| engine_meta.ensure_bucket_id(dst))
+            .transpose()
     })
     .await;
 
-    let (src_meta, dst_meta) = match bucket_check {
-        Ok(Ok(pair)) => pair,
+    let dst_meta = match bucket_check {
+        Ok(Ok(meta)) => meta,
         Ok(Err(err)) => {
             tracing::warn!(?err, bucket = %job.bucket, "derivative bucket check failed");
             return;
@@ -183,6 +187,13 @@ async fn process_job(config: Arc<ServerConfig>, engine: Arc<StorageEngine>, job:
 
     if src_meta.bucket_id == [0; 16] {
         tracing::warn!(bucket = %job.bucket, "derivative source bucket has zero bucket_id");
+        return;
+    }
+    let expected_dst_bucket_id = dst_meta
+        .as_ref()
+        .map_or(src_meta.bucket_id, |meta| meta.bucket_id);
+    if expected_dst_bucket_id == [0; 16] {
+        tracing::warn!(bucket = %job.bucket, "derivative destination bucket has zero bucket_id");
         return;
     }
     if let (Some(dst_bucket), Some(dst_meta)) =
@@ -308,7 +319,15 @@ async fn process_job(config: Arc<ServerConfig>, engine: Arc<StorageEngine>, job:
             src_key: job.key.clone(),
             src_generation: job.generation,
         };
-        publish_artifact(&engine, dst_bucket, dst_key, artifact, derived).await;
+        publish_artifact(
+            &engine,
+            dst_bucket,
+            dst_key,
+            artifact,
+            derived,
+            expected_dst_bucket_id,
+        )
+        .await;
     }
 }
 
@@ -318,22 +337,36 @@ async fn publish_artifact(
     dst_key: String,
     artifact: GeneratedArtifact,
     derived: DerivedSource,
+    expected_dst_bucket_id: [u8; 16],
 ) {
     let packed_threshold = engine.packed_threshold_bytes();
     let len = artifact.bytes.len() as u64;
     let engine_pub = Arc::clone(engine);
 
     let result = if packed_threshold > 0 && len < packed_threshold {
+        let write_permit = match engine
+            .write_maintenance_pool()
+            .acquire_batch(1, engine.fd_wait_timeout())
+            .await
+        {
+            Ok(permit) => permit,
+            Err(err) => {
+                tracing::warn!(?err, bucket = %dst_bucket, key = %dst_key, "derivative publish permit unavailable");
+                return;
+            }
+        };
         let dst_bucket_ref = dst_bucket.clone();
         let dst_key_ref = dst_key.clone();
         tokio::task::spawn_blocking(move || {
-            engine_pub.put_packed(
+            let _permit = write_permit;
+            engine_pub.put_packed_for_destination_instance(
                 &dst_bucket_ref,
                 &dst_key_ref,
                 &artifact.bytes,
                 artifact.content_type,
                 BTreeMap::new(),
-                Some(derived),
+                derived,
+                expected_dst_bucket_id,
                 |_| Ok(()),
             )
         })
@@ -357,13 +390,14 @@ async fn publish_artifact(
                 engine_pub.begin_blob_write_with_permit(Some(len), Some(write_permit))?;
             writer.write_all(&artifact.bytes)?;
             let staged = writer.finish()?;
-            engine_pub.publish_blob_with_derived(
+            engine_pub.publish_blob_for_destination_instance(
                 &dst_bucket_ref,
                 &dst_key_ref,
                 staged,
                 artifact.content_type,
                 BTreeMap::new(),
-                Some(derived),
+                derived,
+                expected_dst_bucket_id,
                 |_| Ok(()),
             )
         })

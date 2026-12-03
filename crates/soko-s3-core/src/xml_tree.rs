@@ -1,7 +1,8 @@
 //! Internal XML decoding for S3 response shapes.
 use crate::types::{CoreError, is_valid_xml_1_0_char};
-use quick_xml::{Reader, events::Event};
+use quick_xml::{Reader, XmlVersion, events::Event};
 const MAX_XML_DEPTH: usize = 64;
+const MAX_XML_NODES: usize = 65_536;
 #[derive(Debug)]
 pub(crate) struct Node {
     pub name: String,
@@ -13,7 +14,17 @@ impl Node {
         self.children.iter().find(|v| v.name == name)
     }
     pub fn value(&self, name: &str) -> Result<String, CoreError> {
-        self.child(name).map(|v| v.text.clone()).ok_or_else(invalid)
+        self.optional_value(name)?.ok_or_else(invalid)
+    }
+    pub fn optional_value(&self, name: &str) -> Result<Option<String>, CoreError> {
+        let mut nodes = self.values(name);
+        let Some(node) = nodes.next() else {
+            return Ok(None);
+        };
+        if !node.children.is_empty() || nodes.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(Some(node.text.clone()))
     }
     pub fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Self> + 'a {
         self.children.iter().filter(move |v| v.name == name)
@@ -30,6 +41,7 @@ pub(crate) fn parse(input: &str) -> Result<Node, CoreError> {
     let mut stack = Vec::<Node>::new();
     let mut root = None;
     let mut first_event = true;
+    let mut nodes = 0usize;
     loop {
         let event = reader.read_event().map_err(|_| invalid())?;
         if matches!(event, Event::Decl(_)) && !first_event {
@@ -38,7 +50,8 @@ pub(crate) fn parse(input: &str) -> Result<Node, CoreError> {
         first_event = false;
         match event {
             Event::Start(element) => {
-                if stack.len() >= MAX_XML_DEPTH {
+                nodes += 1;
+                if nodes > MAX_XML_NODES || stack.len() >= MAX_XML_DEPTH {
                     return Err(invalid());
                 }
                 validate_attributes(&element)?;
@@ -51,7 +64,8 @@ pub(crate) fn parse(input: &str) -> Result<Node, CoreError> {
                 });
             }
             Event::Empty(element) => {
-                if stack.len() >= MAX_XML_DEPTH {
+                nodes += 1;
+                if nodes > MAX_XML_NODES || stack.len() >= MAX_XML_DEPTH {
                     return Err(invalid());
                 }
                 validate_attributes(&element)?;
@@ -83,7 +97,10 @@ pub(crate) fn parse(input: &str) -> Result<Node, CoreError> {
                 let decoded = text.decode().map_err(|_| invalid())?;
                 if let Some(node) = stack.last_mut() {
                     node.text.push_str(&decoded);
-                } else if !decoded.trim().is_empty() {
+                } else if !decoded
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
                     return Err(invalid());
                 }
             }
@@ -126,7 +143,9 @@ pub(crate) fn parse(input: &str) -> Result<Node, CoreError> {
 fn validate_attributes(element: &quick_xml::events::BytesStart<'_>) -> Result<(), CoreError> {
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|_| invalid())?;
-        let value = attribute.unescape_value().map_err(|_| invalid())?;
+        let value = attribute
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(|_| invalid())?;
         if !value.chars().all(is_valid_xml_1_0_char) {
             return Err(invalid());
         }

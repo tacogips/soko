@@ -3,7 +3,12 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use http::{Method, StatusCode};
@@ -149,6 +154,18 @@ pub fn try_parse_eligible_request(buf: &[u8], max_header_bytes: usize) -> RawPar
         }
         headers.push((name.as_str().to_owned(), value.to_owned()));
     }
+    let hosts: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .collect();
+    if hosts.len() > 1
+        || (version == "HTTP/1.1" && hosts.is_empty())
+        || hosts
+            .first()
+            .is_some_and(|(_, value)| soko_s3_core::auth::parse_valid_host_header(value).is_err())
+    {
+        return RawParseOutcome::HandoffToHyper;
+    }
     RawParseOutcome::Eligible {
         head: HttpRequestHead {
             method,
@@ -179,7 +196,10 @@ pub fn format_http1_headers(
         status.canonical_reason().unwrap_or("")
     );
     for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("connection") {
+        if !name.eq_ignore_ascii_case("connection")
+            && !name.contains(['\r', '\n'])
+            && !value.contains(['\r', '\n'])
+        {
             result.push_str(name);
             result.push_str(": ");
             result.push_str(value);
@@ -194,15 +214,56 @@ pub fn format_http1_headers(
     result.into_bytes()
 }
 
-fn wait_writable(fd: RawFd) -> io::Result<()> {
+/// Cancellation and idle timeout for blocking socket writes.
+#[derive(Clone)]
+pub struct SendControl {
+    cancelled: Arc<AtomicBool>,
+    idle_timeout: Duration,
+}
+
+impl SendControl {
+    /// Creates transfer controls, including an injectable idle timeout.
+    pub fn new(cancelled: Arc<AtomicBool>, idle_timeout: Duration) -> Self {
+        Self {
+            cancelled,
+            idle_timeout,
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "server shutdown",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Default for SendControl {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicBool::new(false)), Duration::from_secs(30))
+    }
+}
+
+fn wait_writable(fd: RawFd, control: &SendControl) -> io::Result<()> {
     let mut pollfd = libc::pollfd {
         fd,
         events: libc::POLLOUT,
         revents: 0,
     };
+    let started = Instant::now();
     loop {
+        control.check()?;
+        if started.elapsed() >= control.idle_timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "socket write timed out",
+            ));
+        }
         // SAFETY: pollfd points to one initialized pollfd and remains valid during the call.
-        let result = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        let result = unsafe { libc::poll(&mut pollfd, 1, 100) };
         if result > 0 {
             return Ok(());
         }
@@ -215,8 +276,9 @@ fn wait_writable(fd: RawFd) -> io::Result<()> {
     }
 }
 
-fn write_all(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+fn write_all(fd: RawFd, mut data: &[u8], control: &SendControl) -> io::Result<()> {
     while !data.is_empty() {
+        control.check()?;
         // SAFETY: data is a valid readable buffer and fd is borrowed for this call.
         let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
         if n > 0 {
@@ -232,7 +294,7 @@ fn write_all(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
         let err = io::Error::last_os_error();
         match err.kind() {
             io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => wait_writable(fd)?,
+            io::ErrorKind::WouldBlock => wait_writable(fd, control)?,
             _ => return Err(err),
         }
     }
@@ -245,8 +307,18 @@ pub fn write_all_raw_response(
     header_bytes: &[u8],
     body_bytes: &[u8],
 ) -> SendOutcome {
-    match write_all(sock_fd.as_raw_fd(), header_bytes)
-        .and_then(|()| write_all(sock_fd.as_raw_fd(), body_bytes))
+    write_all_raw_response_with_control(sock_fd, header_bytes, body_bytes, &SendControl::default())
+}
+
+/// Write a raw response using injectable shutdown and timeout controls.
+pub fn write_all_raw_response_with_control(
+    sock_fd: BorrowedFd<'_>,
+    header_bytes: &[u8],
+    body_bytes: &[u8],
+    control: &SendControl,
+) -> SendOutcome {
+    match write_all(sock_fd.as_raw_fd(), header_bytes, control)
+        .and_then(|()| write_all(sock_fd.as_raw_fd(), body_bytes, control))
     {
         Ok(()) => SendOutcome::Complete,
         Err(err) => SendOutcome::FatalClose(err),
@@ -304,8 +376,27 @@ pub fn sendfile_response_blocking(
     file_offset: u64,
     file_len: u64,
 ) -> SendOutcome {
+    sendfile_response_with_control(
+        sock_fd,
+        header_bytes,
+        file_fd,
+        file_offset,
+        file_len,
+        &SendControl::default(),
+    )
+}
+
+/// Send a file slice using injectable shutdown and timeout controls.
+pub fn sendfile_response_with_control(
+    sock_fd: BorrowedFd<'_>,
+    header_bytes: &[u8],
+    file_fd: BorrowedFd<'_>,
+    file_offset: u64,
+    file_len: u64,
+    control: &SendControl,
+) -> SendOutcome {
     if file_len == 0 {
-        return write_all_raw_response(sock_fd, header_bytes, &[]);
+        return write_all_raw_response_with_control(sock_fd, header_bytes, &[], control);
     }
     match sendfile_inner(
         sock_fd.as_raw_fd(),
@@ -313,6 +404,7 @@ pub fn sendfile_response_blocking(
         file_fd.as_raw_fd(),
         file_offset,
         file_len,
+        control,
     ) {
         Ok(()) => SendOutcome::Complete,
         Err(err) => SendOutcome::FatalClose(err),
@@ -326,6 +418,7 @@ fn sendfile_inner(
     file: RawFd,
     offset: u64,
     mut remaining: u64,
+    control: &SendControl,
 ) -> io::Result<()> {
     let mut offset = libc::off_t::try_from(offset)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset out of range"))?;
@@ -340,8 +433,9 @@ fn sendfile_inner(
         ));
     }
     let _guard = CorkGuard::new(sock);
-    write_all(sock, headers)?;
+    write_all(sock, headers, control)?;
     while remaining > 0 {
+        control.check()?;
         let chunk = remaining.min(16 * 1024 * 1024);
         #[cfg(target_os = "linux")]
         {
@@ -360,7 +454,7 @@ fn sendfile_inner(
             let err = io::Error::last_os_error();
             match err.kind() {
                 io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => wait_writable(sock)?,
+                io::ErrorKind::WouldBlock => wait_writable(sock, control)?,
                 _ => return Err(err),
             }
         }
@@ -397,7 +491,7 @@ fn sendfile_inner(
                 return Ok(());
             }
             match err {
-                Some(e) if e.kind() == io::ErrorKind::WouldBlock => wait_writable(sock)?,
+                Some(e) if e.kind() == io::ErrorKind::WouldBlock => wait_writable(sock, control)?,
                 Some(_) => continue,
                 None if sent as u64 != chunk => {
                     return Err(io::Error::new(
@@ -419,6 +513,7 @@ fn sendfile_inner(
     _file: RawFd,
     _offset: u64,
     _remaining: u64,
+    _control: &SendControl,
 ) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

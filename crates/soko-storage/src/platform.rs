@@ -110,7 +110,11 @@ pub trait PlatformIo: Send + Sync {
     }
     fn pwrite_all(&self, fd: BorrowedFd<'_>, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
         while !buf.is_empty() {
-            let n = rustix::io::pwrite(fd, buf, offset)?;
+            let n = match rustix::io::pwrite(fd, buf, offset) {
+                Ok(n) => n,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            };
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -314,7 +318,11 @@ impl PlatformIo for NativePlatformIo {
                         return Ok(());
                     }
                     if n < 0 {
-                        return Err(io::Error::last_os_error());
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
                     }
                 }
             })();
@@ -337,7 +345,9 @@ impl PlatformIo for NativePlatformIo {
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::AsFd;
-            mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1)?;
+            if let Err(error) = mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1) {
+                tracing::trace!(%error, "F_NOCACHE hint ignored");
+            }
         }
         Ok(fd)
     }
@@ -446,7 +456,9 @@ impl PlatformIo for NativePlatformIo {
         #[cfg(target_os = "macos")]
         if cold_write {
             use std::os::fd::AsFd;
-            mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1)?;
+            if let Err(error) = mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1) {
+                tracing::trace!(%error, "F_NOCACHE hint ignored");
+            }
         }
         #[cfg(target_os = "linux")]
         let _ = cold_write;
@@ -521,8 +533,8 @@ impl PlatformIo for NativePlatformIo {
             Mode::RUSR | Mode::WUSR,
         )?;
         #[cfg(target_os = "macos")]
-        if cold_write {
-            mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1)?;
+        if cold_write && let Err(error) = mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1) {
+            tracing::trace!(%error, "F_NOCACHE hint ignored");
         }
         #[cfg(target_os = "linux")]
         let _ = (cold_write, fd.as_fd());
@@ -543,7 +555,10 @@ impl PlatformIo for NativePlatformIo {
     fn post_sync_cold_hint(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            rustix::fs::fadvise(fd, 0, None, rustix::fs::Advice::DontNeed).map_err(Into::into)
+            if let Err(error) = rustix::fs::fadvise(fd, 0, None, rustix::fs::Advice::DontNeed) {
+                tracing::trace!(%error, "POSIX_FADV_DONTNEED hint ignored");
+            }
+            Ok(())
         }
         #[cfg(target_os = "macos")]
         {
@@ -558,17 +573,59 @@ impl PlatformIo for NativePlatformIo {
         len: u64,
     ) -> io::Result<u64> {
         let mut offset = 0_u64;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            while offset < len {
+                let mut src_offset = libc::off_t::try_from(offset)
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                let count = (len - offset).min(1024 * 1024) as usize;
+                // SAFETY: both descriptors are borrowed and src_offset is valid for the call.
+                let copied = unsafe {
+                    libc::copy_file_range(
+                        src.as_raw_fd(),
+                        &mut src_offset,
+                        dst.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        count,
+                        0,
+                    )
+                };
+                if copied == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                if copied < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if unsupported(&error) {
+                        break;
+                    }
+                    return Err(error);
+                }
+                offset += copied as u64;
+            }
+        }
         let mut buffer = [0_u8; 65_536];
         while offset < len {
             let want = usize::try_from((len - offset).min(buffer.len() as u64))
                 .map_err(io::Error::other)?;
-            let read = self.pread(src, &mut buffer[..want], offset)?;
+            let read = match self.pread(src, &mut buffer[..want], offset) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if read == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
             let mut written = 0;
             while written < read {
-                let count = rustix::io::write(dst, &buffer[written..read])?;
+                let count = match rustix::io::write(dst, &buffer[written..read]) {
+                    Ok(count) => count,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 if count == 0 {
                     return Err(io::Error::from(io::ErrorKind::WriteZero));
                 }

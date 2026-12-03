@@ -32,7 +32,7 @@ pub fn detect_media_kind(content_type: &str, key: &str) -> Option<DerivativeMedi
     match ct.as_str() {
         "image/jpeg" | "image/png" | "image/webp" => Some(DerivativeMediaKind::Image),
         "application/pdf" => Some(DerivativeMediaKind::Pdf),
-        "application/octet-stream" => match key.rsplit('.').next()?.to_ascii_lowercase().as_str() {
+        "application/octet-stream" => match key.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "jpg" | "jpeg" | "png" | "webp" => Some(DerivativeMediaKind::Image),
             "pdf" => Some(DerivativeMediaKind::Pdf),
             _ => None,
@@ -214,6 +214,14 @@ pub fn linearize_pdf(
             return Err(LinearizeOutcome::Failed(format!(
                 "qpdf exited with {status}"
             )));
+        }
+        let output_size = std::fs::metadata(&output)
+            .map_err(|e| LinearizeOutcome::Failed(e.to_string()))?
+            .len();
+        if output_size > max_source_bytes.saturating_mul(2) {
+            return Err(LinearizeOutcome::Failed(
+                "qpdf output exceeds size limit".into(),
+            ));
         }
         let bytes = std::fs::read(output).map_err(|e| LinearizeOutcome::Failed(e.to_string()))?;
         if bytes.is_empty() {

@@ -12,12 +12,14 @@ pub type ResponseBody = BoxBody<Bytes, std::io::Error>;
 /// Builds an S3 error response, ensuring HEAD never sends a body.
 #[must_use]
 pub fn error_response(method: &Method, err: &S3Error, req_id: &str) -> Response<ResponseBody> {
+    let mut error = err.clone();
+    error.request_id = Some(req_id.to_owned());
     let body = if *method == Method::HEAD {
         Empty::<Bytes>::new()
             .map_err(|never| match never {})
             .boxed()
     } else {
-        Full::new(Bytes::from(encode_error_xml(err)))
+        Full::new(Bytes::from(encode_error_xml(&error)))
             .map_err(|never| match never {})
             .boxed()
     };

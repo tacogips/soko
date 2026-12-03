@@ -10,11 +10,13 @@ use std::{
 
 use bytes::BytesMut;
 
+pub use crate::read_backend_slot::ProcessSlot;
 use crate::{
     config::{ActiveReadBackend, IoEngineMode, StorageError},
-    fd::{BufferLease, CachedFd, FdProvider, PinnedDirs},
+    fd::{BufferLease, BufferPoolReplenishToken, CachedFd, FdProvider, PinnedDirs},
     lease::{FileKey, PinnedObject},
     platform::PlatformIo,
+    read_backend_slot::{self, PROCESS_IO_URING_STATE, ProcessIoUringLease},
     tail_cache::ReservedSlice,
 };
 
@@ -22,7 +24,6 @@ const GEN_MASK: u64 = (1u64 << 48) - 1;
 const PROBE_BYTE: u8 = 0xA5;
 
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
-static RETIRED_PROBE_SINK: Mutex<Vec<Box<dyn Send + 'static>>> = Mutex::new(Vec::new());
 
 pub enum OwnedReadBuf {
     Vec(Vec<u8>),
@@ -163,9 +164,12 @@ pub trait RingDriver: Send + 'static {
     fn cq_is_empty(&mut self) -> bool;
 }
 
-#[expect(
-    dead_code,
-    reason = "retained solely to keep unsettled kernel-visible allocations alive"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained solely to keep unsettled kernel-visible allocations alive"
+    )
 )]
 enum RetiredBuf {
     Vec(Vec<u8>),
@@ -173,11 +177,15 @@ enum RetiredBuf {
     DetachedLease(BytesMut),
 }
 
-fn retire_buf(buf: OwnedReadBuf) -> RetiredBuf {
+fn retire_buf(buf: OwnedReadBuf, tokens: &mut Vec<BufferPoolReplenishToken>) -> RetiredBuf {
     match buf {
         OwnedReadBuf::Vec(vec) => RetiredBuf::Vec(vec),
         OwnedReadBuf::ReservedSlice(slice) => RetiredBuf::ReservedSlice(slice),
-        OwnedReadBuf::BufferLease(lease) => RetiredBuf::DetachedLease(lease.detach_and_replenish()),
+        OwnedReadBuf::BufferLease(lease) => {
+            let (buffer, token) = lease.detach_without_replenish();
+            tokens.push(token);
+            RetiredBuf::DetachedLease(buffer)
+        }
     }
 }
 
@@ -192,15 +200,44 @@ struct RetiredRetention<R> {
     _location_pin: Option<Arc<PinnedObject>>,
 }
 
+#[cfg(test)]
+pub(crate) fn audit_retention<R: RingDriver>(
+    pointers: [usize; 3],
+    raw_fd: RawFd,
+    pin: usize,
+) -> bool {
+    read_backend_slot::inspect_parked::<RetiredRetention<R>>(|retained| {
+        let mut found = [false; 3];
+        for buf in &retained._bufs {
+            match buf {
+                RetiredBuf::Vec(value) => found[0] |= value.as_ptr() as usize == pointers[0],
+                RetiredBuf::DetachedLease(value) => {
+                    found[1] |= value.as_ptr() as usize == pointers[1]
+                }
+                RetiredBuf::ReservedSlice(value) => {
+                    found[2] |= value.as_slice().as_ptr() as usize == pointers[2]
+                }
+            }
+        }
+        found.into_iter().all(|value| value)
+            && retained._fd.as_raw_fd() == raw_fd
+            && retained
+                ._location_pin
+                .as_ref()
+                .is_some_and(|value| Arc::as_ptr(value) as usize == pin)
+    })
+}
+
 enum RingState<R> {
     Active(R),
-    Retired(RetiredRetention<R>),
+    Retired,
     Transitioning,
 }
 
 struct RingSlot<R> {
     generation: u64,
     state: RingState<R>,
+    lease: ProcessIoUringLease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +261,45 @@ enum RingExecOutcome {
     Retire { err: io::Error, untrustworthy: bool },
 }
 
+struct BatchGuard<'a, R: RingDriver> {
+    backend: &'a ManagedRingBackend<R>,
+    ring: &'a mut RingSlot<R>,
+    slots: Option<Vec<ReadSlot>>,
+    fd: Option<OwnedReadFd>,
+    location_pin: Option<Arc<PinnedObject>>,
+    armed: bool,
+}
+
+impl<R: RingDriver> BatchGuard<'_, R> {
+    fn retire(&mut self, untrustworthy: bool, err: &io::Error) {
+        let Some(slots) = self.slots.take() else {
+            return;
+        };
+        let Some(fd) = self.fd.take() else { return };
+        let key = self.backend.retire_ring(
+            self.ring,
+            slots,
+            fd,
+            self.location_pin.take(),
+            untrustworthy,
+            err,
+        );
+        self.armed = false;
+        if let Some(key) = key {
+            self.backend.fd_provider.invalidate(&key);
+            self.backend.fd_provider.replenish_retired_read_permit();
+        }
+    }
+}
+
+impl<R: RingDriver> Drop for BatchGuard<'_, R> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.retire(true, &io::Error::other("io_uring batch unwound"));
+        }
+    }
+}
+
 #[inline]
 fn encode_user_data(generation: u64, slot_index: usize) -> u64 {
     ((generation & GEN_MASK) << 16) | (slot_index as u64 & 0xFFFF)
@@ -238,22 +314,50 @@ fn decode_user_data(user_data: u64) -> (u64, usize) {
 pub struct ManagedRingBackend<R: RingDriver> {
     slot: Mutex<RingSlot<R>>,
     retired: AtomicBool,
-    fallback: PreadBackend,
-    fd_provider: FdProvider,
+    fallback: Arc<PreadBackend>,
+    fd_provider: Arc<FdProvider>,
 }
 
 impl<R: RingDriver> ManagedRingBackend<R> {
-    #[must_use]
-    pub fn new(ring: R, fallback: PreadBackend, fd_provider: FdProvider) -> Self {
-        Self {
+    pub fn try_new<F>(
+        create_driver: F,
+        fallback: Arc<PreadBackend>,
+        fd_provider: Arc<FdProvider>,
+    ) -> Result<Self, StorageError>
+    where
+        F: FnOnce() -> io::Result<R>,
+    {
+        Self::try_new_with_slot(
+            Arc::clone(&PROCESS_IO_URING_STATE),
+            create_driver,
+            fallback,
+            fd_provider,
+        )
+    }
+
+    pub fn try_new_with_slot<F>(
+        slot: Arc<ProcessSlot>,
+        create_driver: F,
+        fallback: Arc<PreadBackend>,
+        fd_provider: Arc<FdProvider>,
+    ) -> Result<Self, StorageError>
+    where
+        F: FnOnce() -> io::Result<R>,
+    {
+        let lease = slot.acquire().ok_or_else(|| {
+            StorageError::UnsupportedIoEngine("io_uring process slot unavailable".into())
+        })?;
+        let ring = create_driver().map_err(StorageError::Io)?;
+        Ok(Self {
             slot: Mutex::new(RingSlot {
                 generation: 0,
                 state: RingState::Active(ring),
+                lease,
             }),
             retired: AtomicBool::new(false),
             fallback,
             fd_provider,
-        }
+        })
     }
 
     #[must_use]
@@ -273,8 +377,8 @@ impl<R: RingDriver> ManagedRingBackend<R> {
         let prev = std::mem::replace(&mut guard.state, RingState::Transitioning);
         let ring = match prev {
             RingState::Active(ring) => ring,
-            RingState::Retired(retention) => {
-                guard.state = RingState::Retired(retention);
+            RingState::Retired => {
+                guard.state = RingState::Retired;
                 return None;
             }
             RingState::Transitioning => {
@@ -282,11 +386,11 @@ impl<R: RingDriver> ManagedRingBackend<R> {
             }
         };
 
+        guard.lease.retire();
         let mut retired_bufs = Vec::new();
+        let mut tokens = Vec::new();
         for slot in slots {
-            if untrustworthy || matches!(slot.state, SlotState::Queued | SlotState::InFlight) {
-                retired_bufs.push(retire_buf(slot.buf));
-            }
+            retired_bufs.push(retire_buf(slot.buf, &mut tokens));
         }
 
         let cached_key = match &fd {
@@ -294,13 +398,17 @@ impl<R: RingDriver> ManagedRingBackend<R> {
             OwnedReadFd::Probe(_) => None,
         };
 
-        guard.state = RingState::Retired(RetiredRetention {
+        guard.state = RingState::Retired;
+        read_backend_slot::park(RetiredRetention {
             _ring: ring,
             _bufs: retired_bufs,
             _fd: fd,
             _location_pin: location_pin,
         });
         self.retired.store(true, Ordering::Release);
+        for token in tokens {
+            token.replenish();
+        }
         tracing::error!(
             %err,
             untrustworthy,
@@ -365,8 +473,11 @@ fn execute_on_ring<R: RingDriver>(
         let has_pending =
             first_error.is_none() && slots.iter().any(|slot| slot.state == SlotState::Pending);
         if !has_pending && queued_fifo.is_empty() && in_flight_count == 0 {
-            if !ring.cq_is_empty() {
-                return retire_msg("io_uring unexpected stray CQE after batch completion", true);
+            if ring.sq_len() != 0 || !ring.cq_is_empty() {
+                return retire_msg(
+                    "io_uring unexpected queue entries after batch completion",
+                    true,
+                );
             }
             return match first_error {
                 Some(err) => RingExecOutcome::SettledError(err),
@@ -399,10 +510,8 @@ fn execute_on_ring<R: RingDriver>(
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => {
                     if !queued_fifo.is_empty() || in_flight_count > 0 || !ring.cq_is_empty() {
-                        return RingExecOutcome::Retire {
-                            err,
-                            untrustworthy: false,
-                        };
+                        let untrustworthy = queued_fifo.is_empty() && in_flight_count == 0;
+                        return RingExecOutcome::Retire { err, untrustworthy };
                     }
                     return RingExecOutcome::SettledError(StorageError::Io(err));
                 }
@@ -506,7 +615,9 @@ impl<R: RingDriver> ReadBackend for ManagedRingBackend<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if matches!(guard.state, RingState::Retired(_)) {
+        if matches!(guard.state, RingState::Retired)
+            || matches!(&guard.state, RingState::Active(ring) if slots.len() > ring.sq_capacity())
+        {
             drop(guard);
             let fallback_batch = OwnedReadBatch {
                 fd: batch.fd,
@@ -525,36 +636,43 @@ impl<R: RingDriver> ReadBackend for ManagedRingBackend<R> {
         guard.generation = guard.generation.wrapping_add(1);
         let batch_gen = guard.generation & GEN_MASK;
 
-        let outcome = match &mut guard.state {
-            RingState::Active(ring) => execute_on_ring(ring, raw_fd, batch_gen, &mut slots),
-            RingState::Retired(_) | RingState::Transitioning => {
-                unreachable!("checked ring is Active before execution");
+        let mut batch_guard = BatchGuard {
+            backend: self,
+            ring: &mut guard,
+            slots: Some(slots),
+            fd: Some(batch.fd),
+            location_pin: batch.location_pin,
+            armed: true,
+        };
+        let outcome = match &mut batch_guard.ring.state {
+            RingState::Active(ring) => execute_on_ring(
+                ring,
+                raw_fd,
+                batch_gen,
+                batch_guard.slots.as_mut().expect("armed batch owns slots"),
+            ),
+            RingState::Retired | RingState::Transitioning => {
+                unreachable!("checked ring is Active before execution")
             }
         };
 
         match outcome {
             RingExecOutcome::Completed => {
-                drop(guard);
-                Ok(slots.into_iter().map(|slot| slot.buf).collect())
+                batch_guard.armed = false;
+                Ok(batch_guard
+                    .slots
+                    .take()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|slot| slot.buf)
+                    .collect())
             }
             RingExecOutcome::SettledError(err) => {
-                drop(guard);
+                batch_guard.armed = false;
                 Err(err)
             }
             RingExecOutcome::Retire { err, untrustworthy } => {
-                let cached_key = self.retire_ring(
-                    &mut guard,
-                    slots,
-                    batch.fd,
-                    batch.location_pin,
-                    untrustworthy,
-                    &err,
-                );
-                drop(guard);
-                if let Some(file_key) = cached_key {
-                    self.fd_provider.invalidate(&file_key);
-                    self.fd_provider.replenish_retired_read_permit();
-                }
+                batch_guard.retire(untrustworthy, &err);
                 Err(StorageError::Io(err))
             }
         }
@@ -578,20 +696,10 @@ fn create_probe_fd(io: &dyn PlatformIo, dirs: &PinnedDirs) -> io::Result<OwnedFd
     read_res
 }
 
-fn park_retired_probe_retention<T: Send + 'static>(retired: T) {
-    let mut sink = RETIRED_PROBE_SINK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    sink.push(Box::new(retired));
-}
-
 #[doc(hidden)]
 #[must_use]
 pub fn retired_probe_retention_count() -> usize {
-    RETIRED_PROBE_SINK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
+    read_backend_slot::parked_count()
 }
 
 fn fallback_or_unsupported(
@@ -621,12 +729,40 @@ where
     R: RingDriver,
     F: FnOnce() -> io::Result<R>,
 {
+    probe_and_select_backend_with_slot(
+        mode,
+        io,
+        dirs,
+        fd_provider,
+        create_driver,
+        Arc::clone(&PROCESS_IO_URING_STATE),
+    )
+}
+
+#[doc(hidden)]
+pub fn probe_and_select_backend_with_slot<R, F>(
+    mode: IoEngineMode,
+    io: Arc<dyn PlatformIo>,
+    dirs: &PinnedDirs,
+    fd_provider: FdProvider,
+    create_driver: F,
+    slot: Arc<ProcessSlot>,
+) -> Result<Arc<dyn ReadBackend>, StorageError>
+where
+    R: RingDriver,
+    F: FnOnce() -> io::Result<R>,
+{
     if mode == IoEngineMode::Pread {
         return Ok(Arc::new(PreadBackend::new(io)));
     }
 
-    let driver = match create_driver() {
-        Ok(driver) => driver,
+    let backend = match ManagedRingBackend::try_new_with_slot(
+        slot,
+        create_driver,
+        Arc::new(PreadBackend::new(Arc::clone(&io))),
+        Arc::new(fd_provider),
+    ) {
+        Ok(backend) => backend,
         Err(err) => {
             return fallback_or_unsupported(
                 mode,
@@ -639,7 +775,7 @@ where
     let probe_fd = match create_probe_fd(io.as_ref(), dirs) {
         Ok(fd) => fd,
         Err(err) => {
-            drop(driver);
+            drop(backend);
             return fallback_or_unsupported(
                 mode,
                 io,
@@ -648,7 +784,6 @@ where
         }
     };
 
-    let backend = ManagedRingBackend::new(driver, PreadBackend::new(Arc::clone(&io)), fd_provider);
     let probe_batch = OwnedReadBatch {
         fd: OwnedReadFd::Probe(probe_fd),
         location_pin: None,
@@ -673,7 +808,7 @@ where
                 Ok(Arc::new(backend))
             }
             IoEngineMode::IoUring => {
-                park_retired_probe_retention(backend);
+                drop(backend);
                 Err(StorageError::UnsupportedIoEngine(
                     "io_uring startup probe retired ring before settlement".into(),
                 ))

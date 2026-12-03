@@ -4,6 +4,8 @@ pub mod config;
 mod ops_bucket;
 mod ops_multipart;
 mod ops_object;
+mod ops_object_read;
+mod ops_object_write;
 pub mod payload;
 pub mod response;
 pub mod server;

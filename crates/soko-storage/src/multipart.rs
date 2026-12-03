@@ -12,14 +12,40 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+struct UploadLock<'a> {
+    engine: &'a StorageEngine,
+    id: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl std::ops::Deref for UploadLock<'_> {
+    type Target = Mutex<()>;
+    fn deref(&self) -> &Self::Target {
+        &self.lock
+    }
+}
+
+impl Drop for UploadLock<'_> {
+    fn drop(&mut self) {
+        self.engine.upload_locks.remove_if(&self.id, |_, value| {
+            Arc::ptr_eq(value, &self.lock) && Arc::strong_count(value) == 2
+        });
+    }
+}
+
 impl StorageEngine {
-    fn upload_lock(&self, id: &str) -> Arc<Mutex<()>> {
-        Arc::clone(
+    fn upload_lock(&self, id: &str) -> UploadLock<'_> {
+        let lock = Arc::clone(
             self.upload_locks
                 .entry(id.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .value(),
-        )
+        );
+        UploadLock {
+            engine: self,
+            id: id.to_owned(),
+            lock,
+        }
     }
     fn load_upload(
         &self,
@@ -241,6 +267,7 @@ impl StorageEngine {
                     if let Some(old) = old
                         && (old.generation != current.generation
                             || old.location != current.location)
+                        && matches!(old.location, meta::ObjectLocation::Blob { .. })
                     {
                         self.leases.mark_pending((&old.location).into());
                     }
@@ -260,6 +287,7 @@ impl StorageEngine {
         }
         let mut previous = 0;
         let mut md5 = Md5::new();
+        let mut total_size = 0_u64;
         for (index, input) in parts.iter().enumerate() {
             if input.part_number <= previous || input.part_number > 10_000 {
                 return Err(StorageError::InvalidPartOrder);
@@ -274,6 +302,9 @@ impl StorageEngine {
             if index + 1 < parts.len() && part.size < 5_242_880 {
                 return Err(StorageError::EntityTooSmall);
             }
+            total_size = total_size
+                .checked_add(part.size)
+                .ok_or_else(|| StorageError::Metadata("multipart size overflow".into()))?;
             md5.update(part.raw_md5);
             previous = input.part_number;
         }
@@ -283,18 +314,14 @@ impl StorageEngine {
         let mut assembled_id = None;
         let mut commit_attempted = false;
         let attempt = (|| -> Result<meta::ObjectMeta, StorageError> {
-            let mut writer = self.begin_blob_write_with_permit(None, None)?;
+            let mut writer = self.begin_blob_write_with_permit(Some(total_size), None)?;
             for input in parts {
                 let part = upload
                     .parts
                     .get(&input.part_number)
                     .ok_or(StorageError::InvalidPart)?;
                 let fd = self.io.openat_read(self.dirs.tmp.as_fd(), &part.tmp_name)?;
-                let mut file = std::fs::File::from(fd);
-                let copied = std::io::copy(&mut file, &mut writer)?;
-                if copied != part.size {
-                    return Err(StorageError::CorruptedObject);
-                }
+                writer.append_part(fd.as_fd(), part.size)?;
             }
             let staged = writer.finish()?;
             assembled_id = Some(staged.blob_id);
@@ -364,7 +391,9 @@ impl StorageEngine {
                 (bucket.to_owned(), key.to_owned()),
                 Arc::new(object.clone()),
             );
-            if let Some(old) = old {
+            if let Some(old) = old
+                && matches!(old.location, meta::ObjectLocation::Blob { .. })
+            {
                 self.leases.mark_pending((&old.location).into());
             }
             assembled_id = None;
@@ -418,6 +447,7 @@ impl StorageEngine {
                 (bucket.to_owned(), key.to_owned()),
                 Arc::new(object.clone()),
             ) && old.generation != object.generation
+                && matches!(old.location, meta::ObjectLocation::Blob { .. })
             {
                 self.leases.mark_pending((&old.location).into());
             }
@@ -439,5 +469,102 @@ impl StorageEngine {
             }
         }
         Err(original)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::{StorageConfig, config::MultipartPartInput, lease::FileKey};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn reconcile_same_generation_relocation_preserves_unrelated_index_and_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();
+        engine.create_bucket("bucket", false).unwrap();
+        for key in ["changed", "untouched"] {
+            engine
+                .put_packed(
+                    "bucket",
+                    key,
+                    b"data",
+                    String::new(),
+                    BTreeMap::new(),
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        let key = ("bucket".to_owned(), "changed".to_owned());
+        let other = ("bucket".to_owned(), "untouched".to_owned());
+        let old = Arc::clone(engine.index.get(&key).unwrap().value());
+        let unchanged = Arc::clone(engine.index.get(&other).unwrap().value());
+        let segment = FileKey::from(&old.location);
+        let mut relocated = (*old).clone();
+        relocated.location = unchanged.location.clone();
+        let txn = engine.db.begin_write().unwrap();
+        {
+            let mut objects = txn.open_table(meta::OBJECTS).unwrap();
+            objects
+                .insert(
+                    (key.0.as_str(), key.1.as_str()),
+                    meta::encode(&relocated).unwrap().as_slice(),
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        engine.index_dirty.store(true, Ordering::Release);
+        engine.ensure_index_consistent().unwrap();
+        let repaired = engine.index.get(&key).unwrap();
+        assert_eq!(repaired.generation, old.generation);
+        assert_eq!(repaired.location, relocated.location);
+        assert_ne!(repaired.location, old.location);
+        assert!(Arc::ptr_eq(
+            engine.index.get(&other).unwrap().value(),
+            &unchanged
+        ));
+        assert!(!engine.leases.can_reclaim(segment));
+    }
+
+    #[test]
+    fn upload_locks_are_pruned_after_last_user_and_terminal_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();
+        engine.create_bucket("bucket", false).unwrap();
+        let first = engine.upload_lock("shared");
+        let second = engine.upload_lock("shared");
+        drop(first);
+        assert_eq!(engine.upload_locks.len(), 1);
+        drop(second);
+        assert!(engine.upload_locks.is_empty());
+        let id = engine
+            .create_multipart_upload("bucket", "key", String::new(), BTreeMap::new())
+            .unwrap();
+        let part = engine
+            .upload_part("bucket", "key", &id, 1, b"data")
+            .unwrap();
+        engine
+            .complete_multipart_upload(
+                "bucket",
+                "key",
+                &id,
+                &[MultipartPartInput {
+                    part_number: 1,
+                    etag: part.etag,
+                }],
+            )
+            .unwrap();
+        assert!(engine.upload_locks.is_empty());
+        let id = engine
+            .create_multipart_upload("bucket", "key", String::new(), BTreeMap::new())
+            .unwrap();
+        engine.abort_multipart_upload("bucket", "key", &id).unwrap();
+        assert!(engine.upload_locks.is_empty());
+        assert!(matches!(
+            engine.abort_multipart_upload("bucket", "key", "missing"),
+            Err(StorageError::NoSuchUpload)
+        ));
+        assert!(engine.upload_locks.is_empty());
     }
 }

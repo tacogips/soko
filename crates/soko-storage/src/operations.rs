@@ -16,7 +16,7 @@ impl StorageEngine {
                 return Err(StorageError::NoSuchBucket);
             }
             let objects = txn.open_table(meta::OBJECTS).map_err(db_error)?;
-            for row in objects.iter().map_err(db_error)? {
+            if let Some(row) = objects.range((bucket, "")..).map_err(db_error)?.next() {
                 let (key, _) = row.map_err(db_error)?;
                 if key.value().0 == bucket {
                     return Err(StorageError::BucketNotEmpty);
@@ -37,7 +37,9 @@ impl StorageEngine {
             }
             buckets.remove(bucket).map_err(db_error)?;
         }
-        txn.commit().map_err(db_error)
+        txn.commit().map_err(db_error)?;
+        self.buckets.remove(bucket);
+        Ok(())
     }
     pub fn delete_object<F>(
         &self,
@@ -72,7 +74,9 @@ impl StorageEngine {
             return Err(db_error(error));
         }
         self.index.remove(&(bucket.to_owned(), key.to_owned()));
-        self.leases.mark_pending((&old.location).into());
+        if matches!(old.location, meta::ObjectLocation::Blob { .. }) {
+            self.leases.mark_pending((&old.location).into());
+        }
         Ok(true)
     }
 }
@@ -161,11 +165,14 @@ impl StorageEngine {
         }
         let table = txn.open_table(meta::OBJECTS).map_err(db_error)?;
         let mut entries = BTreeMap::new();
-        for row in table.iter().map_err(db_error)? {
+        for row in table
+            .range((bucket, opts.prefix.as_str())..)
+            .map_err(db_error)?
+        {
             let (key, value) = row.map_err(db_error)?;
             let (entry_bucket, name) = key.value();
             if entry_bucket != bucket || !name.starts_with(&opts.prefix) {
-                continue;
+                break;
             }
             let object: ObjectMeta = meta::decode(value.value())?;
             if !is_visible(&object, &lookup)? {
@@ -310,7 +317,11 @@ impl StorageEngine {
                     }
                     Err(error) => {
                         self.staging.lock().map_err(db_error)?.remove(&new_id);
-                        return Err(error.into());
+                        return Err(if error.kind() == std::io::ErrorKind::NotFound {
+                            StorageError::CorruptedObject
+                        } else {
+                            error.into()
+                        });
                     }
                 }
             }

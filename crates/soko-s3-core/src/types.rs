@@ -23,6 +23,8 @@ impl BucketName {
             || !bytes[0].is_ascii_alphanumeric()
             || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
             || value.contains("..")
+            || value.contains("-.")
+            || value.contains(".-")
             || value.parse::<Ipv4Addr>().is_ok()
             || !bytes
                 .iter()
@@ -154,6 +156,57 @@ impl Timestamp {
         self.format_with("[year][month][day]T[hour][minute][second]Z")
     }
     pub fn parse_http_date(value: &str) -> Result<Self, CoreError> {
+        if let Ok(date) = Self::parse_imf_date(value) {
+            return Ok(date);
+        }
+        let invalid = || CoreError::InvalidValue("invalid HTTP date".into());
+        if let Some((weekday, rest)) = value.split_once(", ") {
+            let short = match weekday {
+                "Monday" => "Mon",
+                "Tuesday" => "Tue",
+                "Wednesday" => "Wed",
+                "Thursday" => "Thu",
+                "Friday" => "Fri",
+                "Saturday" => "Sat",
+                "Sunday" => "Sun",
+                _ => return Err(invalid()),
+            };
+            let (date, clock) = rest.split_once(' ').ok_or_else(invalid)?;
+            let parts: Vec<_> = date.split('-').collect();
+            if parts.len() != 3
+                || parts[0].len() != 2
+                || parts[2].len() != 2
+                || !parts[2].bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(invalid());
+            }
+            let year: i32 = parts[2].parse().map_err(|_| invalid())?;
+            let current = time::OffsetDateTime::now_utc().year();
+            let mut full = current.div_euclid(100) * 100 + year;
+            if full > current + 50 {
+                full -= 100;
+            }
+            return Self::parse_imf_date(&format!(
+                "{short}, {} {} {full:04} {clock}",
+                parts[0], parts[1]
+            ));
+        }
+        let parts: Vec<_> = value.split_whitespace().collect();
+        if parts.len() != 5 {
+            return Err(invalid());
+        }
+        let day: u8 = parts[2].parse().map_err(|_| invalid())?;
+        let date = Self::parse_imf_date(&format!(
+            "{}, {day:02} {} {} {} GMT",
+            parts[0], parts[1], parts[4], parts[3]
+        ))?;
+        let canonical = date.format_with("[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]")?;
+        if canonical != value {
+            return Err(invalid());
+        }
+        Ok(date)
+    }
+    fn parse_imf_date(value: &str) -> Result<Self, CoreError> {
         let date =
             time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
                 .map_err(|_| CoreError::InvalidValue("invalid HTTP date".into()))?;
@@ -200,6 +253,22 @@ pub struct EndpointConfig {
     pub endpoint_url: String,
     pub region: String,
     pub addressing: AddressingMode,
+}
+impl EndpointConfig {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let invalid = || CoreError::InvalidValue("invalid endpoint".into());
+        let uri: http::Uri = self.endpoint_url.parse().map_err(|_| invalid())?;
+        let scheme = uri.scheme_str().ok_or_else(invalid)?;
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(invalid());
+        }
+        let authority = uri.authority().ok_or_else(invalid)?.as_str();
+        if authority.contains('@') || uri.query().is_some() {
+            return Err(invalid());
+        }
+        crate::auth::parse_valid_host_header(authority).map_err(|_| invalid())?;
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {

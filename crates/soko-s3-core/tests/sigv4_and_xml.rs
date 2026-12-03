@@ -359,6 +359,8 @@ fn s3_xml_shapes_round_trip() {
     let list = ListObjectsV2Result {
         name: "bucket".into(),
         prefix: "".into(),
+        start_after: None,
+        continuation_token: None,
         max_keys: 2,
         is_truncated: true,
         next_continuation_token: Some("x&y".into()),
@@ -441,6 +443,8 @@ fn xml_encoders_reject_illegal_characters_and_error_encoder_sanitizes() {
         encode_list_objects_v2_xml(&ListObjectsV2Result {
             name: bad.clone(),
             prefix: String::new(),
+            start_after: None,
+            continuation_token: None,
             max_keys: 1,
             is_truncated: false,
             next_continuation_token: None,

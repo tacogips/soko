@@ -21,7 +21,7 @@ use soko_s3_core::{
     types::{BucketScope, HttpRequestHead, S3Error, S3Op, Timestamp},
     xml::{BucketItem, encode_list_buckets_xml},
 };
-use soko_storage::{CompactOptions, StorageEngine, StorageError};
+use soko_storage::{BucketReadSnapshot, CompactOptions, StorageEngine, StorageError};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, oneshot},
@@ -46,7 +46,7 @@ pub(crate) fn next_request_id() -> String {
 pub struct RunningServer {
     pub addr: SocketAddr,
     shutdown_tx: oneshot::Sender<()>,
-    handle: JoinHandle<anyhow::Result<()>>,
+    pub(crate) handle: JoinHandle<anyhow::Result<()>>,
 }
 
 impl RunningServer {
@@ -131,7 +131,13 @@ pub async fn start_server_with_clock(
                         drop(permit);
                         break 'accept;
                     }
-                    accepted = listener.accept() => break accepted?,
+                    accepted = listener.accept() => match accepted {
+                        Ok(connection) => break connection,
+                        Err(error) if matches!(error.raw_os_error(), Some(libc::ECONNABORTED | libc::ECONNRESET | libc::EMFILE | libc::ENFILE)) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 }
             };
@@ -139,10 +145,9 @@ pub async fn start_server_with_clock(
             let tls = tls.clone();
             let derivatives = derivatives.clone();
             connections.spawn(async move {
-                // Declare permit before the inner block so TcpStream drops before permit.
-                let _permit = permit;
                 {
                     if let Some(acceptor) = tls {
+                        let _permit = permit;
                         let service = service_fn(move |request| {
                             handle_request(
                                 request,
@@ -153,7 +158,12 @@ pub async fn start_server_with_clock(
                                 derivatives.clone(),
                             )
                         });
-                        if let Ok(stream) = acceptor.accept(stream).await {
+                        if let Ok(Ok(stream)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            acceptor.accept(stream),
+                        )
+                        .await
+                        {
                             let builder =
                                 hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                             let _ = builder
@@ -163,6 +173,7 @@ pub async fn start_server_with_clock(
                     } else if config.zero_copy == ZeroCopyMode::Auto {
                         crate::fast_read::serve_plaintext_connection(
                             stream,
+                            permit,
                             config,
                             engine,
                             clock,
@@ -170,6 +181,7 @@ pub async fn start_server_with_clock(
                         )
                         .await;
                     } else {
+                        let _permit = permit;
                         let service = service_fn(move |request| {
                             handle_request(
                                 request,
@@ -302,7 +314,8 @@ pub(crate) fn storage_error(error: StorageError) -> S3Error {
         StorageError::InvalidPartOrder => s3_error(400, "InvalidPartOrder"),
         StorageError::EntityTooSmall => s3_error(400, "EntityTooSmall"),
         StorageError::PreconditionFailed => s3_error(412, "PreconditionFailed"),
-        StorageError::BucketAlreadyExists => s3_error(409, "BucketAlreadyExists"),
+        StorageError::BucketAlreadyExists => s3_error(409, "BucketAlreadyOwnedByYou"),
+        StorageError::BucketInstanceChanged => s3_error(503, "SlowDown"),
         StorageError::BucketNotEmpty => s3_error(409, "BucketNotEmpty"),
         StorageError::SlowDown => s3_error(503, "SlowDown"),
         _ => s3_error(500, "InternalError"),
@@ -314,7 +327,7 @@ pub(crate) async fn authorize_read_request(
     bucket: &str,
     operation: S3Op,
     config: &ServerConfig,
-    engine: &Arc<StorageEngine>,
+    bucket_public: bool,
     clock: &Clock,
     is_tls: bool,
 ) -> Result<ProvenanceAuth, S3Error> {
@@ -327,15 +340,6 @@ pub(crate) async fn authorize_read_request(
         false,
         |id| config.keys.get(id),
     );
-    let bucket_name = bucket.to_owned();
-    let cloned = Arc::clone(engine);
-    let bucket_public = tokio::task::spawn_blocking(move || {
-        cloned
-            .head_bucket(&bucket_name)
-            .is_ok_and(|meta| meta.public_read)
-    })
-    .await
-    .unwrap_or(false);
     let public_read = config.public_read || bucket_public;
     let auth = match verified {
         Ok(auth) => Some(auth),
@@ -366,7 +370,16 @@ pub(crate) async fn handle_request(
 ) -> Result<Response<ResponseBody>, Infallible> {
     let request_id = next_request_id();
     let method = request.method().clone();
-    let result = process_request(request, config, engine, clock, is_tls, derivatives).await;
+    let result = process_request(
+        request,
+        config,
+        engine,
+        clock,
+        is_tls,
+        derivatives,
+        &request_id,
+    )
+    .await;
     let mut response = match result {
         Ok(response) => response,
         Err(error) => error_response(&method, &error, &request_id),
@@ -384,6 +397,7 @@ async fn process_request(
     clock: Clock,
     is_tls: bool,
     derivatives: Option<DerivativeHandle>,
+    request_id: &str,
 ) -> Result<Response<ResponseBody>, S3Error> {
     let mut head = HttpRequestHead {
         method: request.method().clone(),
@@ -399,7 +413,11 @@ async fn process_request(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| s3_error(400, "InvalidRequest"))?,
     };
-    crate::tls::normalize_request_host(request.uri(), &mut head.headers)?;
+    crate::tls::validate_and_normalize_request_host(
+        request.version(),
+        request.uri(),
+        &mut head.headers,
+    )?;
     let effective_allow_unsigned = is_tls || config.allow_unsigned_payload;
     let route = resolve_route(&head, &config.virtual_host_domains)?;
     let has_body = matches!(
@@ -418,13 +436,27 @@ async fn process_request(
         has_body,
         |id| config.keys.get(id),
     );
-    let read_bucket = match &route {
-        ResolvedRoute::HeadBucket { bucket }
-        | ResolvedRoute::GetObject { bucket, .. }
-        | ResolvedRoute::HeadObject { bucket, .. } => Some(bucket.as_str().to_owned()),
+    let read_object = match &route {
+        ResolvedRoute::GetObject { bucket, key } | ResolvedRoute::HeadObject { bucket, key } => {
+            Some((bucket.as_str().to_owned(), key.as_str().to_owned()))
+        }
         _ => None,
     };
-    let bucket_public = if let Some(bucket) = read_bucket {
+    let read_snapshot = if let Some((bucket, key)) = read_object {
+        let engine = engine.clone();
+        Some(
+            tokio::task::spawn_blocking(move || engine.get_pinned_with_bucket(&bucket, &key))
+                .await
+                .map_err(|_| s3_error(500, "InternalError"))?
+                .map_err(storage_error)?,
+        )
+    } else {
+        None
+    };
+    let bucket_public = if let Some(snapshot) = &read_snapshot {
+        matches!(snapshot, BucketReadSnapshot::Present { bucket, .. } if bucket.public_read)
+    } else if let ResolvedRoute::HeadBucket { bucket } = &route {
+        let bucket = bucket.as_str().to_owned();
         let engine = engine.clone();
         tokio::task::spawn_blocking(move || {
             engine
@@ -490,16 +522,16 @@ async fn process_request(
     {
         crate::ops_object::validate_copy_conditions(request.headers())?;
         let source_bucket = src_bucket.as_str().to_owned();
+        let source_key = src_key.as_str().to_owned();
         let cloned = engine.clone();
-        let source_public =
-            match tokio::task::spawn_blocking(move || cloned.head_bucket(&source_bucket))
-                .await
-                .map_err(|_| s3_error(500, "InternalError"))?
-            {
-                Ok(meta) => meta.public_read,
-                Err(StorageError::NoSuchBucket) => false,
-                Err(error) => return Err(storage_error(error)),
-            } || config.public_read;
+        let source_snapshot = tokio::task::spawn_blocking(move || {
+            cloned.get_pinned_with_bucket(&source_bucket, &source_key)
+        })
+        .await
+        .map_err(|_| s3_error(500, "InternalError"))?
+        .map_err(storage_error)?;
+        let source_public = config.public_read
+            || matches!(&source_snapshot, BucketReadSnapshot::Present { bucket, .. } if bucket.public_read);
         if soko_s3_core::auth::authorize_copy(
             source_public,
             auth.is_some(),
@@ -510,8 +542,19 @@ async fn process_request(
         {
             return Err(s3_error(403, "AccessDenied"));
         }
+        let source = match source_snapshot {
+            BucketReadSnapshot::MissingBucket => return Err(s3_error(404, "NoSuchBucket")),
+            BucketReadSnapshot::Present { object: None, .. } => {
+                return Err(s3_error(404, "NoSuchKey"));
+            }
+            BucketReadSnapshot::Present {
+                object: Some(object),
+                ..
+            } => object,
+        };
         return crate::ops_object::copy(
             engine,
+            source,
             src_bucket.as_str().to_owned(),
             src_key.as_str().to_owned(),
             dst_bucket.as_str().to_owned(),
@@ -686,14 +729,26 @@ async fn process_request(
     }
     match &route {
         ResolvedRoute::GetObject { bucket, key } | ResolvedRoute::HeadObject { bucket, key } => {
+            let pinned = match read_snapshot.expect("object route has a snapshot") {
+                BucketReadSnapshot::MissingBucket => return Err(s3_error(404, "NoSuchBucket")),
+                BucketReadSnapshot::Present { object: None, .. } => {
+                    return Err(s3_error(404, "NoSuchKey"));
+                }
+                BucketReadSnapshot::Present {
+                    object: Some(object),
+                    ..
+                } => object,
+            };
             return crate::ops_object::get(
                 engine,
+                pinned,
                 bucket.as_str().to_owned(),
                 key.as_str().to_owned(),
                 request.method().clone(),
                 request.headers().clone(),
                 config.inline_read_threshold,
                 provenance,
+                request_id,
             )
             .await;
         }

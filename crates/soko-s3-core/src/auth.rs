@@ -143,6 +143,71 @@ fn bad_route() -> S3Error {
         request_id: None,
     }
 }
+/// Validates a single Host or :authority value and returns its lowercase host without port.
+pub fn parse_valid_host_header(raw: &str) -> Result<String, S3Error> {
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']').ok_or_else(bad_route)?;
+        let address = &rest[..end];
+        address
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| bad_route())?;
+        let suffix = &rest[end + 1..];
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(bad_route)?)
+        };
+        (&raw[..end + 2], port)
+    } else {
+        let (host, port) = raw
+            .split_once(':')
+            .map_or((raw, None), |(h, p)| (h, Some(p)));
+        if host.is_empty()
+            || host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label.as_bytes()[0].is_ascii_alphanumeric()
+                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(bad_route());
+        }
+        (host, port)
+    };
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err(bad_route());
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|s| s == "." || s == "..")
+}
+
+fn unsigned_decimal(value: &str) -> Result<u64, S3Error> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad_route());
+    }
+    value.parse().map_err(|_| bad_route())
+}
+
+fn unsupported_route() -> S3Error {
+    S3Error {
+        status: 501,
+        code: "NotImplemented".into(),
+        message: "unsupported S3 operation".into(),
+        resource: None,
+        request_id: None,
+    }
+}
 fn decode_path(value: &str) -> Result<String, S3Error> {
     let bytes = value.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
@@ -166,7 +231,7 @@ pub fn resolve_route(
 ) -> Result<ResolvedRoute, S3Error> {
     let uri: http::Uri = head.uri.parse().map_err(|_| bad_route())?;
     let raw_path = uri.path();
-    if raw_path.split('/').any(|s| s == "." || s == "..") {
+    if has_dot_segment(&decode_path(raw_path)?) {
         return Err(bad_route());
     }
     let header = |name: &str| {
@@ -175,13 +240,26 @@ pub fn resolve_route(
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     };
+    if head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .count()
+        > 1
+    {
+        return Err(bad_route());
+    }
+    let uri_host = uri
+        .authority()
+        .map(|authority| parse_valid_host_header(authority.as_str()))
+        .transpose()?;
+    let original_host = header("host").or_else(|| uri.authority().map(|value| value.as_str()));
     let host = header("host")
-        .or_else(|| uri.authority().map(http::uri::Authority::as_str))
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    let host_lower = host.to_ascii_lowercase();
+        .map(parse_valid_host_header)
+        .transpose()?
+        .or(uri_host)
+        .unwrap_or_default();
+    let host_lower = &host;
     let vhost = virtual_host_domains.iter().find_map(|domain| {
         if domain.is_empty() {
             return None;
@@ -191,7 +269,7 @@ pub fn resolve_route(
             .strip_suffix(domain_lower.as_str())
             .and_then(|prefix| prefix.strip_suffix('.'))
             .filter(|prefix| !prefix.is_empty())
-            .map(|prefix| &host[..prefix.len()])
+            .and_then(|prefix| original_host.and_then(|raw| raw.get(..prefix.len())))
     });
     let path = raw_path.strip_prefix('/').unwrap_or(raw_path);
     let (bucket_raw, key_raw) = if let Some(bucket) = vhost {
@@ -220,6 +298,61 @@ pub fn resolve_route(
     }) {
         return Err(bad_route());
     }
+    const CONTROL: &[&str] = &[
+        "list-type",
+        "prefix",
+        "delimiter",
+        "max-keys",
+        "continuation-token",
+        "start-after",
+        "uploadId",
+        "partNumber",
+        "uploads",
+        "delete",
+    ];
+    for name in CONTROL {
+        if query.iter().filter(|(key, _)| key == name).count() > 1 {
+            return Err(bad_route());
+        }
+    }
+    if query.iter().any(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "acl" | "policy" | "lifecycle" | "cors" | "tagging" | "versioning" | "location"
+        )
+    }) || q("list-type").is_some_and(|v| v != "2")
+    {
+        return Err(unsupported_route());
+    }
+    if q("partNumber").is_some() && q("uploadId").is_none()
+        || q("uploads").is_some() && q("uploadId").is_some()
+    {
+        return Err(bad_route());
+    }
+    if head.method == http::Method::PUT
+        && q("uploadId").is_some()
+        && header("x-amz-copy-source").is_some()
+    {
+        return Err(unsupported_route());
+    }
+    let listing = [
+        "list-type",
+        "prefix",
+        "delimiter",
+        "max-keys",
+        "continuation-token",
+        "start-after",
+    ];
+    let has_listing = listing.iter().any(|name| q(name).is_some());
+    if (has_listing && (head.method != http::Method::GET || !key_raw.is_empty()))
+        || (q("delete").is_some() && (head.method != http::Method::POST || !key_raw.is_empty()))
+        || (q("uploads").is_some() && (head.method != http::Method::POST || key_raw.is_empty()))
+        || (q("uploadId").is_some() && key_raw.is_empty())
+        || (q("partNumber").is_some() && head.method != http::Method::PUT)
+        || (has_listing && q("delete").is_some())
+    {
+        return Err(bad_route());
+    }
     if bucket_raw.is_empty() {
         return if head.method == http::Method::GET {
             Ok(ResolvedRoute::ListBuckets)
@@ -227,7 +360,12 @@ pub fn resolve_route(
             Err(bad_route())
         };
     }
-    let bucket = BucketName::new(decode_path(bucket_raw)?).map_err(|_| bad_route())?;
+    let bucket_name = if vhost.is_some() {
+        bucket_raw.to_string()
+    } else {
+        decode_path(bucket_raw)?
+    };
+    let bucket = BucketName::new(bucket_name).map_err(|_| bad_route())?;
     if key_raw.is_empty() {
         return match head.method {
             http::Method::HEAD => Ok(ResolvedRoute::HeadBucket { bucket }),
@@ -241,8 +379,10 @@ pub fn resolve_route(
                 prefix: q("prefix").map(str::to_owned),
                 delimiter: q("delimiter").map(str::to_owned),
                 max_keys: q("max-keys")
-                    .map_or(Ok(1000), str::parse)
-                    .map_err(|_| bad_route())?,
+                    .map(unsigned_decimal)
+                    .transpose()?
+                    .unwrap_or(1000)
+                    .min(1000) as u32,
                 continuation_token: q("continuation-token").map(str::to_owned),
                 start_after: q("start-after").map(str::to_owned),
             }),
@@ -253,10 +393,9 @@ pub fn resolve_route(
     if let Some(upload_id) = q("uploadId") {
         return match head.method {
             http::Method::PUT => {
-                let part_number = q("partNumber")
-                    .ok_or_else(bad_route)?
-                    .parse::<u16>()
-                    .map_err(|_| bad_route())?;
+                let part_number =
+                    u16::try_from(unsigned_decimal(q("partNumber").ok_or_else(bad_route)?)?)
+                        .map_err(|_| bad_route())?;
                 if !(1..=10000).contains(&part_number) || upload_id.is_empty() {
                     return Err(bad_route());
                 }
@@ -293,10 +432,11 @@ pub fn resolve_route(
         }
         http::Method::PUT => {
             if let Some(source) = header("x-amz-copy-source") {
-                let (source_bucket, source_key) = source
-                    .trim_start_matches('/')
-                    .split_once('/')
-                    .ok_or_else(bad_route)?;
+                let source = source.strip_prefix('/').unwrap_or(source);
+                if has_dot_segment(&decode_path(source)?) {
+                    return Err(bad_route());
+                }
+                let (source_bucket, source_key) = source.split_once('/').ok_or_else(bad_route)?;
                 let src_bucket =
                     BucketName::new(decode_path(source_bucket)?).map_err(|_| bad_route())?;
                 let src_key = ObjectKey::new(decode_path(source_key)?).map_err(|_| bad_route())?;

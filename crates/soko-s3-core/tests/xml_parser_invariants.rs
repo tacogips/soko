@@ -67,14 +67,32 @@ fn deeply_nested_xml_is_rejected_at_the_depth_limit() {
             .is_ok()
     );
 
-    let at_limit = format!("<Delete>{}{}</Delete>", "<a>".repeat(63), "</a>".repeat(63));
-    assert!(parse_delete_objects_request_xml(&at_limit).is_ok());
-    let over_limit = format!("<Delete>{}{}</Delete>", "<a>".repeat(64), "</a>".repeat(64));
-    assert!(parse_delete_objects_request_xml(&over_limit).is_err());
-    let empty_over_limit = format!(
-        "<Delete>{}<b/>{}</Delete>",
+    let at_limit = format!(
+        "<Delete><Object><Key>k</Key></Object>{}{}</Delete>",
         "<a>".repeat(63),
         "</a>".repeat(63)
     );
-    assert!(parse_delete_objects_request_xml(&empty_over_limit).is_err());
+    assert!(parse_delete_objects_request_xml(&at_limit).is_ok());
+    let over_limit = format!(
+        "<Delete><Object><Key>k</Key></Object>{}{}</Delete>",
+        "<a>".repeat(64),
+        "</a>".repeat(64)
+    );
+    assert!(
+        parse_delete_objects_request_xml(&over_limit)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid S3 XML")
+    );
+    let empty_over_limit = format!(
+        "<Delete><Object><Key>k</Key></Object>{}<b/>{}</Delete>",
+        "<a>".repeat(63),
+        "</a>".repeat(63)
+    );
+    assert!(
+        parse_delete_objects_request_xml(&empty_over_limit)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid S3 XML")
+    );
 }

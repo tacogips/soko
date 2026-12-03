@@ -48,22 +48,29 @@ theorem packed_no_cross_object_leak
     e1.offset + i1 < e2.offset + i2 := by
   omega
 
+def packedHeaderLen : Nat := 40
+
+def recordFootprint (payloadLen : Nat) : Nat := packedHeaderLen + payloadLen
+
 /-- Append-only packed segment state tracking committed length and all placed entries. -/
 structure PackedSegment where
   segmentId : Nat
   committedLen : Nat
+  liveBytes : Nat
   entries : List PackedEntry
 
 /-- Invariant: every entry in the segment fits within `committedLen` and has matching `segmentId`. -/
 def PackedSegment.WellFormed (s : PackedSegment) : Prop :=
-  ∀ e ∈ s.entries, e.segmentId = s.segmentId ∧ e.offset + e.length ≤ s.committedLen
+  s.liveBytes ≤ s.committedLen ∧
+    ∀ e ∈ s.entries, e.segmentId = s.segmentId ∧ e.offset + e.length ≤ s.committedLen
 
 /-- Append a new payload of `payloadLen` bytes at `s.committedLen`. -/
 def PackedSegment.append (s : PackedSegment) (payloadLen : Nat) : PackedSegment × PackedEntry :=
   let newEntry : PackedEntry :=
-    { segmentId := s.segmentId, offset := s.committedLen, length := payloadLen }
+    { segmentId := s.segmentId, offset := s.committedLen + packedHeaderLen, length := payloadLen }
   ({ segmentId := s.segmentId
-     committedLen := s.committedLen + payloadLen
+     committedLen := s.committedLen + recordFootprint payloadLen
+     liveBytes := s.liveBytes + recordFootprint payloadLen
      entries := newEntry :: s.entries }, newEntry)
 
 /--
@@ -77,15 +84,16 @@ theorem append_preserves_wellFormed_and_disjoint
       newEntry.offset + newEntry.length ≤ s'.committedLen ∧
       ∀ old ∈ s.entries, old.offset + old.length ≤ newEntry.offset := by
   simp only [PackedSegment.append]
-  refine ⟨?_, by omega, ?_⟩
+  simp only [PackedSegment.WellFormed, recordFootprint, packedHeaderLen] at hWf ⊢
+  refine ⟨⟨by omega, ?_⟩, by omega, ?_⟩
   · intro e he
     simp only [List.mem_cons] at he
     rcases he with rfl | hOld
     · exact ⟨rfl, by simp only; omega⟩
-    · have ⟨hId, hBound⟩ := hWf e hOld
-      exact ⟨hId, by simp only; omega⟩
+    · have ⟨hId, hBound⟩ := hWf.2 e hOld
+      exact ⟨hId, by omega⟩
   · intro old hOld
-    exact (hWf old hOld).2
+    exact by have h := (hWf.2 old hOld).2; omega
 
 /-- Hybrid routing rule: objects strictly smaller than `threshold` (when `threshold > 0`) use packed storage. -/
 def usePackedStorage (threshold objectSize : Nat) : Bool :=
@@ -296,5 +304,208 @@ theorem singleBlock_dispatch_bounded
       subst hn
       omega
     · cases h
+
+/-! Reserve includes one ring FD, one retirement slot and at most 14 core handles. -/
+structure ReservePartition where
+  fixedReserve : Nat
+  maxWriteMaintenanceFds : Nat
+  maxConnections : Nat
+
+def ReservePartition.Valid (p : ReservePartition) (b : FdBudget) : Prop :=
+  p.fixedReserve = 16 ∧ p.fixedReserve + p.maxWriteMaintenanceFds + p.maxConnections ≤ b.reserve
+
+theorem reserve_partition_within_rlimit {b : FdBudget} {p : ReservePartition}
+    (hb : b.Valid) (hp : p.Valid b) :
+    258 + b.fdCacheCap + b.maxConcurrentReads + p.fixedReserve +
+      p.maxWriteMaintenanceFds + p.maxConnections ≤ b.rlimitNofile := by
+  simp only [ReservePartition.Valid] at hp
+  simp only [FdBudget.Valid, FdBudget.totalNeeded, pinnedDirFdCount] at hb
+  omega
+
+def dereferenceLiveBytes (s : PackedSegment) (footprint : Nat) : PackedSegment :=
+  { s with liveBytes := s.liveBytes - footprint }
+
+theorem dereference_preserves_liveBytes_le_committed {s : PackedSegment}
+    (h : s.WellFormed) (footprint : Nat) :
+    (dereferenceLiveBytes s footprint).liveBytes ≤ (dereferenceLiveBytes s footprint).committedLen := by
+  simp only [dereferenceLiveBytes]
+  have hb := h.1
+  omega
+
+/-- A compacted segment contains exactly the copied live record footprints. -/
+def compactSegment (segmentId copiedBytes : Nat) : PackedSegment :=
+  ⟨segmentId, copiedBytes, copiedBytes, []⟩
+
+theorem compaction_preserves_liveBytes_le_committed (id copiedBytes : Nat) :
+    (compactSegment id copiedBytes).WellFormed := by
+  simp [compactSegment, PackedSegment.WellFormed]
+
+theorem append_header_and_footprint (s : PackedSegment) (payloadLen : Nat) :
+    (s.append payloadLen).2.offset = s.committedLen + 40 ∧
+    (s.append payloadLen).1.committedLen = s.committedLen + (40 + payloadLen) ∧
+    (s.append payloadLen).1.liveBytes = s.liveBytes + (40 + payloadLen) := by
+  simp [PackedSegment.append, recordFootprint, packedHeaderLen]
+
+structure TailCacheKey where
+  locId : Nat
+  offset : Nat
+  len : Nat
+  deriving DecidableEq
+
+def tailEligible (key : TailCacheKey) (effectiveMaxSlice objectSize : Nat) : Prop :=
+  0 < key.len ∧ key.len ≤ effectiveMaxSlice ∧ key.offset + key.len ≤ objectSize
+
+theorem tailEligible_bounds {key : TailCacheKey} {limit size : Nat}
+    (h : tailEligible key limit size) :
+    0 < key.len ∧ key.len ≤ limit ∧ key.offset + key.len ≤ size := h
+
+/-- Cache values are indexed by immutable physical location and slice coordinates. -/
+def cachedSlice (payloads : Nat → ByteStore) (key : TailCacheKey) : Nat → UInt8 :=
+  fun i => payloads key.locId (key.offset + i)
+
+theorem overwrite_preserves_cached_slice {old new : Nat → ByteStore} {key : TailCacheKey}
+    {fresh : Nat} (hFresh : fresh ≠ key.locId)
+    (hUnchanged : ∀ id, id ≠ fresh → new id = old id) :
+    cachedSlice new key = cachedSlice old key := by
+  unfold cachedSlice
+  rw [hUnchanged key.locId (Ne.symm hFresh)]
+
+theorem overwrite_cache_key_distinct {oldKey : TailCacheKey} {fresh : Nat}
+    (hFresh : fresh ≠ oldKey.locId) :
+    ({ oldKey with locId := fresh } : TailCacheKey) ≠ oldKey := by
+  intro h
+  have hEq := congrArg TailCacheKey.locId h
+  exact hFresh hEq
+
+structure TailCacheState where
+  accountedBytes : Nat
+  tailCacheBytes : Nat
+
+def TailCacheState.Valid (s : TailCacheState) : Prop := s.accountedBytes ≤ s.tailCacheBytes
+
+def TailCacheState.reserve (s : TailCacheState) (n : Nat) : TailCacheState :=
+  if s.accountedBytes + n ≤ s.tailCacheBytes then
+    { s with accountedBytes := s.accountedBytes + n }
+  else s
+
+def TailCacheState.commit (s : TailCacheState) : TailCacheState := s
+
+def TailCacheState.release (s : TailCacheState) (n : Nat) : TailCacheState :=
+  { s with accountedBytes := s.accountedBytes - n }
+
+theorem reserve_preserves_budget {s : TailCacheState} (h : s.Valid) (n : Nat) :
+    (s.reserve n).Valid := by
+  unfold TailCacheState.reserve TailCacheState.Valid at *
+  split <;> simp_all
+
+theorem commit_preserves_budget {s : TailCacheState} (h : s.Valid) : s.commit.Valid := h
+
+theorem release_preserves_budget {s : TailCacheState} (h : s.Valid) (n : Nat) :
+    (s.release n).Valid := by
+  simp only [TailCacheState.Valid, TailCacheState.release] at *
+  omega
+
+structure SendfileState where
+  headerRemaining : Nat
+  fileRemaining : Nat
+  fatalClosed : Bool
+
+inductive SendfileStatus where
+  | success | retryable | fatal
+  deriving DecidableEq
+
+/-- A bounded header write advances framing; an error makes reuse impossible. -/
+def writeHeaderStep (s : SendfileState) (written : Nat) (error : Bool) : Option SendfileState :=
+  if written ≤ s.headerRemaining then
+    some ⟨s.headerRemaining - written, s.fileRemaining, s.fatalClosed || error⟩
+  else none
+
+/-- None means bypass: no syscall for pending headers or a zero-sized request. -/
+def sendfileStep (s : SendfileState) (requested sent : Nat) (status : SendfileStatus) : Option SendfileState :=
+  if s.headerRemaining = 0 ∧ 0 < requested ∧ requested ≤ s.fileRemaining ∧ sent ≤ requested then
+    some ⟨s.headerRemaining, s.fileRemaining - sent,
+      s.fatalClosed || decide (status = .fatal ∨ (status = .success ∧ sent < requested))⟩
+  else none
+
+def keepAlive (s : SendfileState) : Prop :=
+  s.fatalClosed = false ∧ s.headerRemaining = 0 ∧ s.fileRemaining = 0
+
+theorem header_write_bounded {s result : SendfileState} {written : Nat} {error : Bool}
+    (h : writeHeaderStep s written error = some result) : written ≤ s.headerRemaining := by
+  unfold writeHeaderStep at h
+  split at h
+  · assumption
+  · contradiction
+
+theorem sendfile_requires_header_and_positive_request {s result : SendfileState}
+    {requested sent : Nat} {status : SendfileStatus} (h : sendfileStep s requested sent status = some result) :
+    s.headerRemaining = 0 ∧ 0 < requested := by
+  unfold sendfileStep at h
+  split at h
+  · rename_i cond
+    exact ⟨cond.1, cond.2.1⟩
+  · contradiction
+
+theorem sendfile_progress_bounded {s result : SendfileState}
+    {requested sent : Nat} {status : SendfileStatus} (h : sendfileStep s requested sent status = some result)
+    (hPos : 0 < sent) : result.fileRemaining < s.fileRemaining := by
+  unfold sendfileStep at h
+  split at h
+  · rename_i cond
+    injection h with hEq
+    subst result
+    simp only
+    omega
+  · contradiction
+
+theorem sendfile_no_underflow {s result : SendfileState}
+    {requested sent : Nat} {status : SendfileStatus} (h : sendfileStep s requested sent status = some result) :
+    sent ≤ s.fileRemaining ∧ result.fileRemaining + sent = s.fileRemaining := by
+  unfold sendfileStep at h
+  split at h
+  · rename_i cond
+    injection h with hEq
+    subst result
+    simp only
+    omega
+  · contradiction
+
+theorem premature_eof_closes {s result : SendfileState} {requested sent : Nat}
+    (h : sendfileStep s requested sent .success = some result) (hShort : sent < requested) :
+    ¬ keepAlive result := by
+  unfold sendfileStep at h
+  split at h
+  · injection h with hEq
+    subst result
+    simp [keepAlive, hShort]
+  · contradiction
+
+theorem retryable_progress_does_not_close {s result : SendfileState} {requested sent : Nat}
+    (h : sendfileStep s requested sent .retryable = some result) :
+    result.fatalClosed = s.fatalClosed := by
+  unfold sendfileStep at h
+  split at h
+  · injection h with hEq
+    subst result
+    simp
+  · contradiction
+
+theorem sendfile_error_closes {s result : SendfileState} {requested sent : Nat}
+    (h : sendfileStep s requested sent .fatal = some result) : ¬ keepAlive result := by
+  unfold sendfileStep at h
+  split at h
+  · injection h with hEq
+    subst result
+    simp [keepAlive]
+  · contradiction
+
+theorem header_error_closes {s result : SendfileState} {written : Nat}
+    (h : writeHeaderStep s written true = some result) : ¬ keepAlive result := by
+  unfold writeHeaderStep at h
+  split at h
+  · injection h with hEq
+    subst result
+    simp [keepAlive]
+  · contradiction
 
 end Soko.StorageEngine

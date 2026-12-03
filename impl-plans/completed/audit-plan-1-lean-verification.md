@@ -2,7 +2,7 @@
 
 **Plan ID**: `audit-plan-1-lean-verification`
 **Wave**: 1 (Independent — runs in parallel with `audit-plan-0-deps-foundation`)
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/architecture.md#formal-verification-strategy-lean-4`, `design-docs/specs/design-storage-engine.md#formal-verification--boundary-obligations`, `design-docs/specs/design-soko-client.md#consistency--formal-verification`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -105,14 +105,19 @@ Expected evidence: all 6 files (`AuthCapability.lean`, `ByteRange.lean`, `Client
 
 ## Completion Criteria
 
-- [ ] `verification/AuthCapability.lean` models and proves `ListBuckets` alignment, bucket-instance-bound read/copy auth, missing-bucket zero-grant, commit-time live-instance derivative publication (including vacant keys), cross-bucket provenance, pre-grouping LIST filtering, and dedicated-bucket audience containment
-- [ ] `verification/Conditional.lean` models and proves `evalIfRange` (strong ETag, weak ETag, mismatched ETag, unproven date fallback, strong date match)
-- [ ] `verification/StorageEngine.lean` models and proves 40-byte packed footprint + `liveBytes <= committedLen`, full `reserve` FD partitioning, Phase 3 L1 tail cache immutable-key + eligibility + synchronous budget preservation, and Phase 2 Darwin header-first `sendfile` framing invariants
-- [ ] `verification/ByteRange.lean` proves `resolveRange_closed_clamps_last`
-- [ ] `verification/ClientRangePlan.lean` proves `contained_interval_preserves_exact_slice`
-- [ ] Every `verification/*.lean` file passes `mise exec -- lean -DwarningAsError=true -- <file>` with `0` errors, `0` warnings, `0` `sorry`, and `0` custom axioms
+- [x] `verification/AuthCapability.lean` models and proves `ListBuckets` alignment, bucket-instance-bound read/copy auth, missing-bucket zero-grant, commit-time live-instance derivative publication (including vacant keys), cross-bucket provenance, pre-grouping LIST filtering, and dedicated-bucket audience containment
+- [x] `verification/Conditional.lean` models and proves `evalIfRange` (strong ETag, weak ETag, mismatched ETag, unproven date fallback, strong date match)
+- [x] `verification/StorageEngine.lean` models and proves 40-byte packed footprint + `liveBytes <= committedLen`, full `reserve` FD partitioning, Phase 3 L1 tail cache immutable-key + eligibility + synchronous budget preservation, and Phase 2 Darwin header-first `sendfile` framing invariants
+- [x] `verification/ByteRange.lean` proves `resolveRange_closed_clamps_last`
+- [x] `verification/ClientRangePlan.lean` proves `contained_interval_preserves_exact_slice`
+- [x] Every `verification/*.lean` file passes `mise exec -- lean -DwarningAsError=true -- <file>` with `0` errors, `0` warnings, `0` `sorry`, and `0` custom axioms
 
 ## Progress Log
 
 ### Session: 2026-12-03
 - **Status**: Planned (ready for Wave 1 execution).
+
+### Session: 2026-12-03 (implementation)
+- Implemented the assigned authorization, conditional, storage, byte-range, and client-range models and proofs.
+- All `verification/*.lean` files passed warning-as-error Lean verification; the forbidden proof-token scan passed. Logs are under `tmp/full-spec-impl-lean-audit-20261203-1/audit-plan-1-lean-verification/`.
+- Formal review and workflow finalization remain pending.

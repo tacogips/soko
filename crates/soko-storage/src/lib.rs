@@ -18,7 +18,8 @@ pub use config::{
     TailCacheStats, VerifyReport,
 };
 pub use engine::{
-    DerivedPublishPolicy, MultipartCommitHook, NoopMultipartCommitHook, OpenedReader, StorageEngine,
+    BucketReadSnapshot, DerivedPublishPolicy, MultipartCommitHook, NoopMultipartCommitHook,
+    OpenedReader, StorageEngine,
 };
 pub use fd::{
     CachedFd, FdBudget, FdPermit, FdProvider, PinnedBlobFd, WriteMaintenancePermit,
@@ -36,4 +37,5 @@ pub use tail_cache::{ReservedSlice, TailCacheKey, TailSliceCache};
 mod maintenance;
 mod multipart;
 mod operations;
+mod read_backend_slot;
 mod read_ops;

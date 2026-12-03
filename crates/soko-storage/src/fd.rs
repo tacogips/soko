@@ -295,6 +295,8 @@ impl FdProvider {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            #[cfg(test)]
+            crate::read_backend_slot::audit_event("fd-permit");
             self.semaphore.add_permits(1);
             true
         } else {
@@ -348,6 +350,23 @@ pub struct BufferLease {
     buffer: Option<bytes::BytesMut>,
     state: Arc<PoolState>,
 }
+/// Restores a detached buffer slot after its original allocation is safely parked.
+pub struct BufferPoolReplenishToken {
+    pool: Arc<PoolState>,
+}
+
+impl BufferPoolReplenishToken {
+    pub fn replenish(self) {
+        if let Ok(mut buffers) = self.pool.buffers.lock() {
+            #[cfg(test)]
+            crate::read_backend_slot::audit_event("buffer-allocation");
+            buffers.push(bytes::BytesMut::with_capacity(self.pool.chunk_size));
+            #[cfg(test)]
+            crate::read_backend_slot::audit_event("buffer-notify");
+            self.pool.changed.notify_one();
+        }
+    }
+}
 impl BufferPool {
     #[must_use]
     pub fn new(chunks: usize, chunk_size: usize) -> Self {
@@ -394,12 +413,18 @@ impl BufferPool {
 }
 impl BufferLease {
     #[must_use]
-    pub fn detach_and_replenish(mut self) -> bytes::BytesMut {
+    pub fn detach_without_replenish(mut self) -> (bytes::BytesMut, BufferPoolReplenishToken) {
         let detached = self.buffer.take().unwrap_or_default();
-        if let Ok(mut buffers) = self.state.buffers.lock() {
-            buffers.push(bytes::BytesMut::with_capacity(self.state.chunk_size));
-            self.state.changed.notify_one();
-        }
+        let token = BufferPoolReplenishToken {
+            pool: Arc::clone(&self.state),
+        };
+        (detached, token)
+    }
+
+    #[must_use]
+    pub fn detach_and_replenish(self) -> bytes::BytesMut {
+        let (detached, token) = self.detach_without_replenish();
+        token.replenish();
         detached
     }
 }

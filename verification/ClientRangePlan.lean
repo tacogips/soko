@@ -234,4 +234,19 @@ theorem coalesced_slice_preserves_request
   rw [hIdx] at hByte
   exact hByte
 
+/-- A contained request leaves the merged span unchanged and yields its exact bytes. -/
+theorem contained_interval_preserves_exact_slice
+    {rep : Representation} {span req : Chunk} {response : ChunkResponse}
+    (hValid : ValidatedChunk rep span response)
+    (hSpan : span.first ≤ span.last)
+    (hReq : req.first ≤ req.last)
+    (hContains : span.first ≤ req.first ∧ req.last ≤ span.last) :
+    min span.first req.first = span.first ∧
+    max span.last req.last = span.last ∧
+    ∀ j, j < req.length →
+      response.payload ((req.first - span.first) + j) = rep.bytes (req.first + j) := by
+  refine ⟨Nat.min_eq_left hContains.1, Nat.max_eq_left hContains.2, ?_⟩
+  intro j hj
+  exact coalesced_slice_preserves_request hValid hSpan hReq hContains hj
+
 end Soko.ClientRangePlan

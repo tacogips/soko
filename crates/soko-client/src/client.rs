@@ -4,6 +4,7 @@ use crate::transport::{
 };
 use bytes::Bytes;
 use http::Method;
+use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use soko_s3_core::{
     auth::check_client_guardrail,
@@ -20,6 +21,22 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Debug, Clone, Default)]
+pub struct GetObjectStreamOptions {
+    pub range: Option<soko_s3_core::range::RangeSpec>,
+    pub if_match: Option<String>,
+    pub if_none_match: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListObjectsV2Input {
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub max_keys: Option<u32>,
+    pub continuation_token: Option<String>,
+    pub start_after: Option<String>,
+}
+
 pub struct SokoClientBuilder {
     endpoint: EndpointConfig,
     credentials: Option<Credentials>,
@@ -28,6 +45,8 @@ pub struct SokoClientBuilder {
     max_retries: u32,
     transport: Option<Arc<dyn AsyncTransport>>,
     ca_cert_pem: Option<Vec<u8>>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 impl SokoClientBuilder {
@@ -46,6 +65,8 @@ impl SokoClientBuilder {
             max_retries: 3,
             transport: None,
             ca_cert_pem: None,
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(60),
             clock: Arc::new(|| {
                 Timestamp(
                     SystemTime::now()
@@ -96,6 +117,16 @@ impl SokoClientBuilder {
         self.ca_cert_pem = Some(pem);
         self
     }
+    #[must_use]
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+    #[must_use]
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
     pub fn ca_cert_path(self, path: impl AsRef<std::path::Path>) -> Result<Self, ClientError> {
         Ok(self.ca_cert_pem(std::fs::read(path)?))
     }
@@ -110,19 +141,18 @@ impl SokoClientBuilder {
             .endpoint_url
             .parse()
             .map_err(|e: http::uri::InvalidUri| ClientError::InvalidUri(e.to_string()))?;
-        if !matches!(uri.scheme_str(), Some("http" | "https"))
-            || uri.authority().is_none()
-            || uri.query().is_some()
-        {
+        if self.endpoint.validate().is_err() || uri.authority().is_none() || uri.query().is_some() {
             return Err(ClientError::InvalidUri(
                 "expected HTTP or HTTPS endpoint without query".into(),
             ));
         }
         let transport = match self.transport {
             Some(transport) => transport,
-            None => Arc::new(HyperTransport::with_ca_cert_pem(
+            None => Arc::new(HyperTransport::with_timeouts(
                 self.concurrency,
                 self.ca_cert_pem.as_deref(),
+                self.connect_timeout,
+                self.request_timeout,
             )?),
         };
         Ok(SokoClient {
@@ -139,10 +169,10 @@ impl SokoClientBuilder {
 #[derive(Clone)]
 pub struct SokoClient {
     pub(crate) endpoint: EndpointConfig,
-    credentials: Option<Credentials>,
-    caps: Capabilities,
+    pub(crate) credentials: Option<Credentials>,
+    pub(crate) caps: Capabilities,
     pub(crate) concurrency: usize,
-    max_retries: u32,
+    pub(crate) max_retries: u32,
     transport: Arc<dyn AsyncTransport>,
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
@@ -226,12 +256,53 @@ impl SokoClient {
                 }
                 Ok(response) => {
                     let status = response.head.status;
+                    let head = response.head.clone();
+                    let mut stream = response.body;
+                    let mut body = Vec::new();
+                    let mut body_error = None;
+                    while let Some(frame) = stream.frame().await {
+                        match frame {
+                            Ok(frame) => {
+                                if let Ok(data) = frame.into_data() {
+                                    if body.len().saturating_add(data.len()) > 1_048_576 {
+                                        body_error = Some(ClientError::Transport(
+                                            "error response too large".into(),
+                                        ));
+                                        break;
+                                    }
+                                    body.extend_from_slice(&data);
+                                }
+                            }
+                            Err(error) => {
+                                body_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = body_error {
+                        if attempt >= self.max_retries
+                            || matches!(error, ClientError::TlsValidation(_))
+                        {
+                            return Err(error);
+                        }
+                        attempt += 1;
+                        continue;
+                    }
                     let error = if method == Method::HEAD {
-                        parse_head_error(&response.head, None, None)
+                        parse_head_error(
+                            &head,
+                            bucket.map(BucketName::as_str),
+                            key.map(ObjectKey::as_str),
+                        )
                     } else {
-                        let (head, bytes) = response.bytes().await?;
-                        parse_error_xml(status, std::str::from_utf8(&bytes).unwrap_or(""))
-                            .unwrap_or_else(|_| parse_head_error(&head, None, None))
+                        parse_error_xml(status, std::str::from_utf8(&body).unwrap_or(""))
+                            .unwrap_or_else(|_| {
+                                parse_head_error(
+                                    &head,
+                                    bucket.map(BucketName::as_str),
+                                    key.map(ObjectKey::as_str),
+                                )
+                            })
                     };
                     if attempt >= self.max_retries
                         || classify_retry(status, Some(&error.code)) != RetryClass::Retryable
@@ -240,7 +311,8 @@ impl SokoClient {
                     }
                 }
                 Err(error) => {
-                    if attempt >= self.max_retries {
+                    if attempt >= self.max_retries || matches!(error, ClientError::TlsValidation(_))
+                    {
                         return Err(error);
                     }
                 }
@@ -268,8 +340,9 @@ impl SokoClient {
                 Bytes::new(),
             )
             .await?;
+        let (head, _) = response.bytes().await?;
         S3Protocol::new(self.endpoint.clone(), None)
-            .parse_head_response(&response.head)
+            .parse_head_response(&head)
             .map_err(ClientError::S3)
     }
     pub async fn get_object_stream(
@@ -277,16 +350,45 @@ impl SokoClient {
         bucket: &BucketName,
         key: &ObjectKey,
     ) -> Result<TransportResponse, ClientError> {
-        self.request(
-            S3Op::GetObject,
-            Method::GET,
-            Some(bucket),
-            Some(key),
-            "",
-            vec![],
-            Bytes::new(),
-        )
-        .await
+        Ok(self
+            .get_object_stream_with_options(bucket, key, &GetObjectStreamOptions::default())
+            .await?
+            .1)
+    }
+    pub async fn get_object_stream_with_options(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        options: &GetObjectStreamOptions,
+    ) -> Result<(soko_s3_core::types::HttpResponseHead, TransportResponse), ClientError> {
+        use soko_s3_core::range::RangeSpec;
+        let mut headers = Vec::new();
+        if let Some(range) = options.range {
+            let value = match range {
+                RangeSpec::Closed { first, last } => format!("bytes={first}-{last}"),
+                RangeSpec::FromStart { first } => format!("bytes={first}-"),
+                RangeSpec::Suffix { count } => format!("bytes=-{count}"),
+            };
+            headers.push(("range".into(), value));
+        }
+        if let Some(value) = &options.if_match {
+            headers.push(("if-match".into(), value.clone()));
+        }
+        if let Some(value) = &options.if_none_match {
+            headers.push(("if-none-match".into(), value.clone()));
+        }
+        let response = self
+            .request(
+                S3Op::GetObject,
+                Method::GET,
+                Some(bucket),
+                Some(key),
+                "",
+                headers,
+                Bytes::new(),
+            )
+            .await?;
+        Ok((response.head.clone(), response))
     }
     pub async fn get_object(
         &self,
@@ -310,6 +412,8 @@ impl SokoClient {
             vec![],
             body,
         )
+        .await?
+        .bytes()
         .await?;
         Ok(())
     }
@@ -327,6 +431,8 @@ impl SokoClient {
             vec![],
             Bytes::new(),
         )
+        .await?
+        .bytes()
         .await?;
         Ok(())
     }
@@ -340,6 +446,8 @@ impl SokoClient {
             vec![],
             Bytes::new(),
         )
+        .await?
+        .bytes()
         .await?;
         Ok(())
     }
@@ -353,6 +461,8 @@ impl SokoClient {
             vec![],
             Bytes::new(),
         )
+        .await?
+        .bytes()
         .await?;
         Ok(())
     }
@@ -366,6 +476,8 @@ impl SokoClient {
             vec![],
             Bytes::new(),
         )
+        .await?
+        .bytes()
         .await?;
         Ok(())
     }
@@ -408,6 +520,44 @@ impl SokoClient {
             .bytes()
             .await?
             .1)
+    }
+    pub async fn list_objects_v2_page(
+        &self,
+        bucket: &BucketName,
+        input: &ListObjectsV2Input,
+    ) -> Result<soko_s3_core::xml::ListObjectsV2Result, ClientError> {
+        let mut query = String::from("list-type=2");
+        for (name, value) in [
+            ("prefix", input.prefix.as_deref()),
+            ("delimiter", input.delimiter.as_deref()),
+            ("continuation-token", input.continuation_token.as_deref()),
+            ("start-after", input.start_after.as_deref()),
+        ] {
+            if let Some(value) = value {
+                query.push('&');
+                query.push_str(name);
+                query.push('=');
+                query.push_str(&percent_encode(value.as_bytes(), false));
+            }
+        }
+        if let Some(max) = input.max_keys {
+            query.push_str(&format!("&max-keys={max}"));
+        }
+        let (_, body) = self
+            .request(
+                S3Op::ListObjects,
+                Method::GET,
+                Some(bucket),
+                None,
+                &query,
+                vec![],
+                Bytes::new(),
+            )
+            .await?
+            .bytes()
+            .await?;
+        let xml = std::str::from_utf8(&body).map_err(|e| ClientError::Transport(e.to_string()))?;
+        Ok(soko_s3_core::xml::parse_list_objects_v2_xml(xml)?)
     }
     pub async fn delete_objects(
         &self,
@@ -529,6 +679,16 @@ impl ReadOnlyClient {
         key: &ObjectKey,
     ) -> Result<TransportResponse, ClientError> {
         self.0.get_object_stream(bucket, key).await
+    }
+    pub async fn get_object_stream_with_options(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        options: &GetObjectStreamOptions,
+    ) -> Result<(soko_s3_core::types::HttpResponseHead, TransportResponse), ClientError> {
+        self.0
+            .get_object_stream_with_options(bucket, key, options)
+            .await
     }
     pub async fn download_file(
         &self,

@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::{
     config::{ActiveReadBackend, StorageError, TailCacheStats},
-    engine::{OpenedReader, StorageEngine, db_error},
+    engine::{BucketReadSnapshot, OpenedReader, StorageEngine, db_error},
     lease::{FileKey, PinnedObject},
     meta::ObjectLocation,
     platform::{EffectiveReadHint, classify_read_hint},
@@ -17,6 +17,64 @@ const HINT_MODE_RANDOM: u8 = 2;
 const MAX_STREAMING_BATCH_CHUNKS: usize = 4;
 
 impl StorageEngine {
+    fn reconcile_if_dirty(&self) -> Result<(), StorageError> {
+        if self.index_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            let _guard = self.publication.lock().map_err(db_error)?;
+            self.ensure_index_consistent()?;
+        }
+        Ok(())
+    }
+    pub fn get_pinned(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<crate::lease::PinnedObject>, StorageError> {
+        self.reconcile_if_dirty()?;
+        if !self.buckets.contains_key(bucket) {
+            return Err(StorageError::NoSuchBucket);
+        }
+        Ok(self
+            .index
+            .get(&(bucket.to_owned(), key.to_owned()))
+            .map(|value| self.leases.pin(Arc::clone(value.value()))))
+    }
+    pub fn get_pinned_with_bucket(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<BucketReadSnapshot, StorageError> {
+        for _ in 0..8 {
+            self.reconcile_if_dirty()?;
+            let Some(before) = self.buckets.get(bucket).map(|entry| entry.clone()) else {
+                return Ok(BucketReadSnapshot::MissingBucket);
+            };
+            if before.bucket_id == [0; 16] {
+                match self.ensure_bucket_id(bucket) {
+                    Ok(_) => continue,
+                    Err(StorageError::NoSuchBucket) => {
+                        return Ok(BucketReadSnapshot::MissingBucket);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            self.hook
+                .on_read_snapshot_between_bucket_and_object(bucket, key);
+            let object = self
+                .index
+                .get(&(bucket.to_owned(), key.to_owned()))
+                .map(|value| self.leases.pin(Arc::clone(value.value())));
+            let Some(after) = self.buckets.get(bucket).map(|entry| entry.clone()) else {
+                return Ok(BucketReadSnapshot::MissingBucket);
+            };
+            if before.bucket_id == after.bucket_id && before.public_read == after.public_read {
+                return Ok(BucketReadSnapshot::Present {
+                    bucket: before,
+                    object,
+                });
+            }
+        }
+        Err(StorageError::BucketInstanceChanged)
+    }
     #[must_use]
     pub fn active_io_engine(&self) -> ActiveReadBackend {
         self.read_backend.active_engine()

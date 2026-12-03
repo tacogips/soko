@@ -620,6 +620,7 @@ fn compaction_skips_concurrent_overwrite_and_accounts_dead_copy() {
     resume_tx.send(()).unwrap();
     let report = handle.join().unwrap();
     assert_eq!(report.objects_relocated, 0);
+    assert!(report.bytes_reclaimed > 0);
     let current = engine.get_pinned("bucket", "live").unwrap().unwrap();
     assert_eq!(
         &engine.read_slice_single_block(&current, 0, 3).unwrap()[..],
@@ -630,24 +631,17 @@ fn compaction_skips_concurrent_overwrite_and_accounts_dead_copy() {
     let db = redb::Database::open(dir.path().join("metadata.db")).unwrap();
     let read = db.begin_read().unwrap();
     let segments = read.open_table(meta::SEGMENTS).unwrap();
-    let replacement: SegmentMeta = meta::decode(segments.get(2).unwrap().unwrap().value()).unwrap();
-    assert_eq!((replacement.committed_len, replacement.live_bytes), (44, 0));
+    assert!(segments.get(2).unwrap().is_none());
+    assert!(!dir.path().join("segments/seg-00000002.dat").exists());
     drop(segments);
     drop(read);
     drop(db);
     let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();
-    let report = engine
-        .run_compaction(&soko_storage::CompactOptions::default(), None)
-        .unwrap();
-    assert_eq!(report.segments_compacted, 1);
-    assert!(!dir.path().join("segments/seg-00000002.dat").exists());
-    assert!(!dir.path().join("segments/seg-00000004.dat").exists());
-    drop(engine);
-    let db = redb::Database::open(dir.path().join("metadata.db")).unwrap();
-    let read = db.begin_read().unwrap();
-    let segments = read.open_table(meta::SEGMENTS).unwrap();
-    assert!(segments.get(2).unwrap().is_none());
-    assert!(segments.get(4).unwrap().is_none());
+    let current = engine.get_pinned("bucket", "live").unwrap().unwrap();
+    assert_eq!(
+        &engine.read_slice_single_block(&current, 0, 3).unwrap()[..],
+        b"new"
+    );
 }
 
 #[test]

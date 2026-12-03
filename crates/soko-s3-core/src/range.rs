@@ -52,11 +52,16 @@ pub fn parse_range_header(header_val: &str) -> RangeHeaderParse {
     }
     let number = |s: &str| s.parse::<u64>();
     let spec = match (left.is_empty(), right.is_empty()) {
-        (true, false) => number(right).map(|count| RangeSpec::Suffix { count }),
+        (true, false) => Ok(RangeSpec::Suffix {
+            count: number(right).unwrap_or(u64::MAX),
+        }),
         (false, true) => number(left).map(|first| RangeSpec::FromStart { first }),
-        (false, false) => match (number(left), number(right)) {
-            (Ok(first), Ok(last)) => {
-                return RangeHeaderParse::Valid(RangeSpec::Closed { first, last });
+        (false, false) => match number(left) {
+            Ok(first) => {
+                return RangeHeaderParse::Valid(RangeSpec::Closed {
+                    first,
+                    last: number(right).unwrap_or(u64::MAX),
+                });
             }
             _ => return RangeHeaderParse::UnsatisfiableSyntax,
         },

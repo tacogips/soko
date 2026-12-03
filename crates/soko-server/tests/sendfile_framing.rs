@@ -1,12 +1,13 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use soko_server::sendfile::{
-    PrefixedIo, RawParseOutcome, SendOutcome, sendfile_response_blocking,
-    try_parse_eligible_request, write_all_raw_response,
+    PrefixedIo, RawParseOutcome, SendControl, SendOutcome, sendfile_response_blocking,
+    try_parse_eligible_request, write_all_raw_response, write_all_raw_response_with_control,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -16,7 +17,7 @@ const LIMIT: usize = 65536;
 fn framing_gate_accepts_only_body_free_methods_and_preserves_boundaries() {
     for request in [
         "GET /bucket/key HTTP/1.1\r\nHost: example\r\n\r\n",
-        "HEAD /bucket/key HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+        "HEAD /bucket/key HTTP/1.1\r\nHost: example\r\nContent-Length: 0\r\n\r\n",
     ] {
         assert!(matches!(
             try_parse_eligible_request(request.as_bytes(), LIMIT),
@@ -24,18 +25,23 @@ fn framing_gate_accepts_only_body_free_methods_and_preserves_boundaries() {
         ));
     }
     for request in [
-        "HEAD /bucket/key HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcdeGET /b/k HTTP/1.1\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nContent-Length: 10\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nContent-Length: +0\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nContent-Length: 0, 0\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nExpect: 100-continue\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
-        "PUT /b/k HTTP/1.1\r\n\r\n",
-        "POST /b/k HTTP/1.1\r\n\r\n",
-        "DELETE /b/k HTTP/1.1\r\n\r\n",
-        "GET /b/k HTTP/1.1\r\n folded\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nHost: example\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nHost: other\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example:99999\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: \r\n\r\n",
+        "HEAD /bucket/key HTTP/1.1\r\nHost: example\r\nContent-Length: 5\r\n\r\nabcdeGET /b/k HTTP/1.1\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nContent-Length: 10\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nContent-Length: +0\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nContent-Length: 0, 0\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nExpect: 100-continue\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\nUpgrade: websocket\r\n\r\n",
+        "PUT /b/k HTTP/1.1\r\nHost: example\r\n\r\n",
+        "POST /b/k HTTP/1.1\r\nHost: example\r\n\r\n",
+        "DELETE /b/k HTTP/1.1\r\nHost: example\r\n\r\n",
+        "GET /b/k HTTP/1.1\r\nHost: example\r\n folded\r\n\r\n",
     ] {
         let before = request.as_bytes().to_vec();
         assert!(
@@ -56,8 +62,11 @@ fn framing_gate_accepts_only_body_free_methods_and_preserves_boundaries() {
         RawParseOutcome::HandoffToHyper
     ));
     for (request, expected) in [
-        ("GET /b/k HTTP/1.1\r\n\r\n", true),
-        ("GET /b/k HTTP/1.1\r\nConnection: close\r\n\r\n", false),
+        ("GET /b/k HTTP/1.1\r\nHost: example\r\n\r\n", true),
+        (
+            "GET /b/k HTTP/1.1\r\nHost: example\r\nConnection: close\r\n\r\n",
+            false,
+        ),
         ("GET /b/k HTTP/1.0\r\n\r\n", false),
         ("GET /b/k HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", true),
         (
@@ -199,4 +208,22 @@ fn premature_eof_is_fatal() {
     let mut received = Vec::new();
     client.read_to_end(&mut received).unwrap();
     assert_eq!(received, b"headerabc");
+}
+
+#[test]
+fn stalled_peer_stops_on_write_timeout_or_shutdown() {
+    let body = vec![b'x'; 16 * 1024 * 1024];
+    for cancelled in [false, true] {
+        let (server, _client) = sockets();
+        let control = SendControl::new(
+            Arc::new(AtomicBool::new(cancelled)),
+            Duration::from_millis(50),
+        );
+        let started = Instant::now();
+        assert!(matches!(
+            write_all_raw_response_with_control(server.as_fd(), b"header", &body, &control),
+            SendOutcome::FatalClose(_)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 }
