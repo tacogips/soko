@@ -21,6 +21,8 @@ use std::{
 struct Args {
     #[arg(long, global = true, env = "SOKO_ENDPOINT")]
     endpoint: Option<String>,
+    #[arg(long, global = true, env = "SOKO_CA_CERT")]
+    ca_cert: Option<PathBuf>,
     #[arg(long, global = true)]
     bucket: Option<String>,
     #[arg(long, global = true, env = "AWS_REGION", default_value = "us-east-1")]
@@ -233,6 +235,11 @@ async fn execute(args: &Args) -> Result<(), CliError> {
     let mut builder = SokoClientBuilder::new(config)
         .concurrency(args.concurrency)
         .max_retries(args.max_retries);
+    if let Some(path) = &args.ca_cert {
+        builder = builder
+            .ca_cert_path(path)
+            .map_err(|error| CliError::Invalid(error.to_string()))?;
+    }
     match (access, secret) {
         (Some(access_key_id), Some(secret_access_key)) => {
             builder = builder.credentials(Credentials {
@@ -248,7 +255,13 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             ));
         }
     }
-    let client = builder.build()?;
+    let client = builder.build().map_err(|error| {
+        if args.ca_cert.is_some() && matches!(error, ClientError::Transport(_)) {
+            CliError::Invalid(error.to_string())
+        } else {
+            CliError::Client(error)
+        }
+    })?;
     let cache = args
         .cache_dir
         .as_ref()

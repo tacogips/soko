@@ -57,5 +57,5 @@ mise.local.toml
 # Charon LLBC intermediates
 *.llbc
 
-# Riela local session runtime state
-/.riela/sessions/
+# Riela local session/retention runtime state
+/.riela/

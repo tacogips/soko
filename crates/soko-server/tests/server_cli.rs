@@ -5,11 +5,13 @@ fn soko() -> Command {
 }
 
 #[test]
-fn unsupported_phase_one_features_exit_two() {
+fn invalid_phase_two_options_exit_two() {
     for args in [
-        vec!["compact"],
-        vec!["serve", "--packed-threshold", "1024"],
-        vec!["serve", "--tls-cert", "cert", "--tls-key", "key"],
+        vec!["compact", "--min-dead-ratio", "0"],
+        vec!["serve", "--tls-cert", "cert"],
+        vec!["serve", "--tls-key", "key"],
+        vec!["serve", "--segment-max-bytes", "0"],
+        vec!["serve", "--compact-dead-ratio", "0"],
     ] {
         let output = soko().args(args).output().expect("run soko");
         assert_eq!(
@@ -56,6 +58,7 @@ fn bucket_and_maintenance_commands_work() {
         vec!["bucket", "create", "photos"],
         vec!["bucket", "list"],
         vec!["gc"],
+        vec!["compact"],
         vec!["verify"],
         vec!["bucket", "delete", "photos"],
     ] {

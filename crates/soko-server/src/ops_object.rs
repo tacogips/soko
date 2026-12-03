@@ -22,15 +22,57 @@ use soko_s3_core::{
         RangeHeaderParse, format_content_range, format_unsatisfiable_range, parse_range_header,
         resolve_range,
     },
-    types::{ETag, S3Error, Timestamp},
+    types::{ETag, KeyEntry, S3Error, Timestamp},
 };
 use soko_storage::{ObjectMeta, StorageEngine};
 use tokio::sync::mpsc;
 
 use crate::{
+    derivatives::DerivativeHandle,
     response::ResponseBody,
     server::{s3_error, storage_error},
 };
+
+pub struct ProvenanceAuth {
+    pub public_read: bool,
+    pub sig_valid: bool,
+    pub key: Option<KeyEntry>,
+}
+
+pub struct CopyRequestContext {
+    pub headers: HeaderMap,
+    pub provenance: ProvenanceAuth,
+    pub derivatives: Option<DerivativeHandle>,
+}
+
+pub(crate) fn check_provenance(
+    engine: &StorageEngine,
+    bucket: &str,
+    meta: &ObjectMeta,
+    auth: &ProvenanceAuth,
+) -> Result<(), S3Error> {
+    let source = meta.derived_source.as_ref();
+    let source_meta = match source.filter(|source| source.src_bucket != bucket) {
+        Some(source) => match engine.head_bucket(&source.src_bucket) {
+            Ok(meta) => Some(meta),
+            Err(soko_storage::StorageError::NoSuchBucket) => None,
+            Err(error) => return Err(storage_error(error)),
+        },
+        None => None,
+    };
+    if crate::derivatives_codec::authorize_cross_bucket_provenance(
+        bucket,
+        source,
+        source_meta.as_ref(),
+        auth.public_read,
+        auth.sig_valid,
+        auth.key.as_ref(),
+    ) {
+        Ok(())
+    } else {
+        Err(s3_error(403, "AccessDenied"))
+    }
+}
 
 struct StreamBody {
     receiver: mpsc::Receiver<Result<Bytes, io::Error>>,
@@ -136,54 +178,32 @@ fn set(
     Ok(())
 }
 
-fn metadata_headers(headers: &mut HeaderMap, meta: &ObjectMeta) -> Result<(), S3Error> {
-    set(headers, header::ETAG, &meta.etag)?;
-    set(
-        headers,
-        header::LAST_MODIFIED,
-        &Timestamp(meta.last_modified)
-            .format_http_date()
-            .map_err(|_| s3_error(500, "InternalError"))?,
-    )?;
-    set(headers, header::ACCEPT_RANGES, "bytes")?;
-    set(headers, header::CONTENT_TYPE, &meta.content_type)?;
-    for (name, value) in &meta.user_meta {
-        let name = http::header::HeaderName::from_bytes(format!("x-amz-meta-{name}").as_bytes())
-            .map_err(|_| s3_error(500, "InternalError"))?;
-        set(headers, name, value)?;
-    }
-    Ok(())
+pub(crate) struct ReadPlan {
+    pub status: StatusCode,
+    pub offset: u64,
+    pub length: u64,
+    pub headers: Vec<(String, String)>,
 }
 
-/// Reads a single pinned object using conditional and range request semantics.
-pub async fn get(
-    engine: Arc<StorageEngine>,
-    bucket: String,
-    key: String,
-    method: Method,
-    headers: HeaderMap,
-    inline_threshold: u64,
-) -> Result<Response<ResponseBody>, S3Error> {
-    let (if_match, if_none_match) = conditions(&headers, "if-match", "if-none-match")?;
-    let cloned = engine.clone();
-    let pinned = tokio::task::spawn_blocking(move || cloned.get_pinned(&bucket, &key))
-        .await
-        .map_err(|_| s3_error(500, "InternalError"))?
-        .map_err(storage_error)?
-        .ok_or_else(|| s3_error(404, "NoSuchKey"))?;
-    let meta = &pinned.meta;
+pub(crate) fn evaluate_get_head(
+    method: &Method,
+    headers: &HeaderMap,
+    meta: &ObjectMeta,
+    if_match: Option<&ETagListCondition>,
+    if_none_match: Option<&ETagListCondition>,
+) -> Result<ReadPlan, S3Error> {
     let tag = ETag::parse(&meta.etag).map_err(|_| s3_error(500, "InternalError"))?;
     let condition = eval_conditional(
-        if method == Method::HEAD {
+        if *method == Method::HEAD {
             ConditionalMethod::Head
         } else {
             ConditionalMethod::Get
         },
         Some(&tag),
         Some(Timestamp(meta.last_modified)),
-        if_match.as_ref(),
+        if_match,
         date(headers.get(header::IF_UNMODIFIED_SINCE)),
-        if_none_match.as_ref(),
+        if_none_match,
         date(headers.get(header::IF_MODIFIED_SINCE)),
     );
     let mut status = match condition {
@@ -194,7 +214,7 @@ pub async fn get(
     let mut offset = 0;
     let mut length = meta.size;
     let mut content_range = None;
-    if status == StatusCode::OK && method != Method::HEAD {
+    if status == StatusCode::OK && *method != Method::HEAD {
         let range_allowed = headers.get(header::IF_RANGE).is_none_or(|value| {
             let Ok(value) = value.to_str() else {
                 return false;
@@ -233,6 +253,67 @@ pub async fn get(
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         content_range = Some(format_unsatisfiable_range(meta.size));
     }
+    let last_modified = Timestamp(meta.last_modified)
+        .format_http_date()
+        .map_err(|_| s3_error(500, "InternalError"))?;
+    let mut out_headers = Vec::with_capacity(6 + meta.user_meta.len());
+    out_headers.push(("etag".into(), meta.etag.clone()));
+    out_headers.push(("last-modified".into(), last_modified));
+    out_headers.push(("accept-ranges".into(), "bytes".into()));
+    out_headers.push(("content-type".into(), meta.content_type.clone()));
+    for (name, value) in &meta.user_meta {
+        out_headers.push((format!("x-amz-meta-{name}"), value.clone()));
+    }
+    if let Some(value) = content_range {
+        out_headers.push(("content-range".into(), value));
+    }
+    if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT {
+        out_headers.push(("content-length".into(), length.to_string()));
+    }
+    Ok(ReadPlan {
+        status,
+        offset,
+        length,
+        headers: out_headers,
+    })
+}
+
+pub(crate) fn parse_read_conditions(headers: &HeaderMap) -> Result<Conditions, S3Error> {
+    conditions(headers, "if-match", "if-none-match")
+}
+
+/// Reads a single pinned object using conditional and range request semantics.
+pub async fn get(
+    engine: Arc<StorageEngine>,
+    bucket: String,
+    key: String,
+    method: Method,
+    headers: HeaderMap,
+    inline_threshold: u64,
+    provenance: ProvenanceAuth,
+) -> Result<Response<ResponseBody>, S3Error> {
+    let (if_match, if_none_match) = conditions(&headers, "if-match", "if-none-match")?;
+    let cloned = engine.clone();
+    let pinned = tokio::task::spawn_blocking(move || {
+        let pinned = cloned
+            .get_pinned(&bucket, &key)
+            .map_err(storage_error)?
+            .ok_or_else(|| s3_error(404, "NoSuchKey"))?;
+        check_provenance(&cloned, &bucket, &pinned.meta, &provenance)?;
+        Ok::<_, S3Error>(pinned)
+    })
+    .await
+    .map_err(|_| s3_error(500, "InternalError"))??;
+    let plan = evaluate_get_head(
+        &method,
+        &headers,
+        &pinned.meta,
+        if_match.as_ref(),
+        if_none_match.as_ref(),
+    )?;
+    let status = plan.status;
+    let offset = plan.offset;
+    let length = plan.length;
     let mut response = match status {
         StatusCode::PRECONDITION_FAILED => {
             crate::response::error_response(&method, &s3_error(412, "PreconditionFailed"), "")
@@ -250,7 +331,11 @@ pub async fn get(
             response
         }
     };
-    metadata_headers(response.headers_mut(), meta)?;
+    for (name, value) in &plan.headers {
+        let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| s3_error(500, "InternalError"))?;
+        set(response.headers_mut(), header_name, value)?;
+    }
     if method != Method::HEAD
         && matches!(
             status,
@@ -263,60 +348,63 @@ pub async fn get(
             "application/xml",
         )?;
     }
-    if let Some(value) = content_range {
-        set(response.headers_mut(), header::CONTENT_RANGE, &value)?;
-    }
-    if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT {
-        set(
-            response.headers_mut(),
-            header::CONTENT_LENGTH,
-            &length.to_string(),
-        )?;
-        if method != Method::HEAD && length > 0 {
-            if length <= inline_threshold {
-                let cloned = engine.clone();
-                let data = tokio::task::spawn_blocking(move || {
-                    cloned.read_slice_single_block(&pinned, offset, length)
-                })
-                .await
-                .map_err(|_| s3_error(500, "InternalError"))?
-                .map_err(storage_error)?;
-                *response.body_mut() = Full::new(data)
-                    .map_err(|never: Infallible| match never {})
-                    .boxed();
-            } else {
-                let cloned = engine.clone();
-                let pinned = tokio::task::spawn_blocking(move || {
-                    cloned.open_blob_reader(&pinned).map(|fd| (pinned, fd))
-                })
-                .await
-                .map_err(|_| s3_error(500, "InternalError"))?
-                .map_err(storage_error)?;
-                let end = offset
-                    .checked_add(length)
-                    .ok_or_else(|| s3_error(500, "InternalError"))?;
-                let (sender, receiver) = mpsc::channel(2);
-                tokio::task::spawn_blocking(move || {
-                    let (_pinned, fd) = pinned;
-                    let mut position = offset;
-                    while position < end {
-                        let count = (end - position).min(65_536);
-                        match engine.read_slice_chunk(fd.fd.as_fd(), position, count as usize) {
-                            Ok(bytes) => {
-                                if sender.blocking_send(Ok(bytes)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                let _ = sender.blocking_send(Err(io::Error::other(error)));
+    if (status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT)
+        && method != Method::HEAD
+        && length > 0
+    {
+        let reader = engine
+            .open_reader_async(&pinned)
+            .await
+            .map_err(storage_error)?;
+        if length <= inline_threshold {
+            let cloned = engine.clone();
+            let data = tokio::task::spawn_blocking(move || {
+                let _pinned = pinned;
+                cloned.read_slice_single_block_with_reader(&reader, offset, length)
+            })
+            .await
+            .map_err(|_| s3_error(500, "InternalError"))?
+            .map_err(storage_error)?;
+            *response.body_mut() = Full::new(data)
+                .map_err(|never: Infallible| match never {})
+                .boxed();
+        } else {
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| s3_error(500, "InternalError"))?;
+            let physical_end = reader
+                .base_offset
+                .checked_add(end)
+                .ok_or_else(|| s3_error(500, "InternalError"))?;
+            let physical_start = reader
+                .base_offset
+                .checked_add(offset)
+                .ok_or_else(|| s3_error(500, "InternalError"))?;
+            let (sender, receiver) = mpsc::channel(2);
+            tokio::task::spawn_blocking(move || {
+                let _pinned = pinned;
+                let mut position = physical_start;
+                while position < physical_end {
+                    let count = (physical_end - position).min(65_536);
+                    match engine.read_slice_chunk(
+                        reader.cached_fd.fd.as_fd(),
+                        position,
+                        count as usize,
+                    ) {
+                        Ok(bytes) => {
+                            if sender.blocking_send(Ok(bytes)).is_err() {
                                 break;
                             }
                         }
-                        position += count;
+                        Err(error) => {
+                            let _ = sender.blocking_send(Err(io::Error::other(error)));
+                            break;
+                        }
                     }
-                });
-                *response.body_mut() = StreamBody { receiver }.boxed();
-            }
+                    position += count;
+                }
+            });
+            *response.body_mut() = StreamBody { receiver }.boxed();
         }
     }
     Ok(response)
@@ -347,6 +435,7 @@ fn write_precondition(
 }
 
 /// Verifies and stages a PUT body before publishing it atomically.
+#[allow(clippy::too_many_arguments)]
 pub async fn put(
     engine: Arc<StorageEngine>,
     bucket: String,
@@ -355,6 +444,7 @@ pub async fn put(
     auth: soko_s3_core::sigv4::VerifiedAuth,
     secret: String,
     allow_unsigned: bool,
+    derivatives: Option<DerivativeHandle>,
 ) -> Result<Response<ResponseBody>, S3Error> {
     use std::io::Write;
     let headers = request.headers().clone();
@@ -368,23 +458,72 @@ pub async fn put(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    let cloned = engine.clone();
-    let mut writer = tokio::task::spawn_blocking(move || cloned.begin_blob_write(size))
+    let packed_threshold = engine.packed_threshold_bytes();
+    let try_packed = packed_threshold > 0 && size.is_none_or(|len| len < packed_threshold);
+
+    let mut packed_buf = if try_packed {
+        Vec::with_capacity(size.map_or(0, |n| (n as usize).min(65_536)))
+    } else {
+        Vec::new()
+    };
+    let mut writer: Option<soko_storage::StagedBlobWriter> = if try_packed {
+        None
+    } else {
+        let permit = engine
+            .write_maintenance_pool()
+            .acquire_batch(1, engine.fd_wait_timeout())
+            .await
+            .map_err(storage_error)?;
+        let cloned = engine.clone();
+        let w = tokio::task::spawn_blocking(move || {
+            cloned.begin_blob_write_with_permit(size, Some(permit))
+        })
         .await
         .map_err(|_| s3_error(500, "InternalError"))?
         .map_err(storage_error)?;
+        Some(w)
+    };
+
     let mut body = request.into_body();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| s3_error(400, "IncompleteBody"))?;
         if let Ok(bytes) = frame.into_data() {
             let decoded = verifier.feed(&bytes)?;
-            writer = tokio::task::spawn_blocking(move || {
-                writer.write_all(&decoded)?;
-                Ok::<_, io::Error>(writer)
-            })
-            .await
-            .map_err(|_| s3_error(500, "InternalError"))?
-            .map_err(|_| s3_error(500, "InternalError"))?;
+            if let Some(mut w) = writer.take() {
+                let w = tokio::task::spawn_blocking(move || {
+                    w.write_all(&decoded)?;
+                    Ok::<_, io::Error>(w)
+                })
+                .await
+                .map_err(|_| s3_error(500, "InternalError"))?
+                .map_err(|_| s3_error(500, "InternalError"))?;
+                writer = Some(w);
+            } else {
+                let next_len = (packed_buf.len() as u64).saturating_add(decoded.len() as u64);
+                if next_len < packed_threshold {
+                    packed_buf.extend_from_slice(&decoded);
+                } else {
+                    let permit = engine
+                        .write_maintenance_pool()
+                        .acquire_batch(1, engine.fd_wait_timeout())
+                        .await
+                        .map_err(storage_error)?;
+                    let cloned = engine.clone();
+                    let spilled = std::mem::take(&mut packed_buf);
+                    let w = tokio::task::spawn_blocking(move || {
+                        let mut w = cloned
+                            .begin_blob_write_with_permit(size, Some(permit))
+                            .map_err(storage_error)?;
+                        w.write_all(&spilled)
+                            .and_then(|()| w.write_all(&decoded))
+                            .map_err(|_| s3_error(500, "InternalError"))?;
+                        Ok::<_, S3Error>(w)
+                    })
+                    .await
+                    .map_err(|_| s3_error(500, "InternalError"))??;
+                    writer = Some(w);
+                }
+            }
         }
     }
     verifier.finish()?;
@@ -405,15 +544,43 @@ pub async fn put(
             );
         }
     }
-    let meta = tokio::task::spawn_blocking(move || {
-        let staged = writer.finish()?;
-        engine.publish_blob(&bucket, &key, staged, content_type, user_meta, |current| {
-            write_precondition(current, &headers, ConditionalMethod::Put, &conditions)
+    let bucket_for_deriv = bucket.clone();
+    let key_for_deriv = key.clone();
+    let meta = match writer {
+        Some(w) => tokio::task::spawn_blocking(move || {
+            let staged = w.finish()?;
+            engine.publish_blob(&bucket, &key, staged, content_type, user_meta, |current| {
+                write_precondition(current, &headers, ConditionalMethod::Put, &conditions)
+            })
         })
-    })
-    .await
-    .map_err(|_| s3_error(500, "InternalError"))?
-    .map_err(storage_error)?;
+        .await
+        .map_err(|_| s3_error(500, "InternalError"))?
+        .map_err(storage_error)?,
+        None => tokio::task::spawn_blocking(move || {
+            engine.put_packed(
+                &bucket,
+                &key,
+                &packed_buf,
+                content_type,
+                user_meta,
+                None,
+                |current| {
+                    write_precondition(current, &headers, ConditionalMethod::Put, &conditions)
+                },
+            )
+        })
+        .await
+        .map_err(|_| s3_error(500, "InternalError"))?
+        .map_err(storage_error)?,
+    };
+    if let Some(handle) = derivatives {
+        handle.enqueue_if_eligible(
+            bucket_for_deriv,
+            key_for_deriv,
+            meta.generation,
+            meta.content_type.clone(),
+        );
+    }
     let mut response = Response::new(
         Empty::<Bytes>::new()
             .map_err(|never: Infallible| match never {})
@@ -456,19 +623,32 @@ pub async fn copy(
     dst_bucket: String,
     dst_key: String,
     directive: soko_s3_core::auth::MetadataDirective,
-    headers: HeaderMap,
+    context: CopyRequestContext,
 ) -> Result<Response<ResponseBody>, S3Error> {
+    let CopyRequestContext {
+        headers,
+        provenance,
+        derivatives,
+    } = context;
     let source_tag_conditions = conditions(
         &headers,
         "x-amz-copy-source-if-match",
         "x-amz-copy-source-if-none-match",
     )?;
     let conditions = conditions(&headers, "if-match", "if-none-match")?;
+    let permit = engine
+        .write_maintenance_pool()
+        .acquire_batch(2, engine.fd_wait_timeout())
+        .await
+        .map_err(storage_error)?;
+    let dst_bucket_for_deriv = dst_bucket.clone();
+    let dst_key_for_deriv = dst_key.clone();
     let result = tokio::task::spawn_blocking(move || {
         let source = engine
             .get_pinned(&src_bucket, &src_key)
             .map_err(storage_error)?
             .ok_or_else(|| s3_error(404, "NoSuchKey"))?;
+        check_provenance(&engine, &src_bucket, &source.meta, &provenance)?;
         let mut source_conditions = HeaderMap::new();
         for (source_name, target_name) in [
             ("x-amz-copy-source-if-match", header::IF_MATCH),
@@ -525,7 +705,7 @@ pub async fn copy(
             (content_type, metadata)
         };
         engine
-            .copy_object(
+            .copy_object_with_permit(
                 &source,
                 &dst_bucket,
                 &dst_key,
@@ -534,11 +714,20 @@ pub async fn copy(
                 |current| {
                     write_precondition(current, &headers, ConditionalMethod::Put, &conditions)
                 },
+                Some(permit),
             )
             .map_err(storage_error)
     })
     .await
     .map_err(|_| s3_error(500, "InternalError"))??;
+    if let Some(handle) = derivatives {
+        handle.enqueue_if_eligible(
+            dst_bucket_for_deriv,
+            dst_key_for_deriv,
+            result.generation,
+            result.content_type.clone(),
+        );
+    }
     let body =
         soko_s3_core::xml::encode_copy_object_result_xml(&soko_s3_core::xml::CopyObjectResult {
             last_modified: Timestamp(result.last_modified)
@@ -553,6 +742,121 @@ pub async fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn anonymous() -> ProvenanceAuth {
+        ProvenanceAuth {
+            public_read: false,
+            sig_valid: false,
+            key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn packed_reads_and_derivative_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageEngine::open(soko_storage::StorageConfig::new(dir.path().into())).unwrap(),
+        );
+        engine.create_bucket("source", false).unwrap();
+        engine.create_bucket("dest", false).unwrap();
+        let source_id = engine.head_bucket("source").unwrap().bucket_id;
+        engine
+            .put_packed(
+                "dest",
+                "ordinary",
+                b"hello",
+                "text/plain".into(),
+                Default::default(),
+                None,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let meta = engine
+            .put_packed(
+                "dest",
+                "derived",
+                b"secret",
+                "text/plain".into(),
+                Default::default(),
+                Some(soko_storage::DerivedSource {
+                    src_bucket: "source".into(),
+                    src_bucket_id: source_id,
+                    src_key: "source-key".into(),
+                    src_generation: 1,
+                }),
+                |_| Ok(()),
+            )
+            .unwrap();
+        for threshold in [0, 100] {
+            let response = get(
+                engine.clone(),
+                "dest".into(),
+                "ordinary".into(),
+                Method::GET,
+                HeaderMap::new(),
+                threshold,
+                anonymous(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                Bytes::from_static(b"hello")
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&meta.etag).unwrap(),
+        );
+        for method in [Method::GET, Method::HEAD] {
+            let error = get(
+                engine.clone(),
+                "dest".into(),
+                "derived".into(),
+                method,
+                headers.clone(),
+                100,
+                anonymous(),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.code, "AccessDenied");
+        }
+        let error = copy(
+            engine.clone(),
+            "dest".into(),
+            "derived".into(),
+            "dest".into(),
+            "copy".into(),
+            soko_s3_core::auth::MetadataDirective::Copy,
+            CopyRequestContext {
+                headers: HeaderMap::new(),
+                provenance: anonymous(),
+                derivatives: None,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "AccessDenied");
+        engine.delete_bucket("source").unwrap();
+        engine.create_bucket("source", true).unwrap();
+        let error = get(
+            engine,
+            "dest".into(),
+            "derived".into(),
+            Method::HEAD,
+            HeaderMap::new(),
+            100,
+            anonymous(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "AccessDenied");
+    }
 
     #[test]
     fn etag_condition_parser_rejects_invalid_and_preserves_quoted_commas() {

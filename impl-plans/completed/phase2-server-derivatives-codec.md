@@ -1,7 +1,7 @@
 # Phase 2: Derivative Media Codecs, qpdf Hook, and Cross-Bucket Provenance Authorization
 
 **Plan ID**: `phase2-server-derivatives-codec`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/architecture.md#layer-breakdown` (Section 6), `design-docs/user-qa/qa-storage-defaults.md` (#2), Step 3 finding `P2-DERIVATIVE-LIST-VISIBILITY`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -92,9 +92,14 @@ Implement the pure media-generation and security-policy core of the optional non
 ---
 
 ## Completion Criteria
-- [ ] WebP thumbnail generation, isolated `qpdf --linearize` hook with graceful fallback, recursion guard, audience containment, and cross-bucket provenance authorization implemented in `derivatives_codec.rs`.
-- [ ] All `derivatives_codec` tests and clippy pass cleanly.
+- [x] WebP thumbnail generation, isolated `qpdf --linearize` hook with graceful fallback, recursion guard, audience containment, and cross-bucket provenance authorization implemented in `derivatives_codec.rs`.
+- [x] All `derivatives_codec` tests and clippy pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution).
+
+### Session: 2026-12-03 (implementation)
+- Implemented bounded thumbnail generation, qpdf execution, target and recursion checks, audience containment, and source-instance authorization.
+- Scoped nextest passed 6 tests and scoped clippy passed on the moving shared tree; logs are in `tmp/phase2-read-acceleration-20261203-1/phase2-server-derivatives-codec/`.
+- Independent review, serial integration verification, and downstream server wiring remain pending.

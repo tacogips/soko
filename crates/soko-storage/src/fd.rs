@@ -3,6 +3,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
     sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 use crate::{
@@ -65,6 +66,9 @@ impl PinnedDirs {
 pub struct FdBudget {
     pub fd_cache_size: usize,
     pub max_concurrent_reads: usize,
+    pub fixed_reserve: usize,
+    pub max_write_maintenance_fds: usize,
+    pub max_connections: usize,
 }
 impl FdBudget {
     pub fn calculate(
@@ -73,59 +77,208 @@ impl FdBudget {
         reads: usize,
         reserve: usize,
     ) -> Result<Self, StorageError> {
+        Self::calculate_phase2(limit, requested_cache, reads, reserve, None, false)
+    }
+    pub fn calculate_phase2(
+        limit: u64,
+        requested_cache: usize,
+        reads: usize,
+        reserve: usize,
+        custom_write_maintenance: Option<usize>,
+        derivatives_enabled: bool,
+    ) -> Result<Self, StorageError> {
         let fixed = 258_u64
             .checked_add(u64::try_from(reads).map_err(|_| StorageError::InsufficientFdLimit)?)
-            .and_then(|v| v.checked_add(reserve as u64))
+            .and_then(|v| v.checked_add(u64::try_from(reserve).ok()?))
             .ok_or(StorageError::InsufficientFdLimit)?;
-        if reads == 0 || fixed > limit {
+        let min_write = if derivatives_enabled { 4 } else { 2 };
+        let fixed_reserve = 16_usize;
+        if reads == 0 || fixed > limit || reserve < fixed_reserve + min_write + 1 {
+            return Err(StorageError::InsufficientFdLimit);
+        }
+        let max_write_maintenance_fds = custom_write_maintenance
+            .unwrap_or_else(|| 32.min(reserve - fixed_reserve - 1).max(min_write));
+        if max_write_maintenance_fds < min_write
+            || max_write_maintenance_fds >= reserve - fixed_reserve
+        {
             return Err(StorageError::InsufficientFdLimit);
         }
         let available = usize::try_from(limit - fixed).unwrap_or(usize::MAX);
+        let fd_cache_size = requested_cache.min(available);
+        if fd_cache_size < requested_cache {
+            tracing::warn!(
+                requested_cache,
+                fd_cache_size,
+                "FD cache size clamped by descriptor limit"
+            );
+        }
         Ok(Self {
-            fd_cache_size: requested_cache.min(available),
+            fd_cache_size,
             max_concurrent_reads: reads,
+            fixed_reserve,
+            max_write_maintenance_fds,
+            max_connections: reserve - fixed_reserve - max_write_maintenance_fds,
         })
     }
 }
 
-struct PermitState {
-    available: Mutex<usize>,
-    changed: Condvar,
+#[derive(Clone)]
+pub struct WriteMaintenancePool {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    capacity: usize,
 }
+pub struct WriteMaintenancePermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+impl WriteMaintenancePool {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+    fn validate(&self, count: u32) -> Result<(), StorageError> {
+        if count == 0 || count as usize > self.capacity {
+            return Err(StorageError::InvalidArgument(
+                "invalid maintenance permit count".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub async fn acquire_batch(
+        &self,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<WriteMaintenancePermit, StorageError> {
+        self.validate(count)?;
+        let permit = tokio::time::timeout(
+            timeout,
+            Arc::clone(&self.semaphore).acquire_many_owned(count),
+        )
+        .await
+        .map_err(|_| StorageError::SlowDown)?
+        .map_err(|_| StorageError::SlowDown)?;
+        Ok(WriteMaintenancePermit { _permit: permit })
+    }
+    pub fn try_acquire_batch(
+        &self,
+        count: u32,
+    ) -> Result<Option<WriteMaintenancePermit>, StorageError> {
+        self.validate(count)?;
+        Ok(Arc::clone(&self.semaphore)
+            .try_acquire_many_owned(count)
+            .ok()
+            .map(|permit| WriteMaintenancePermit { _permit: permit }))
+    }
+}
+
+pub use crate::lease::FileKey;
+pub struct CachedFd {
+    pub fd: OwnedFd,
+    _permit: FdPermit,
+}
+type CacheSlot = Arc<Mutex<Option<Arc<CachedFd>>>>;
+
 #[derive(Clone)]
 pub struct FdProvider {
-    state: Arc<PermitState>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    cache: Option<moka::sync::Cache<FileKey, CacheSlot>>,
 }
 pub struct FdPermit {
-    state: Arc<PermitState>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 impl FdProvider {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        Self::with_cache(0, capacity)
+    }
+    #[must_use]
+    pub fn with_cache(fd_cache_size: usize, max_concurrent_reads: usize) -> Self {
         Self {
-            state: Arc::new(PermitState {
-                available: Mutex::new(capacity),
-                changed: Condvar::new(),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(
+                fd_cache_size.saturating_add(max_concurrent_reads),
+            )),
+            cache: (fd_cache_size > 0).then(|| {
+                moka::sync::Cache::builder()
+                    .eviction_policy(moka::policy::EvictionPolicy::lru())
+                    .eviction_listener(|_, slot: CacheSlot, _| {
+                        let evicted = slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        drop(evicted);
+                    })
+                    .max_capacity(fd_cache_size as u64)
+                    .build()
             }),
         }
     }
-    pub fn acquire(&self) -> Result<FdPermit, StorageError> {
-        let mut available = self
-            .state
-            .available
-            .lock()
-            .map_err(|_| StorageError::Metadata("FD permit lock poisoned".into()))?;
-        while *available == 0 {
-            available = self
-                .state
-                .changed
-                .wait(available)
-                .map_err(|_| StorageError::Metadata("FD permit lock poisoned".into()))?;
-        }
-        *available -= 1;
-        Ok(FdPermit {
-            state: Arc::clone(&self.state),
+    pub fn get_cached(&self, key: &FileKey) -> Option<Arc<CachedFd>> {
+        self.cache
+            .as_ref()
+            .and_then(|cache| cache.get(key))
+            .and_then(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+    }
+    pub fn try_acquire_permit(&self) -> Option<FdPermit> {
+        let acquire = || {
+            Arc::clone(&self.semaphore)
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| FdPermit { _permit: permit })
+        };
+        acquire().or_else(|| {
+            self.run_pending_tasks();
+            acquire()
         })
+    }
+    pub async fn acquire_permit_async(&self, timeout: Duration) -> Result<FdPermit, StorageError> {
+        if let Some(permit) = self.try_acquire_permit() {
+            return Ok(permit);
+        }
+        let permit = tokio::time::timeout(timeout, Arc::clone(&self.semaphore).acquire_owned())
+            .await
+            .map_err(|_| StorageError::SlowDown)?
+            .map_err(|_| StorageError::SlowDown)?;
+        Ok(FdPermit { _permit: permit })
+    }
+    pub fn open_with_permit(
+        &self,
+        key: FileKey,
+        permit: FdPermit,
+        io: &dyn PlatformIo,
+        dir: BorrowedFd<'_>,
+        name: &str,
+    ) -> Result<Arc<CachedFd>, StorageError> {
+        let fd = io.openat_read(dir, name)?;
+        let fd = Arc::new(CachedFd {
+            fd,
+            _permit: permit,
+        });
+        if let Some(cache) = &self.cache {
+            cache.insert(key, Arc::new(Mutex::new(Some(Arc::clone(&fd)))));
+            cache.run_pending_tasks();
+        }
+        Ok(fd)
+    }
+    pub fn invalidate(&self, key: &FileKey) {
+        if let Some(cache) = &self.cache {
+            cache.invalidate(key);
+            cache.run_pending_tasks();
+        }
+    }
+    pub fn run_pending_tasks(&self) {
+        if let Some(cache) = &self.cache {
+            cache.run_pending_tasks();
+        }
+    }
+    #[must_use]
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
     }
     pub fn open(
         &self,
@@ -133,20 +286,12 @@ impl FdProvider {
         dir: BorrowedFd<'_>,
         name: &str,
     ) -> Result<PinnedBlobFd, StorageError> {
-        let permit = self.acquire()?;
+        let permit = self.try_acquire_permit().ok_or(StorageError::SlowDown)?;
         let fd = io.openat_read(dir, name)?;
         Ok(PinnedBlobFd {
             fd,
             _permit: permit,
         })
-    }
-}
-impl Drop for FdPermit {
-    fn drop(&mut self) {
-        if let Ok(mut available) = self.state.available.lock() {
-            *available += 1;
-            self.state.changed.notify_one();
-        }
     }
 }
 pub struct PinnedBlobFd {

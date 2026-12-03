@@ -131,8 +131,8 @@ Wire `moka` FD caching + off-pool `FdPermit` / `WriteMaintenancePool` admission,
 ---
 
 ## Completion Criteria
-- [ ] Packed writes, reads, deletes, multipart dereferencing, fast `CopyObject`, and `list_objects_v2_filtered` work end-to-end in `soko-storage`.
-- [ ] Committed-reference-first startup recovery, online/offline compaction with lease draining, and non-mutating `verify_offline` pass all fault/recovery tests.
+- [x] Packed writes, reads, deletes, multipart dereferencing, fast `CopyObject`, and `list_objects_v2_filtered` work end-to-end in `soko-storage`.
+- [x] Committed-reference-first startup recovery, online/offline compaction with lease draining, and non-mutating `verify_offline` pass all fault/recovery tests.
 - [x] Every file in `crates/soko-storage/src/` is under 1000 lines.
 - [x] `cargo nextest run -p soko-storage` and `cargo clippy -p soko-storage --all-targets -- -D warnings` pass cleanly.
 
@@ -144,3 +144,13 @@ Wire `moka` FD caching + off-pool `FdPermit` / `WriteMaintenancePool` admission,
 - Implemented packed publication and recovery, FD admission, filtered listing, copy, compaction, and offline verification with focused regression tests.
 - Final-source storage nextest passed 55 tests and clippy passed; complete logs are recorded in the plan-local evidence directory.
 - Offline verification still returns a generic `CorruptedObject` for an oversized segment tail. The required actual and committed length diagnostic needs an error-type change in `crates/soko-storage/src/config.rs`, outside this plan's write paths. Completion remains pending resolution and final review.
+
+### Session: 2026-12-03 (diagnostic amendment)
+- Superseded the preceding ownership blocker using the existing `RepairRequired` variant; oversized-tail diagnostics now include the segment name and both lengths without modifying the file. Short segments remain corruption errors.
+- Storage nextest passed 55/55 and clippy passed; see `tmp/phase2-read-acceleration-20261203-1/phase2-storage-engine-integration/nextest-amendment-2.log` and `clippy-amendment-2.log`. Scoped rustfmt and source-size checks passed. Formal review and subsequent workflow steps remain pending.
+
+### Session: 2026-12-03 (adversarial revisions)
+- P2-SEI-001: retire empty candidate segments directly, respecting reader leases; regressions check files and segment rows.
+- P2-SEI-002: seal fenced and duplicate active segments and reconcile uncertain commit outcomes from redb; fault tests cover rollback, committed data, and failed truncation.
+- P2-SEI-003: enforce source identity and monotonic generation before stale-instance refresh; packed and blob publication regressions cover bucket recreation.
+- Final storage nextest passed 59/59 and clippy passed; logs: `tmp/phase2-read-acceleration-20261203-1/phase2-storage-engine-integration/nextest-final-author-3.log` and `clippy-final-author-3.log`. Scoped formatting and file-size checks passed. Independent review remains pending.

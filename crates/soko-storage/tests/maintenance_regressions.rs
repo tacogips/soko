@@ -63,6 +63,7 @@ fn make_segment(committed_len: u64, bytes: &[u8]) -> tempfile::TempDir {
     {
         let mut table = txn.open_table(meta::SEGMENTS).unwrap();
         let bytes = meta::encode(&SegmentMeta {
+            state: soko_storage::SegmentState::Active,
             committed_len,
             live_bytes: 0,
         })

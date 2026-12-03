@@ -19,6 +19,12 @@ workspace = true
 [dependencies]
 soko-s3-core = { path = "../soko-s3-core" }
 soko-storage = { path = "../soko-storage" }
+libc.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
+image.workspace = true
+tempfile.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -39,7 +45,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+rcgen.workspace = true
 time.workspace = true
 serde_json.workspace = true
 soko-client = { path = "../soko-client" }

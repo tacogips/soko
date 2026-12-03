@@ -41,6 +41,7 @@ fn fd_budget_clamps_cache_and_rejects_insufficient_limits() {
 fn leased_location_cannot_be_reclaimed_until_all_readers_drop() {
     let id = [42; 16];
     let meta = Arc::new(ObjectMeta {
+        derived_source: None,
         generation: 1,
         location: ObjectLocation::Blob { blob_id: id },
         size: 3,

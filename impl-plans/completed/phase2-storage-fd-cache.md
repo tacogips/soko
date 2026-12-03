@@ -1,7 +1,7 @@
 # Phase 2: soko-storage Moka FD LRU Cache, Off-Pool Admission, and Reserve Budgeting
 
 **Plan ID**: `phase2-storage-fd-cache`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-storage-engine.md#reader-pinning--reclamation-safety` (includes Step 3 finding `P2-FD-POOL-PROGRESS`)
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -87,12 +87,22 @@ Upgrade `soko-storage`'s `FdBudget`, `FdProvider`, and `StagedBlobWriter` to del
 ---
 
 ## Completion Criteria
-- [ ] `FdBudget::calculate_phase2` partitions `reserve` and enforces `RLIMIT_NOFILE` ceiling.
-- [ ] `WriteMaintenancePool` implements FIFO all-or-nothing batch acquisition with `SlowDown` timeout.
-- [ ] `FdProvider` implements `moka` LRU caching, `fd_cache_size == 0` bypass, `invalidate`, and deadlock-free off-disk-pool permit admission.
-- [ ] `StagedBlobWriter::new_with_pinned_dirs` uses `Arc<PinnedDirs>` (1-FD footprint) + best-effort `preallocate`.
-- [ ] All `fd_cache_and_budget` tests (including 1-disk-worker saturation regression) and clippy pass cleanly.
+- [x] `FdBudget::calculate_phase2` partitions `reserve` and enforces `RLIMIT_NOFILE` ceiling.
+- [x] `WriteMaintenancePool` implements FIFO all-or-nothing batch acquisition with `SlowDown` timeout.
+- [x] `FdProvider` implements `moka` LRU caching, `fd_cache_size == 0` bypass, `invalidate`, and deadlock-free off-disk-pool permit admission.
+- [x] `StagedBlobWriter::new_with_pinned_dirs` uses `Arc<PinnedDirs>` (1-FD footprint) + best-effort `preallocate`.
+- [x] All `fd_cache_and_budget` tests (including 1-disk-worker saturation regression) and clippy pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution).
+
+### Session: 2026-12-03 — implementation
+- Implemented FD budgeting, FIFO maintenance permits, off-pool read admission, LRU caching and pinned staging with best-effort preallocation.
+- Scoped nextest passed 5/5, staging unit test passed 1/1, and scoped clippy passed; logs are under `tmp/phase2-read-acceleration-20261203-1/phase2-storage-fd-cache/`.
+- Independent review and downstream engine integration remain pending.
+
+### Session: 2026-12-03 — FD-CACHE-001 review repair
+- Flush cache eviction after insertion and release evicted descriptors outside the slot mutex. The single-worker regression now uses a real cached descriptor and requires waiter progress without read-completion invalidation.
+- Final scoped nextest passed 6/6: `tmp/phase2-read-acceleration-20261203-1/phase2-storage-fd-cache/nextest-review-fix-2.log`. Scoped clippy passed: `tmp/phase2-read-acceleration-20261203-1/phase2-storage-fd-cache/clippy-review-fix-1.log`.
+- Independent re-review remains pending.

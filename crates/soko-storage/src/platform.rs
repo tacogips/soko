@@ -7,6 +7,50 @@ use crate::config::SyncMode;
 use rustix::fs::{AtFlags, Mode, OFlags};
 
 pub trait PlatformIo: Send + Sync {
+    fn preallocate(&self, _fd: BorrowedFd<'_>, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn clone_file_into_tmp(
+        &self,
+        _src_dir: BorrowedFd<'_>,
+        _src_name: &str,
+        _tmp_dir: BorrowedFd<'_>,
+        _tmp_name: &str,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn openat_read_nocache(&self, dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
+        self.openat_read(dir, name)
+    }
+    fn openat_segment_rw(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &str,
+        create: bool,
+        _cold_write: bool,
+    ) -> io::Result<OwnedFd> {
+        let mut flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        rustix::fs::openat(dir, name, flags, Mode::RUSR | Mode::WUSR).map_err(Into::into)
+    }
+    fn pwrite_all(&self, fd: BorrowedFd<'_>, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = rustix::io::pwrite(fd, buf, offset)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            offset = offset
+                .checked_add(n as u64)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+    fn ftruncate_file(&self, fd: BorrowedFd<'_>, len: u64) -> io::Result<()> {
+        rustix::fs::ftruncate(fd, len).map_err(Into::into)
+    }
     fn sync_file(&self, fd: BorrowedFd<'_>, mode: SyncMode) -> io::Result<()>;
     fn sync_dir(&self, fd: BorrowedFd<'_>, mode: SyncMode) -> io::Result<()>;
     fn pread(&self, fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> io::Result<usize>;
@@ -44,7 +88,167 @@ fn mac_fcntl(fd: BorrowedFd<'_>, command: libc::c_int, value: libc::c_int) -> io
     }
 }
 
+fn unsupported(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == libc::EOPNOTSUPP || code == libc::ENOTSUP || code == libc::EXDEV || code == libc::EINVAL || code == libc::ENOSYS)
+}
+
 impl PlatformIo for NativePlatformIo {
+    fn preallocate(&self, fd: BorrowedFd<'_>, len: u64) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return Ok(());
+        }
+        let length =
+            i64::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        #[cfg(target_os = "linux")]
+        let result =
+            unsafe { libc::fallocate(fd.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, length) };
+        #[cfg(target_os = "macos")]
+        let result = {
+            let mut store = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: length,
+                fst_bytesalloc: 0,
+            };
+            let mut result =
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+            if result == -1 {
+                store.fst_flags = libc::F_ALLOCATEALL;
+                result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+            }
+            result
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if unsupported(&error) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+    fn clone_file_into_tmp(
+        &self,
+        src_dir: BorrowedFd<'_>,
+        src_name: &str,
+        tmp_dir: BorrowedFd<'_>,
+        tmp_name: &str,
+    ) -> io::Result<bool> {
+        use std::{ffi::CString, os::fd::AsRawFd};
+        let src_name =
+            CString::new(src_name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let tmp_name_c =
+            CString::new(tmp_name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        #[cfg(target_os = "macos")]
+        {
+            let result = unsafe {
+                libc::clonefileat(
+                    src_dir.as_raw_fd(),
+                    src_name.as_ptr(),
+                    tmp_dir.as_raw_fd(),
+                    tmp_name_c.as_ptr(),
+                    0,
+                )
+            };
+            if result == 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            if unsupported(&error) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let src = rustix::fs::openat(
+                src_dir,
+                src_name.as_c_str(),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?;
+            let dst = rustix::fs::openat(
+                tmp_dir,
+                tmp_name_c.as_c_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            let result = (|| -> io::Result<()> {
+                if unsafe { libc::ioctl(dst.as_raw_fd(), 0x40049409, src.as_raw_fd()) } == 0 {
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if !unsupported(&error) {
+                    return Err(error);
+                }
+                loop {
+                    let n = unsafe {
+                        libc::copy_file_range(
+                            src.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            dst.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            1024 * 1024,
+                            0,
+                        )
+                    };
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    if n < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            })();
+            drop(dst);
+            match result {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    self.unlinkat_file(tmp_dir, tmp_name)?;
+                    if unsupported(&error) {
+                        Ok(false)
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+    fn openat_read_nocache(&self, dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
+        let fd = self.openat_read(dir, name)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsFd;
+            mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1)?;
+        }
+        Ok(fd)
+    }
+    fn openat_segment_rw(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &str,
+        create: bool,
+        cold_write: bool,
+    ) -> io::Result<OwnedFd> {
+        let mut flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        let fd = rustix::fs::openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?;
+        #[cfg(target_os = "macos")]
+        if cold_write {
+            use std::os::fd::AsFd;
+            mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1)?;
+        }
+        #[cfg(target_os = "linux")]
+        let _ = cold_write;
+        Ok(fd)
+    }
+
     fn sync_file(&self, fd: BorrowedFd<'_>, mode: SyncMode) -> io::Result<()> {
         if mode == SyncMode::Relaxed {
             return Ok(());

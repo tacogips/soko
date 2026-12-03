@@ -108,10 +108,21 @@ Implement the self-contained raw HTTP/1.1 request-framing gate, `PrefixedIo` Hyp
 ---
 
 ## Completion Criteria
-- [ ] `PrefixedIo` and unified body-free `try_parse_eligible_request` gate implemented per `P2-HTTP-FRAMING`.
-- [ ] Darwin (`TCP_NOPUSH` + header loop + `hdtr=NULL` bounded `sendfile` + 0-byte bypass) and Linux (`TCP_CORK` + `sendfile`) implemented cleanly with RAII cork/nopush guards and `poll(POLLOUT)` on `EAGAIN`.
-- [ ] All `sendfile_framing` tests and clippy pass cleanly.
+- [x] `PrefixedIo` and unified body-free `try_parse_eligible_request` gate implemented per `P2-HTTP-FRAMING`.
+- [x] Darwin (`TCP_NOPUSH` + header loop + `hdtr=NULL` bounded `sendfile` + 0-byte bypass) and Linux (`TCP_CORK` + `sendfile`) implemented cleanly with RAII cork/nopush guards and `poll(POLLOUT)` on `EAGAIN`.
+- [x] All `sendfile_framing` tests and clippy pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution).
+
+### Session: 2026-12-03 implementation
+- Implemented the framing parser, prefix replay adapter, raw response writer, and bounded Darwin/Linux transfer primitives; added loopback framing and transfer tests. Route authorization and connection integration remain with `phase2-server-wiring`.
+- Required verification remains blocked on concurrently modified sibling files: `crates/soko-client/src/transport.rs` fails compilation and `crates/soko-storage/src/io_ops.rs` fails Clippy. Final attempt logs are in `tmp/phase2-read-acceleration-20261203-1/phase2-server-sendfile/nextest-final.log` and `clippy-final.log`. Re-run both plan commands after those files are repaired; completion criteria remain unchecked pending passing verification and review.
+
+### Session: 2026-12-03 verification redispatch
+- The scoped `sendfile_framing` nextest gate passed 6/6 and scoped Clippy passed with `-D warnings`; complete logs are `tmp/phase2-read-acceleration-20261203-1/phase2-server-sendfile/nextest-redispatch.log` and `clippy-redispatch.log`. The earlier sibling compilation and lint blockers are resolved on the current shared tree. Formal review and downstream wiring remain separate workflow steps.
+
+### Session: 2026-12-03 TCP_NOPUSH repair
+- Addressed `SENDFILE-NOPUSH-FLUSH-001`: a macOS zero-byte send triggers flush after clearing TCP_NOPUSH; the loopback test now verifies sequential exact responses on one open socket with a two-second deadline.
+- Scoped nextest passed 6/6 in 0.142 seconds; scoped Clippy and rustfmt check passed. Complete logs: `tmp/phase2-read-acceleration-20261203-1/phase2-server-sendfile/nextest-nopush-repair.log`, `clippy-nopush-repair.log`, and `rustfmt-nopush-repair.log` in the same directory. Independent review remains pending.

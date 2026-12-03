@@ -67,6 +67,18 @@ impl LeaseTable {
             .get(&key)
             .is_some_and(|entry| entry.pending && entry.readers == 0)
     }
+    pub fn clear_reclaimed(&self, key: FileKey) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.pending && entry.readers == 0)
+        {
+            entries.remove(&key);
+        }
+    }
 }
 impl Drop for LocationLease {
     fn drop(&mut self) {

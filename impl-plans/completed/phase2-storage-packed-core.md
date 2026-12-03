@@ -102,10 +102,20 @@ Implement the self-contained Packed Object Storage binary record format (`SKP1` 
 ---
 
 ## Completion Criteria
-- [ ] `packed.rs` implements 40-byte `SKP1` codec, `verify_packed_record`, rotation, and write/rollback helpers.
-- [ ] `compaction.rs` implements eligibility checks and streaming CRC-verified record relocation preserving `generation`.
-- [ ] All `packed_codec_unit` tests and clippy pass cleanly.
+- [x] `packed.rs` implements 40-byte `SKP1` codec, `verify_packed_record`, rotation, and write/rollback helpers.
+- [x] `compaction.rs` implements eligibility checks and streaming CRC-verified record relocation preserving `generation`.
+- [x] All `packed_codec_unit` tests and clippy pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution).
+
+### Session: 2026-12-03 — implementation
+- Implemented the packed record codec, verification, rotation, append/rollback helpers, and streaming compaction helpers.
+- Scoped packed codec tests passed: 4/4 (see plan-local `nextest.log`).
+- Scoped Clippy exited 101 on sibling-owned `crates/soko-storage/src/io_ops.rs:125` (`clippy::too_many_arguments`); rerun after the owning plan resolves it.
+- Formal review and integration remain downstream.
+
+### Session: 2026-12-03 — verification rerun
+- Scoped packed codec tests passed 4/4 (`nextest-redispatch.log`).
+- Scoped Clippy passed (`clippy-redispatch.log`); the earlier sibling-owned diagnostic no longer blocks the gate.

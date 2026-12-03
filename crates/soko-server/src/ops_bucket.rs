@@ -9,7 +9,7 @@ use http::{Request, Response};
 use hyper::body::Incoming;
 use soko_s3_core::{
     sigv4::VerifiedAuth,
-    types::{ObjectKey, S3Error, Timestamp},
+    types::{KeyEntry, ObjectKey, S3Error, Timestamp},
     xml::{
         DeleteError, DeleteObjectsResult, ListObjectsV2Result, ObjectItem,
         encode_delete_objects_result_xml, encode_list_objects_v2_xml,
@@ -24,13 +24,32 @@ pub async fn list(
     bucket: String,
     options: ListObjectsOptions,
     max_keys: u32,
+    config_public_read: bool,
+    sig_valid: bool,
+    key: Option<KeyEntry>,
 ) -> Result<Response<ResponseBody>, S3Error> {
     let prefix = options.prefix.clone();
     let bucket_copy = bucket.clone();
-    let page = tokio::task::spawn_blocking(move || engine.list_objects_v2(&bucket_copy, &options))
-        .await
-        .map_err(|_| s3_error(500, "InternalError"))?
-        .map_err(storage_error)?;
+    let page = tokio::task::spawn_blocking(move || {
+        engine.list_objects_v2_filtered(&bucket_copy, &options, |meta, lookup| {
+            let source = meta.derived_source.as_ref();
+            let source_meta = source
+                .map(|source| lookup(&source.src_bucket))
+                .transpose()?
+                .flatten();
+            Ok(crate::derivatives_codec::authorize_cross_bucket_provenance(
+                &bucket_copy,
+                source,
+                source_meta.as_ref(),
+                config_public_read,
+                sig_valid,
+                key.as_ref(),
+            ))
+        })
+    })
+    .await
+    .map_err(|_| s3_error(500, "InternalError"))?
+    .map_err(storage_error)?;
     let mut contents = Vec::new();
     for (key, meta) in page.objects {
         contents.push(ObjectItem {

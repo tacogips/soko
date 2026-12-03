@@ -7,34 +7,40 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use soko_s3_core::{
     auth::{AuthDecision, ResolvedRoute, authorize_server, resolve_route},
     sigv4::verify_request,
     types::{BucketScope, HttpRequestHead, S3Error, S3Op, Timestamp},
     xml::{BucketItem, encode_list_buckets_xml},
 };
-use soko_storage::{StorageEngine, StorageError};
+use soko_storage::{CompactOptions, StorageEngine, StorageError};
 use tokio::{
     net::TcpListener,
-    sync::oneshot,
+    sync::{Semaphore, oneshot},
     task::{JoinHandle, JoinSet},
 };
 
 use crate::{
-    config::ServerConfig,
+    config::{ServerConfig, ZeroCopyMode},
+    derivatives::{DerivativeHandle, spawn_derivative_worker},
+    ops_object::ProvenanceAuth,
     response::{ResponseBody, error_response},
 };
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+pub(crate) type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+pub(crate) fn next_request_id() -> String {
+    REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed).to_string()
+}
 
 /// A running listener that can be stopped cleanly.
 pub struct RunningServer {
@@ -77,36 +83,181 @@ pub async fn start_server_with_clock(
     clock: Clock,
 ) -> anyhow::Result<RunningServer> {
     config.validate()?;
+    let tls = match (&config.tls_cert, &config.tls_key) {
+        (Some(cert), Some(key)) => Some(crate::tls::build_tls_acceptor(cert, key)?),
+        _ => None,
+    };
     let listener = TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
     let config = Arc::new(config);
+
+    let (derivatives, deriv_shutdown, deriv_task) = if config.derivatives.enabled {
+        let (tx, rx) = oneshot::channel();
+        let (handle, task) = spawn_derivative_worker(config.clone(), engine.clone(), rx);
+        (Some(handle), Some(tx), Some(task))
+    } else {
+        (None, None, None)
+    };
+
+    let (compact_shutdown, compact_task) = if config.compact_interval_secs > 0 {
+        let (tx, rx) = oneshot::channel();
+        let task = spawn_compaction_timer(
+            engine.clone(),
+            config.compact_interval_secs,
+            config.compact_dead_ratio,
+            rx,
+        );
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
+    };
+
+    let conn_sem = Arc::new(Semaphore::new(engine.max_connections()));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
         let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
-                    let (config, engine, clock) = (config.clone(), engine.clone(), clock.clone());
-                    connections.spawn(async move {
-                        let service = service_fn(move |request| {
-                            handle_request(request, config.clone(), engine.clone(), clock.clone())
-                        });
-                        let _ = http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), service).await;
-                    });
+        'accept: loop {
+            let permit = tokio::select! {
+                _ = &mut shutdown_rx => break 'accept,
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                acquired = conn_sem.clone().acquire_owned() => match acquired {
+                    Ok(permit) => permit,
+                    Err(_) => break 'accept,
+                },
+            };
+            let (stream, _) = loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        drop(permit);
+                        break 'accept;
+                    }
+                    accepted = listener.accept() => break accepted?,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 }
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            }
+            };
+            let (config, engine, clock) = (config.clone(), engine.clone(), clock.clone());
+            let tls = tls.clone();
+            let derivatives = derivatives.clone();
+            connections.spawn(async move {
+                // Declare permit before the inner block so TcpStream drops before permit.
+                let _permit = permit;
+                {
+                    if let Some(acceptor) = tls {
+                        let service = service_fn(move |request| {
+                            handle_request(
+                                request,
+                                config.clone(),
+                                engine.clone(),
+                                clock.clone(),
+                                true,
+                                derivatives.clone(),
+                            )
+                        });
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            let builder =
+                                hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                            let _ = builder
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
+                        }
+                    } else if config.zero_copy == ZeroCopyMode::Auto {
+                        crate::fast_read::serve_plaintext_connection(
+                            stream,
+                            config,
+                            engine,
+                            clock,
+                            derivatives,
+                        )
+                        .await;
+                    } else {
+                        let service = service_fn(move |request| {
+                            handle_request(
+                                request,
+                                config.clone(),
+                                engine.clone(),
+                                clock.clone(),
+                                false,
+                                derivatives.clone(),
+                            )
+                        });
+                        let _ = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    }
+                }
+            });
         }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
+        if let Some(tx) = compact_shutdown {
+            let _ = tx.send(());
+        }
+        if let Some(task) = compact_task {
+            let _ = task.await;
+        }
+        if let Some(tx) = deriv_shutdown {
+            let _ = tx.send(());
+        }
+        if let Some(task) = deriv_task {
+            let _ = task.await;
+        }
         Ok(())
     });
     Ok(RunningServer {
         addr,
         shutdown_tx,
         handle,
+    })
+}
+
+fn spawn_compaction_timer(
+    engine: Arc<StorageEngine>,
+    interval_secs: u64,
+    min_dead_ratio: f64,
+    mut shutdown: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate initial tick at startup.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = interval.tick() => {
+                    let permit = tokio::select! {
+                        _ = &mut shutdown => break,
+                        acquired = engine
+                            .write_maintenance_pool()
+                            .acquire_batch(2, engine.fd_wait_timeout()) => match acquired {
+                                Ok(permit) => permit,
+                                Err(err) => {
+                                    tracing::warn!(?err, "background compaction skipped: permit unavailable");
+                                    continue;
+                                }
+                            },
+                    };
+                    let engine_clone = Arc::clone(&engine);
+                    let result = tokio::task::spawn_blocking(move || {
+                        engine_clone.run_compaction(
+                            &CompactOptions {
+                                min_dead_ratio,
+                                force: false,
+                                seal_active: false,
+                            },
+                            Some(permit),
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => tracing::warn!(?err, "background compaction failed"),
+                        Err(err) => tracing::warn!(?err, "background compaction task failed"),
+                    }
+                }
+            }
+        }
     })
 }
 
@@ -153,19 +304,69 @@ pub(crate) fn storage_error(error: StorageError) -> S3Error {
         StorageError::PreconditionFailed => s3_error(412, "PreconditionFailed"),
         StorageError::BucketAlreadyExists => s3_error(409, "BucketAlreadyExists"),
         StorageError::BucketNotEmpty => s3_error(409, "BucketNotEmpty"),
+        StorageError::SlowDown => s3_error(503, "SlowDown"),
         _ => s3_error(500, "InternalError"),
     }
 }
 
-async fn handle_request(
+pub(crate) async fn authorize_read_request(
+    head: &HttpRequestHead,
+    bucket: &str,
+    operation: S3Op,
+    config: &ServerConfig,
+    engine: &Arc<StorageEngine>,
+    clock: &Clock,
+    is_tls: bool,
+) -> Result<ProvenanceAuth, S3Error> {
+    let verified = verify_request(
+        head,
+        &config.region,
+        clock(),
+        config.allow_unsigned_payload,
+        is_tls,
+        false,
+        |id| config.keys.get(id),
+    );
+    let bucket_name = bucket.to_owned();
+    let cloned = Arc::clone(engine);
+    let bucket_public = tokio::task::spawn_blocking(move || {
+        cloned
+            .head_bucket(&bucket_name)
+            .is_ok_and(|meta| meta.public_read)
+    })
+    .await
+    .unwrap_or(false);
+    let public_read = config.public_read || bucket_public;
+    let auth = match verified {
+        Ok(auth) => Some(auth),
+        Err(_) if public_read => None,
+        Err(error) => return Err(error),
+    };
+    let key = auth
+        .as_ref()
+        .and_then(|auth| config.keys.get(&auth.access_key_id));
+    if authorize_server(public_read, auth.is_some(), key, bucket, operation) != AuthDecision::Allow
+    {
+        return Err(s3_error(403, "AccessDenied"));
+    }
+    Ok(ProvenanceAuth {
+        public_read: config.public_read,
+        sig_valid: auth.is_some(),
+        key: key.cloned(),
+    })
+}
+
+pub(crate) async fn handle_request(
     request: Request<Incoming>,
     config: Arc<ServerConfig>,
     engine: Arc<StorageEngine>,
     clock: Clock,
+    is_tls: bool,
+    derivatives: Option<DerivativeHandle>,
 ) -> Result<Response<ResponseBody>, Infallible> {
-    let request_id = REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed).to_string();
+    let request_id = next_request_id();
     let method = request.method().clone();
-    let result = process_request(request, config, engine, clock).await;
+    let result = process_request(request, config, engine, clock, is_tls, derivatives).await;
     let mut response = match result {
         Ok(response) => response,
         Err(error) => error_response(&method, &error, &request_id),
@@ -181,8 +382,10 @@ async fn process_request(
     config: Arc<ServerConfig>,
     engine: Arc<StorageEngine>,
     clock: Clock,
+    is_tls: bool,
+    derivatives: Option<DerivativeHandle>,
 ) -> Result<Response<ResponseBody>, S3Error> {
-    let head = HttpRequestHead {
+    let mut head = HttpRequestHead {
         method: request.method().clone(),
         uri: request.uri().to_string(),
         headers: request
@@ -196,6 +399,8 @@ async fn process_request(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| s3_error(400, "InvalidRequest"))?,
     };
+    crate::tls::normalize_request_host(request.uri(), &mut head.headers)?;
+    let effective_allow_unsigned = is_tls || config.allow_unsigned_payload;
     let route = resolve_route(&head, &config.virtual_host_domains)?;
     let has_body = matches!(
         route,
@@ -209,7 +414,7 @@ async fn process_request(
         &config.region,
         clock(),
         config.allow_unsigned_payload,
-        false,
+        is_tls,
         has_body,
         |id| config.keys.get(id),
     );
@@ -270,6 +475,11 @@ async fn process_request(
     {
         return Err(s3_error(403, "AccessDenied"));
     }
+    let provenance = crate::ops_object::ProvenanceAuth {
+        public_read: config.public_read,
+        sig_valid: auth.is_some(),
+        key: key.cloned(),
+    };
     if let ResolvedRoute::CopyObject {
         src_bucket,
         src_key,
@@ -307,7 +517,11 @@ async fn process_request(
             dst_bucket.as_str().to_owned(),
             dst_key.as_str().to_owned(),
             *metadata_directive,
-            request.headers().clone(),
+            crate::ops_object::CopyRequestContext {
+                headers: request.headers().clone(),
+                provenance,
+                derivatives,
+            },
         )
         .await;
     }
@@ -327,8 +541,16 @@ async fn process_request(
                 continuation_token: continuation_token.clone(),
                 max_keys: Some(*max_keys as usize),
             };
-            return crate::ops_bucket::list(engine, bucket.as_str().to_owned(), options, *max_keys)
-                .await;
+            return crate::ops_bucket::list(
+                engine,
+                bucket.as_str().to_owned(),
+                options,
+                *max_keys,
+                config.public_read,
+                auth.is_some(),
+                key.cloned(),
+            )
+            .await;
         }
         ResolvedRoute::DeleteObjects { bucket } => {
             let auth = auth.ok_or_else(|| s3_error(403, "AccessDenied"))?;
@@ -344,7 +566,7 @@ async fn process_request(
                 request,
                 auth,
                 secret,
-                config.allow_unsigned_payload,
+                effective_allow_unsigned,
             )
             .await;
         }
@@ -396,7 +618,7 @@ async fn process_request(
                 crate::ops_multipart::BodyAuth {
                     auth,
                     secret,
-                    allow_unsigned: config.allow_unsigned_payload,
+                    allow_unsigned: effective_allow_unsigned,
                 },
             )
             .await;
@@ -422,8 +644,9 @@ async fn process_request(
                 crate::ops_multipart::BodyAuth {
                     auth,
                     secret,
-                    allow_unsigned: config.allow_unsigned_payload,
+                    allow_unsigned: effective_allow_unsigned,
                 },
+                derivatives,
             )
             .await;
         }
@@ -445,7 +668,8 @@ async fn process_request(
                 request,
                 auth,
                 secret,
-                config.allow_unsigned_payload,
+                effective_allow_unsigned,
+                derivatives,
             )
             .await;
         }
@@ -469,6 +693,7 @@ async fn process_request(
                 request.method().clone(),
                 request.headers().clone(),
                 config.inline_read_threshold,
+                provenance,
             )
             .await;
         }

@@ -27,6 +27,7 @@ pub struct SokoClientBuilder {
     concurrency: usize,
     max_retries: u32,
     transport: Option<Arc<dyn AsyncTransport>>,
+    ca_cert_pem: Option<Vec<u8>>,
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 impl SokoClientBuilder {
@@ -44,6 +45,7 @@ impl SokoClientBuilder {
             concurrency: 8,
             max_retries: 3,
             transport: None,
+            ca_cert_pem: None,
             clock: Arc::new(|| {
                 Timestamp(
                     SystemTime::now()
@@ -90,6 +92,14 @@ impl SokoClientBuilder {
         self
     }
     #[must_use]
+    pub fn ca_cert_pem(mut self, pem: Vec<u8>) -> Self {
+        self.ca_cert_pem = Some(pem);
+        self
+    }
+    pub fn ca_cert_path(self, path: impl AsRef<std::path::Path>) -> Result<Self, ClientError> {
+        Ok(self.ca_cert_pem(std::fs::read(path)?))
+    }
+    #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Fn() -> Timestamp + Send + Sync>) -> Self {
         self.clock = clock;
         self
@@ -100,20 +110,28 @@ impl SokoClientBuilder {
             .endpoint_url
             .parse()
             .map_err(|e: http::uri::InvalidUri| ClientError::InvalidUri(e.to_string()))?;
-        if uri.scheme_str() != Some("http") || uri.authority().is_none() || uri.query().is_some() {
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.authority().is_none()
+            || uri.query().is_some()
+        {
             return Err(ClientError::InvalidUri(
-                "expected HTTP endpoint without query".into(),
+                "expected HTTP or HTTPS endpoint without query".into(),
             ));
         }
+        let transport = match self.transport {
+            Some(transport) => transport,
+            None => Arc::new(HyperTransport::with_ca_cert_pem(
+                self.concurrency,
+                self.ca_cert_pem.as_deref(),
+            )?),
+        };
         Ok(SokoClient {
             endpoint: self.endpoint,
             credentials: self.credentials,
             caps: self.caps,
             concurrency: self.concurrency,
             max_retries: self.max_retries,
-            transport: self
-                .transport
-                .unwrap_or_else(|| Arc::new(HyperTransport::new(self.concurrency))),
+            transport,
             clock: self.clock,
         })
     }
@@ -174,7 +192,8 @@ impl SokoClient {
             path.push('?');
             path.push_str(query);
         }
-        let uri = format!("http://{host}{path}");
+        let scheme = endpoint.scheme_str().unwrap_or("http");
+        let uri = format!("{scheme}://{host}{path}");
         let mut attempt = 0;
         loop {
             let mut head = HttpRequestHead {

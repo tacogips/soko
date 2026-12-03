@@ -3,8 +3,64 @@
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use serde::Deserialize;
-use soko_s3_core::types::{BucketScope, Capabilities, KeyEntry};
+use soko_s3_core::types::{BucketName, BucketScope, Capabilities, KeyEntry};
 use soko_storage::SyncMode;
+
+/// Controls the plaintext zero-copy path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZeroCopyMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+/// Configuration for optional derivative generation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DerivativesConfig {
+    pub enabled: bool,
+    pub target_bucket: Option<String>,
+    pub prefix: String,
+    pub thumbnail_sizes: Vec<u32>,
+    pub max_source_bytes: u64,
+    pub max_concurrency: usize,
+    pub queue_capacity: usize,
+    pub qpdf_bin: PathBuf,
+    pub qpdf_timeout_secs: u64,
+}
+
+impl Default for DerivativesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_bucket: None,
+            prefix: "_soko_derived/".into(),
+            thumbnail_sizes: vec![256, 512, 1024],
+            max_source_bytes: 67_108_864,
+            max_concurrency: 2,
+            queue_capacity: 256,
+            qpdf_bin: "qpdf".into(),
+            qpdf_timeout_secs: 30,
+        }
+    }
+}
+
+/// Parses a comma-separated list of thumbnail dimensions.
+pub fn parse_thumbnail_sizes_csv(csv: &str) -> anyhow::Result<Vec<u32>> {
+    let sizes: Vec<u32> = csv
+        .split(',')
+        .map(|item| item.trim().parse())
+        .collect::<Result<_, _>>()?;
+    validate_sizes(&sizes)?;
+    Ok(sizes)
+}
+
+fn validate_sizes(sizes: &[u32]) -> anyhow::Result<()> {
+    if sizes.is_empty() || sizes.len() > 8 || sizes.iter().any(|size| !(1..=4096).contains(size)) {
+        anyhow::bail!("thumbnail sizes must contain 1 to 8 values between 1 and 4096");
+    }
+    Ok(())
+}
 
 /// Runtime configuration for the HTTP server.
 #[derive(Clone)]
@@ -19,6 +75,13 @@ pub struct ServerConfig {
     pub inline_read_threshold: u64,
     pub cold_write_threshold: u64,
     pub packed_threshold: u64,
+    pub segment_max_bytes: u64,
+    pub compact_interval_secs: u64,
+    pub compact_dead_ratio: f64,
+    pub zero_copy: ZeroCopyMode,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub derivatives: DerivativesConfig,
     pub fd_cache_size: usize,
     pub worker_threads: usize,
     pub disk_io_threads: usize,
@@ -38,7 +101,14 @@ impl Default for ServerConfig {
             sync_mode: SyncMode::Strict,
             inline_read_threshold: 262_144,
             cold_write_threshold: 0,
-            packed_threshold: 0,
+            packed_threshold: 1_048_576,
+            segment_max_bytes: 268_435_456,
+            compact_interval_secs: 60,
+            compact_dead_ratio: 0.5,
+            zero_copy: ZeroCopyMode::Auto,
+            tls_cert: None,
+            tls_key: None,
+            derivatives: DerivativesConfig::default(),
             fd_cache_size: 4096,
             worker_threads: cpus,
             disk_io_threads: cpus.saturating_mul(2),
@@ -60,6 +130,13 @@ struct FileConfig {
     inline_read_threshold: Option<u64>,
     cold_write_threshold: Option<u64>,
     packed_threshold: Option<u64>,
+    segment_max_bytes: Option<u64>,
+    compact_interval_secs: Option<u64>,
+    compact_dead_ratio: Option<f64>,
+    zero_copy: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    derivatives: Option<DerivativesConfig>,
     fd_cache_size: Option<usize>,
     worker_threads: Option<usize>,
     disk_io_threads: Option<usize>,
@@ -123,6 +200,27 @@ impl ServerConfig {
         }
         if let Some(value) = file.packed_threshold {
             config.packed_threshold = value;
+        }
+        if let Some(value) = file.segment_max_bytes {
+            config.segment_max_bytes = value;
+        }
+        if let Some(value) = file.compact_interval_secs {
+            config.compact_interval_secs = value;
+        }
+        if let Some(value) = file.compact_dead_ratio {
+            config.compact_dead_ratio = value;
+        }
+        if let Some(value) = file.zero_copy {
+            config.zero_copy = match value.as_str() {
+                "auto" => ZeroCopyMode::Auto,
+                "off" => ZeroCopyMode::Off,
+                _ => anyhow::bail!("invalid zero-copy mode"),
+            };
+        }
+        config.tls_cert = file.tls_cert;
+        config.tls_key = file.tls_key;
+        if let Some(value) = file.derivatives {
+            config.derivatives = value;
         }
         if let Some(value) = file.fd_cache_size {
             config.fd_cache_size = value;
@@ -193,8 +291,33 @@ impl ServerConfig {
 
     /// Checks phase-specific values before opening storage or a listener.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.packed_threshold > 0 {
-            anyhow::bail!("packed storage is unsupported in phase 1");
+        if self.segment_max_bytes == 0 {
+            anyhow::bail!("segment_max_bytes must be positive");
+        }
+        if !self.compact_dead_ratio.is_finite()
+            || self.compact_dead_ratio <= 0.0
+            || self.compact_dead_ratio > 1.0
+        {
+            anyhow::bail!("compact_dead_ratio must be finite and in (0, 1]");
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            anyhow::bail!("TLS certificate and key must be specified together");
+        }
+        let d = &self.derivatives;
+        if d.prefix.is_empty() {
+            anyhow::bail!("derivatives prefix must not be empty");
+        }
+        if let Some(bucket) = &d.target_bucket {
+            BucketName::new(bucket)
+                .map_err(|_| anyhow::anyhow!("invalid derivatives target bucket"))?;
+        }
+        validate_sizes(&d.thumbnail_sizes)?;
+        if d.max_source_bytes == 0
+            || d.max_concurrency == 0
+            || d.queue_capacity == 0
+            || d.qpdf_timeout_secs == 0
+        {
+            anyhow::bail!("derivatives limits must be positive");
         }
         if self.worker_threads == 0 || self.disk_io_threads == 0 {
             anyhow::bail!("thread counts must be positive");
@@ -231,8 +354,17 @@ mod tests {
             ServerConfig::from_toml("packed_threshold = 1")
                 .expect("parse")
                 .validate()
-                .is_err()
+                .is_ok()
         );
+        for input in [
+            "tls_cert = 'cert'",
+            "segment_max_bytes = 0",
+            "compact_dead_ratio = 0.0",
+            "[derivatives]\nprefix = ''",
+            "[derivatives]\nthumbnail_sizes = [0]",
+        ] {
+            assert!(ServerConfig::from_toml(input).unwrap().validate().is_err());
+        }
         assert!(ServerConfig::from_toml("sync_mode = 'unknown'").is_err());
         assert!(parse_capabilities(&["execute".into()]).is_err());
     }

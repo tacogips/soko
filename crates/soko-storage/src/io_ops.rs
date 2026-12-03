@@ -18,6 +18,7 @@ pub fn choose_read_dispatch(inline_threshold: u64, slice_len: u64) -> ReadDispat
 
 use crate::{
     config::{StorageError, SyncMode},
+    fd::{PinnedDirs, WriteMaintenancePermit},
     platform::PlatformIo,
 };
 use md5::{Digest, Md5};
@@ -26,7 +27,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{self, Write},
-    os::fd::AsFd,
+    os::fd::{AsFd, BorrowedFd},
     sync::{Arc, Mutex},
 };
 
@@ -41,6 +42,24 @@ pub struct StagedBlob {
     pub sha256_hex: String,
     staging: Arc<Mutex<HashSet<[u8; 16]>>>,
 }
+impl StagedBlob {
+    pub(crate) fn from_clone(
+        blob_id: [u8; 16],
+        size: u64,
+        etag: String,
+        raw_md5: [u8; 16],
+        staging: StagingRegistry,
+    ) -> Self {
+        Self {
+            blob_id,
+            size,
+            etag,
+            raw_md5,
+            sha256_hex: String::new(),
+            staging,
+        }
+    }
+}
 impl Drop for StagedBlob {
     fn drop(&mut self) {
         if let Ok(mut staging) = self.staging.lock() {
@@ -49,10 +68,22 @@ impl Drop for StagedBlob {
     }
 }
 
+struct WriterDirs {
+    dirs: Arc<PinnedDirs>,
+    shard_index: usize,
+}
+impl WriterDirs {
+    fn tmp(&self) -> BorrowedFd<'_> {
+        self.dirs.tmp.as_fd()
+    }
+    fn shard(&self) -> BorrowedFd<'_> {
+        self.dirs.shards[self.shard_index].as_fd()
+    }
+}
 pub struct StagedBlobWriter {
     file: File,
-    tmp_dir: File,
-    shard_dir: File,
+    _maint_permit: Option<WriteMaintenancePermit>,
+    dirs: WriterDirs,
     tmp_name: String,
     blob_id: [u8; 16],
     size: u64,
@@ -67,19 +98,28 @@ pub struct StagedBlobWriter {
 }
 
 impl StagedBlobWriter {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_pinned_dirs(
         file: File,
-        tmp_dir: File,
-        shard_dir: File,
+        dirs: Arc<PinnedDirs>,
         tmp_name: String,
         blob_id: [u8; 16],
+        expected_len: Option<u64>,
         policy: (SyncMode, bool),
         context: StagingContext,
-    ) -> Self {
-        Self {
+        permit: Option<WriteMaintenancePermit>,
+    ) -> Result<Self, StorageError> {
+        let shard_index = usize::from(blob_id[0]);
+        if shard_index >= dirs.shards.len() {
+            return Err(StorageError::InvalidArgument("missing pinned shard".into()));
+        }
+        if let Some(len) = expected_len.filter(|len| *len > 0) {
+            let _ = context.0.preallocate(file.as_fd(), len);
+        }
+        Ok(Self {
             file,
-            tmp_dir,
-            shard_dir,
+            _maint_permit: permit,
+            dirs: WriterDirs { dirs, shard_index },
             tmp_name,
             blob_id,
             size: 0,
@@ -89,9 +129,9 @@ impl StagedBlobWriter {
             cold: policy.1,
             io: context.0,
             staging: context.1,
-            transferred: false,
             renamed: false,
-        }
+            transferred: false,
+        })
     }
     pub fn finish(mut self) -> Result<StagedBlob, StorageError> {
         self.file.flush()?;
@@ -100,15 +140,11 @@ impl StagedBlobWriter {
             self.io.post_sync_cold_hint(self.file.as_fd())?;
         }
         let name = hex::encode(self.blob_id);
-        self.io.renameat_into_shard(
-            self.tmp_dir.as_fd(),
-            &self.tmp_name,
-            self.shard_dir.as_fd(),
-            &name,
-        )?;
+        self.io
+            .renameat_into_shard(self.dirs.tmp(), &self.tmp_name, self.dirs.shard(), &name)?;
         self.renamed = true;
-        if let Err(error) = self.io.sync_dir(self.shard_dir.as_fd(), self.mode) {
-            let _ = self.io.unlinkat_file(self.shard_dir.as_fd(), &name);
+        if let Err(error) = self.io.sync_dir(self.dirs.shard(), self.mode) {
+            let _ = self.io.unlinkat_file(self.dirs.shard(), &name);
             return Err(error.into());
         }
         let raw_md5: [u8; 16] = self.md5.clone().finalize().into();
@@ -141,12 +177,98 @@ impl Write for StagedBlobWriter {
 impl Drop for StagedBlobWriter {
     fn drop(&mut self) {
         if !self.renamed {
-            let _ = self.io.unlinkat_file(self.tmp_dir.as_fd(), &self.tmp_name);
+            let _ = self.io.unlinkat_file(self.dirs.tmp(), &self.tmp_name);
         }
         if !self.transferred
             && let Ok(mut staging) = self.staging.lock()
         {
             staging.remove(&self.blob_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::NativePlatformIo;
+    use std::{
+        os::fd::OwnedFd,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct PreallocateIo(AtomicUsize);
+    impl PlatformIo for PreallocateIo {
+        fn preallocate(&self, _fd: BorrowedFd<'_>, len: u64) -> io::Result<()> {
+            self.0.store(len as usize, Ordering::SeqCst);
+            Err(io::Error::other("injected preallocate failure"))
+        }
+        fn sync_file(&self, fd: BorrowedFd<'_>, mode: SyncMode) -> io::Result<()> {
+            NativePlatformIo.sync_file(fd, mode)
+        }
+        fn sync_dir(&self, fd: BorrowedFd<'_>, mode: SyncMode) -> io::Result<()> {
+            NativePlatformIo.sync_dir(fd, mode)
+        }
+        fn pread(&self, fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            NativePlatformIo.pread(fd, buf, offset)
+        }
+        fn openat_read(&self, dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
+            NativePlatformIo.openat_read(dir, name)
+        }
+        fn openat_create_tmp(
+            &self,
+            dir: BorrowedFd<'_>,
+            name: &str,
+            cold: bool,
+        ) -> io::Result<OwnedFd> {
+            NativePlatformIo.openat_create_tmp(dir, name, cold)
+        }
+        fn renameat_into_shard(
+            &self,
+            tmp: BorrowedFd<'_>,
+            name: &str,
+            shard: BorrowedFd<'_>,
+            blob: &str,
+        ) -> io::Result<()> {
+            NativePlatformIo.renameat_into_shard(tmp, name, shard, blob)
+        }
+        fn unlinkat_file(&self, dir: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+            NativePlatformIo.unlinkat_file(dir, name)
+        }
+        fn post_sync_cold_hint(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+            NativePlatformIo.post_sync_cold_hint(fd)
+        }
+        fn copy_file_seam(
+            &self,
+            src: BorrowedFd<'_>,
+            dst: BorrowedFd<'_>,
+            len: u64,
+        ) -> io::Result<u64> {
+            NativePlatformIo.copy_file_seam(src, dst, len)
+        }
+    }
+
+    #[test]
+    fn pinned_staging_reuses_dirs_and_preallocates_best_effort() {
+        let temp = tempfile::tempdir().unwrap();
+        let io = Arc::new(PreallocateIo(AtomicUsize::new(0)));
+        let dirs = Arc::new(PinnedDirs::open(temp.path(), io.as_ref(), SyncMode::Strict).unwrap());
+        let staging = Arc::new(Mutex::new(HashSet::new()));
+        let file = File::create(temp.path().join("tmp/test")).unwrap();
+        let writer = StagedBlobWriter::new_with_pinned_dirs(
+            file,
+            Arc::clone(&dirs),
+            "test".into(),
+            [0; 16],
+            Some(123),
+            (SyncMode::Strict, false),
+            (io.clone(), staging),
+            None,
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&dirs), 2);
+        assert_eq!(io.0.load(Ordering::SeqCst), 123);
+        drop(writer);
+        assert_eq!(Arc::strong_count(&dirs), 1);
+        assert!(!temp.path().join("tmp/test").exists());
     }
 }

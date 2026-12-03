@@ -1,7 +1,7 @@
 # Phase 2 Foundation: Dependencies, Shared Contracts, and PlatformIo Primitives
 
 **Plan ID**: `phase2-foundation`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/architecture.md`, `design-docs/specs/design-storage-engine.md`, `design-docs/specs/design-soko-client.md`, `design-docs/specs/command.md`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -116,12 +116,20 @@ Lock all Phase 2 workspace dependencies, freeze shared metadata/config/error dat
 ---
 
 ## Completion Criteria
-- [ ] Phase 2 dependencies added and locked in `Cargo.toml` / `Cargo.lock` without modifying `crates/soko-s3-core/Cargo.toml`.
-- [ ] `StorageConfig`, `StorageError`, `VerifyReport`, `CompactOptions`, `CompactReport`, `DerivedSource`, `SegmentState`, `BucketMeta.bucket_id`, and `ObjectMeta.derived_source` defined with backward-compatible CBOR serde.
-- [ ] `PlatformIo` Phase 2 methods implemented on `NativePlatformIo` and tested in `platform_io_phase2.rs`.
-- [ ] Stub modules declared in `soko-storage/src/lib.rs` and `soko-server/src/lib.rs`.
-- [ ] `cargo check --workspace --all-targets` and `platform_io_phase2` tests pass cleanly.
+- [x] Phase 2 dependencies added and locked in `Cargo.toml` / `Cargo.lock` without modifying `crates/soko-s3-core/Cargo.toml`.
+- [x] `StorageConfig`, `StorageError`, `VerifyReport`, `CompactOptions`, `CompactReport`, `DerivedSource`, `SegmentState`, `BucketMeta.bucket_id`, and `ObjectMeta.derived_source` defined with backward-compatible CBOR serde.
+- [x] `PlatformIo` Phase 2 methods implemented on `NativePlatformIo` and tested in `platform_io_phase2.rs`.
+- [x] Stub modules declared in `soko-storage/src/lib.rs` and `soko-server/src/lib.rs`.
+- [x] `cargo check --workspace --all-targets` and `platform_io_phase2` tests pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 1 execution).
+
+### Session: 2026-12-03 (implementation)
+- Added the Phase 2 workspace and crate dependencies and resolved the lockfile with ring-backed TLS.
+- Foundation storage interfaces and platform primitives are in implementation; verification and formal review remain pending.
+
+### Session: 2026-12-03 (foundation verification)
+- Implemented storage contracts, defaulted legacy metadata, native platform I/O primitives, and module stubs.
+- Workspace all-target check passed; `platform_io_phase2` passed 2 tests on macOS using the authorized external build directory. Formal review remains downstream.

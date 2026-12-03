@@ -210,6 +210,16 @@ impl StorageEngine {
         id: &str,
         parts: &[crate::config::MultipartPartInput],
     ) -> Result<meta::ObjectMeta, StorageError> {
+        self.complete_multipart_upload_with_permit(bucket, key, id, parts, None)
+    }
+    pub fn complete_multipart_upload_with_permit(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        parts: &[crate::config::MultipartPartInput],
+        _permit: Option<crate::WriteMaintenancePermit>,
+    ) -> Result<meta::ObjectMeta, StorageError> {
         let lock = self.upload_lock(id);
         let _guard = lock.lock().map_err(db_error)?;
         let mut upload = self.load_upload(bucket, key, id)?;
@@ -224,11 +234,13 @@ impl StorageEngine {
             if let Some(value) = objects.get((bucket, key)).map_err(db_error)? {
                 let current: meta::ObjectMeta = meta::decode(value.value())?;
                 if current.generation == completed.generation {
-                    let old = self
-                        .index
-                        .insert((bucket.to_owned(), key.to_owned()), Arc::new(current));
+                    let old = self.index.insert(
+                        (bucket.to_owned(), key.to_owned()),
+                        Arc::new(current.clone()),
+                    );
                     if let Some(old) = old
-                        && old.generation != completed.generation
+                        && (old.generation != current.generation
+                            || old.location != current.location)
                     {
                         self.leases.mark_pending((&old.location).into());
                     }
@@ -271,7 +283,7 @@ impl StorageEngine {
         let mut assembled_id = None;
         let mut commit_attempted = false;
         let attempt = (|| -> Result<meta::ObjectMeta, StorageError> {
-            let mut writer = self.begin_blob_write(None)?;
+            let mut writer = self.begin_blob_write_with_permit(None, None)?;
             for input in parts {
                 let part = upload
                     .parts
@@ -315,6 +327,7 @@ impl StorageEngine {
                     last_modified: crate::engine::now(),
                     content_type: upload.content_type.clone(),
                     user_meta: upload.user_meta.clone(),
+                    derived_source: None,
                 };
                 let mut objects = txn.open_table(meta::OBJECTS).map_err(db_error)?;
                 objects
@@ -331,7 +344,7 @@ impl StorageEngine {
                     queue_temporary(&txn, &part.tmp_name)?;
                 }
                 if let Some(previous) = &old {
-                    queue_location(&txn, &previous.location)?;
+                    crate::operations::dereference_location_in_txn(&txn, &previous.location)?;
                 }
             }
             // A commit failure has an uncertain outcome; reconciliation decides whether unlink is safe.
@@ -427,25 +440,4 @@ impl StorageEngine {
         }
         Err(original)
     }
-}
-fn queue_location(
-    txn: &redb::WriteTransaction,
-    location: &meta::ObjectLocation,
-) -> Result<(), StorageError> {
-    let mut seq = txn.open_table(meta::META_SEQ).map_err(db_error)?;
-    let next = seq
-        .get("gc")
-        .map_err(db_error)?
-        .map_or(0, |v| v.value())
-        .checked_add(1)
-        .ok_or_else(|| StorageError::Metadata("gc sequence overflow".into()))?;
-    seq.insert("gc", next).map_err(db_error)?;
-    let mut queue = txn.open_table(meta::GC_QUEUE).map_err(db_error)?;
-    queue
-        .insert(
-            next,
-            meta::encode(&meta::GarbageEntry::Location(location.clone()))?.as_slice(),
-        )
-        .map_err(db_error)?;
-    Ok(())
 }

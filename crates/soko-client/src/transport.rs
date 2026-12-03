@@ -3,14 +3,141 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Body;
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
+    client::legacy::{
+        Client,
+        connect::{Connected, Connection, HttpConnector},
+    },
+    rt::{TokioExecutor, TokioIo},
 };
 use soko_s3_core::{
     range_plan::{Chunk, ChunkExpectation, validate_range_chunk},
     types::{CoreError, HttpRequestHead, HttpResponseHead, S3Error, S3Op},
 };
-use std::{future::Future, pin::Pin};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tower_service::Service;
+
+type Tcp = tokio::net::TcpStream;
+type Tls = tokio_rustls::client::TlsStream<Tcp>;
+
+enum MaybeTlsStream {
+    Plain(Tcp),
+    Tls(Box<Tls>),
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+struct ConnectionStream(TokioIo<MaybeTlsStream>);
+impl Connection for ConnectionStream {
+    fn connected(&self) -> Connected {
+        match self.0.inner() {
+            MaybeTlsStream::Plain(_) => Connected::new(),
+            MaybeTlsStream::Tls(stream) if stream.get_ref().1.alpn_protocol() == Some(b"h2") => {
+                Connected::new().negotiated_h2()
+            }
+            MaybeTlsStream::Tls(_) => Connected::new(),
+        }
+    }
+}
+impl hyper::rt::Read for ConnectionStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+impl hyper::rt::Write for ConnectionStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        hyper::rt::Write::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        hyper::rt::Write::poll_flush(Pin::new(&mut self.0), cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        hyper::rt::Write::poll_shutdown(Pin::new(&mut self.0), cx)
+    }
+}
+
+#[derive(Clone)]
+struct HttpOrHttpsConnector {
+    http: HttpConnector,
+    tls: tokio_rustls::TlsConnector,
+}
+impl Service<http::Uri> for HttpOrHttpsConnector {
+    type Response = ConnectionStream;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let https = uri.scheme_str() == Some("https");
+        let name = uri.host().map(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned()
+        });
+        let connect = self.http.call(uri);
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let tcp = connect.await?.into_inner();
+            let stream = if https {
+                let name = name.ok_or("missing URI host")?;
+                let name = rustls::pki_types::ServerName::try_from(name)?;
+                MaybeTlsStream::Tls(Box::new(tls.connect(name, tcp).await?))
+            } else {
+                MaybeTlsStream::Plain(tcp)
+            };
+            Ok(ConnectionStream(TokioIo::new(stream)))
+        })
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -86,15 +213,59 @@ pub trait AsyncTransport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<TransportResponse, ClientError>> + Send + '_>>;
 }
 pub struct HyperTransport {
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpOrHttpsConnector, Full<Bytes>>,
 }
 impl HyperTransport {
     #[must_use]
     pub fn new(max_idle_per_host: usize) -> Self {
+        // System roots may be empty on machines without a configured trust store.
+        Self::with_ca_cert_pem(max_idle_per_host, None).expect("default TLS configuration is valid")
+    }
+
+    pub fn with_ca_cert_pem(
+        max_idle_per_host: usize,
+        ca_pem: Option<&[u8]>,
+    ) -> Result<Self, ClientError> {
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        if let Some(pem) = ca_pem {
+            let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(pem))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            if certs.is_empty() {
+                return Err(ClientError::Transport(
+                    "CA PEM contains no certificates".into(),
+                ));
+            }
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .map_err(|e| ClientError::Transport(e.to_string()))?;
+            }
+        }
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ClientError::Transport(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        let connector = HttpOrHttpsConnector {
+            http,
+            tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
+        };
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(max_idle_per_host)
-            .build_http();
-        Self { client }
+            .http2_adaptive_window(true)
+            .build(connector);
+        Ok(Self { client })
     }
 }
 impl AsyncTransport for HyperTransport {

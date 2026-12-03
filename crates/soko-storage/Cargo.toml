@@ -9,6 +9,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+moka.workspace = true
+crc32c.workspace = true
 bytes.workspace = true
 ciborium.workspace = true
 dashmap.workspace = true

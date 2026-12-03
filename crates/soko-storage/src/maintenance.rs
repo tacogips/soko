@@ -13,11 +13,17 @@ impl StorageEngine {
         let read = self.db.begin_read().map_err(db_error)?;
         let objects = read.open_table(meta::OBJECTS).map_err(db_error)?;
         let mut live = std::collections::HashSet::new();
+        let mut live_segments = std::collections::HashSet::new();
         for row in objects.iter().map_err(db_error)? {
             let (_, value) = row.map_err(db_error)?;
             let object: meta::ObjectMeta = meta::decode(value.value())?;
-            if let ObjectLocation::Blob { blob_id } = object.location {
-                live.insert(blob_id);
+            match object.location {
+                ObjectLocation::Blob { blob_id } => {
+                    live.insert(blob_id);
+                }
+                ObjectLocation::Packed { segment_id, .. } => {
+                    live_segments.insert(segment_id);
+                }
             }
         }
         drop(objects);
@@ -28,6 +34,7 @@ impl StorageEngine {
         for row in queue.iter().map_err(db_error)? {
             let (key, value) = row.map_err(db_error)?;
             let entry: GarbageEntry = meta::decode(value.value())?;
+            let mut reclaimed = None;
             let deletion = match entry {
                 GarbageEntry::Temporary(name) => {
                     self.io.unlinkat_file(self.dirs.tmp.as_fd(), &name)
@@ -42,6 +49,8 @@ impl StorageEngine {
                     if !self.leases.can_reclaim(key) {
                         continue;
                     }
+                    self.fd_provider.invalidate(&key);
+                    reclaimed = Some(key);
                     self.io.unlinkat_file(
                         self.dirs.shards[usize::from(blob_id[0])].as_fd(),
                         &hex::encode(blob_id),
@@ -53,6 +62,9 @@ impl StorageEngine {
                 Ok(()) => report.removed_files += 1,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
+            }
+            if let Some(key) = reclaimed {
+                self.leases.clear_reclaimed(key);
             }
             ready.push(key.value());
         }
@@ -82,6 +94,7 @@ impl StorageEngine {
                 if !self.leases.can_reclaim(key) {
                     continue;
                 }
+                self.fd_provider.invalidate(&key);
                 match self
                     .io
                     .unlinkat_file(self.dirs.shards[usize::from(shard)].as_fd(), &name)
@@ -90,8 +103,41 @@ impl StorageEngine {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
+                self.leases.clear_reclaimed(key);
             }
         }
+        let segments = read.open_table(meta::SEGMENTS).map_err(db_error)?;
+        let state = self.active_segment.lock().map_err(db_error)?;
+        let mut retired = Vec::new();
+        for row in segments.iter().map_err(db_error)? {
+            let (id, value) = row.map_err(db_error)?;
+            let segment: meta::SegmentMeta = meta::decode(value.value())?;
+            let id = id.value();
+            if segment.state != meta::SegmentState::Retired
+                || live_segments.contains(&id)
+                || state.in_flight_compaction_segments.contains(&id)
+            {
+                continue;
+            }
+            let key = crate::lease::FileKey::Segment(id);
+            self.leases.mark_pending(key);
+            if !self.leases.can_reclaim(key) {
+                continue;
+            }
+            self.fd_provider.invalidate(&key);
+            match self.io.unlinkat_file(
+                self.dirs.segments.as_fd(),
+                &crate::packed::segment_file_name(id),
+            ) {
+                Ok(()) => report.removed_files += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.leases.clear_reclaimed(key);
+            retired.push(id);
+        }
+        drop(state);
+        drop(segments);
         drop(staged);
         drop(queue);
         drop(read);
@@ -102,30 +148,108 @@ impl StorageEngine {
                 queue.remove(key).map_err(db_error)?;
             }
         }
+        {
+            let mut segments = txn.open_table(meta::SEGMENTS).map_err(db_error)?;
+            for id in retired {
+                segments.remove(id).map_err(db_error)?;
+            }
+        }
         txn.commit().map_err(db_error)?;
         Ok(report)
     }
     pub fn verify_integrity(&self) -> Result<VerifyReport, StorageError> {
         let _guard = self.publication.lock().map_err(db_error)?;
         self.ensure_index_consistent()?;
-        let mut report = VerifyReport::default();
-        for value in &self.index {
-            let ObjectLocation::Blob { blob_id } = value.value().location else {
-                return Err(StorageError::UnsupportedPhase1("packed verification"));
-            };
-            let fd = self
-                .io
-                .openat_read(
-                    self.dirs.shards[usize::from(blob_id[0])].as_fd(),
-                    &hex::encode(blob_id),
-                )
+        let read = self.db.begin_read().map_err(db_error)?;
+        verify_snapshot(&read, &self.config.data_dir, self.io.as_ref())
+    }
+    pub fn verify_offline(data_dir: &std::path::Path) -> Result<VerifyReport, StorageError> {
+        let db =
+            redb::ReadOnlyDatabase::open(data_dir.join("metadata.db")).map_err(
+                |error| match error {
+                    redb::DatabaseError::DatabaseAlreadyOpen => StorageError::DatabaseLocked,
+                    redb::DatabaseError::RepairAborted => {
+                        StorageError::RepairRequired("metadata database requires repair".into())
+                    }
+                    other => db_error(other),
+                },
+            )?;
+        let read = db.begin_read().map_err(db_error)?;
+        verify_snapshot(&read, data_dir, &crate::platform::NativePlatformIo)
+    }
+}
+
+fn verify_snapshot(
+    read: &redb::ReadTransaction,
+    data_dir: &std::path::Path,
+    io: &dyn crate::platform::PlatformIo,
+) -> Result<VerifyReport, StorageError> {
+    let segments = read.open_table(meta::SEGMENTS).map_err(db_error)?;
+    let objects = read.open_table(meta::OBJECTS).map_err(db_error)?;
+    let mut report = VerifyReport::default();
+    let segment_dir = std::fs::File::open(data_dir.join("segments"))?;
+    let mut segment_rows = std::collections::HashMap::new();
+    for row in segments.iter().map_err(db_error)? {
+        let (id, value) = row.map_err(db_error)?;
+        let segment: meta::SegmentMeta = meta::decode(value.value())?;
+        if segment.state != meta::SegmentState::Retired {
+            let name = crate::packed::segment_file_name(id.value());
+            let fd = io
+                .openat_read(segment_dir.as_fd(), &name)
                 .map_err(|_| StorageError::CorruptedObject)?;
-            let file = std::fs::File::from(fd);
-            if file.metadata()?.len() != value.value().size {
+            let actual_len = std::fs::File::from(fd).metadata()?.len();
+            if actual_len < segment.committed_len {
                 return Err(StorageError::CorruptedObject);
             }
-            report.checked_objects += 1;
+            if actual_len > segment.committed_len {
+                return Err(StorageError::RepairRequired(format!(
+                    "segment {name} has uncommitted tail: actual_len={actual_len} committed_len={}",
+                    segment.committed_len
+                )));
+            }
+            report.checked_segments += 1;
         }
-        Ok(report)
+        segment_rows.insert(id.value(), segment);
     }
+    for row in objects.iter().map_err(db_error)? {
+        let (key, value) = row.map_err(db_error)?;
+        let (bucket, name) = key.value();
+        let object: meta::ObjectMeta = meta::decode(value.value())?;
+        match object.location {
+            ObjectLocation::Blob { blob_id } => {
+                let shard = std::fs::File::open(
+                    data_dir.join("objects").join(format!("{:02x}", blob_id[0])),
+                )?;
+                let fd = io
+                    .openat_read(shard.as_fd(), &hex::encode(blob_id))
+                    .map_err(|_| StorageError::CorruptedObject)?;
+                if std::fs::File::from(fd).metadata()?.len() != object.size {
+                    return Err(StorageError::CorruptedObject);
+                }
+            }
+            ObjectLocation::Packed { segment_id, .. } => {
+                let segment = segment_rows
+                    .get(&segment_id)
+                    .filter(|row| row.state != meta::SegmentState::Retired)
+                    .ok_or(StorageError::CorruptedObject)?;
+                let fd = io
+                    .openat_read(
+                        segment_dir.as_fd(),
+                        &crate::packed::segment_file_name(segment_id),
+                    )
+                    .map_err(|_| StorageError::CorruptedObject)?;
+                crate::packed::verify_packed_record(
+                    io,
+                    fd.as_fd(),
+                    segment.committed_len,
+                    bucket,
+                    name,
+                    &object,
+                )?;
+                report.checked_packed_objects += 1;
+            }
+        }
+        report.checked_objects += 1;
+    }
+    Ok(report)
 }

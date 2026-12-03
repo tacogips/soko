@@ -15,6 +15,15 @@ use crate::{
 };
 
 pub trait MultipartCommitHook: Send + Sync {
+    fn before_packed_commit(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn simulate_packed_commit_rollback(&self) -> bool {
+        false
+    }
+    fn after_packed_commit_uncertain(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
     fn before_final_commit(&self, _upload_id: &str) -> Result<(), StorageError> {
         Ok(())
     }
@@ -31,16 +40,28 @@ pub trait MultipartCommitHook: Send + Sync {
 pub struct NoopMultipartCommitHook;
 impl MultipartCommitHook for NoopMultipartCommitHook {}
 
+/// Optional provenance that activates derivative destination protection.
+pub type DerivedPublishPolicy = Option<meta::DerivedSource>;
+
+pub struct OpenedReader {
+    pub cached_fd: Arc<crate::fd::CachedFd>,
+    pub base_offset: u64,
+    pub length: u64,
+}
+
 pub struct StorageEngine {
     pub(crate) db: redb::Database,
     pub(crate) index: DashMap<(String, String), Arc<ObjectMeta>>,
     pub(crate) publication: Mutex<()>,
     pub(crate) index_dirty: std::sync::atomic::AtomicBool,
-    pub(crate) dirs: PinnedDirs,
+    pub(crate) dirs: Arc<PinnedDirs>,
     pub(crate) io: Arc<dyn PlatformIo>,
     pub(crate) hook: Arc<dyn MultipartCommitHook>,
     pub(crate) leases: LeaseTable,
     pub(crate) fd_provider: crate::fd::FdProvider,
+    pub(crate) budget: FdBudget,
+    pub(crate) write_maint_pool: crate::fd::WriteMaintenancePool,
+    pub(crate) active_segment: Mutex<crate::packed::ActiveSegmentState>,
     pub(crate) buffer_pool: crate::fd::BufferPool,
     pub(crate) staging: Arc<Mutex<std::collections::HashSet<[u8; 16]>>>,
     pub(crate) upload_locks: DashMap<String, Arc<Mutex<()>>>,
@@ -75,19 +96,30 @@ impl StorageEngine {
         io: Arc<dyn PlatformIo>,
         hook: Arc<dyn MultipartCommitHook>,
     ) -> Result<Self, StorageError> {
-        if config.packed_threshold_bytes > 0 {
-            return Err(StorageError::UnsupportedPhase1("packed object storage"));
-        }
         let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
             .current
             .unwrap_or(u64::MAX);
-        let _budget = FdBudget::calculate(
+        if config.segment_max_bytes == 0
+            || !config.compact_min_dead_ratio.is_finite()
+            || !(0.0 < config.compact_min_dead_ratio && config.compact_min_dead_ratio <= 1.0)
+        {
+            return Err(StorageError::InvalidArgument(
+                "invalid segment size or compaction ratio".into(),
+            ));
+        }
+        let budget = FdBudget::calculate_phase2(
             limit,
             config.fd_cache_size,
             config.max_concurrent_reads,
             config.fd_reserve,
+            config.max_write_maintenance_fds,
+            config.derivatives_enabled,
         )?;
-        let dirs = PinnedDirs::open(&config.data_dir, io.as_ref(), config.sync_mode)?;
+        let dirs = Arc::new(PinnedDirs::open(
+            &config.data_dir,
+            io.as_ref(),
+            config.sync_mode,
+        )?);
         let db =
             redb::Database::create(config.data_dir.join("metadata.db")).map_err(
                 |error| match error {
@@ -97,7 +129,21 @@ impl StorageEngine {
             )?;
         let write = db.begin_write().map_err(db_error)?;
         {
-            write.open_table(meta::BUCKETS).map_err(db_error)?;
+            let mut buckets = write.open_table(meta::BUCKETS).map_err(db_error)?;
+            let mut legacy = Vec::new();
+            for row in buckets.iter().map_err(db_error)? {
+                let (name, value) = row.map_err(db_error)?;
+                let mut bucket: BucketMeta = meta::decode(value.value())?;
+                if bucket.bucket_id == [0; 16] {
+                    bucket.bucket_id = meta::new_bucket_id()?;
+                    legacy.push((name.value().to_owned(), bucket));
+                }
+            }
+            for (name, bucket) in legacy {
+                buckets
+                    .insert(name.as_str(), meta::encode(&bucket)?.as_slice())
+                    .map_err(db_error)?;
+            }
             write.open_table(meta::OBJECTS).map_err(db_error)?;
             write.open_table(meta::SEGMENTS).map_err(db_error)?;
             write.open_table(meta::MULTIPART).map_err(db_error)?;
@@ -113,7 +159,10 @@ impl StorageEngine {
         }
         let buffer_pool =
             crate::fd::BufferPool::new(config.buffer_pool_chunks, config.stream_chunk_size);
-        let fd_provider = crate::fd::FdProvider::new(config.max_concurrent_reads);
+        let fd_provider =
+            crate::fd::FdProvider::with_cache(budget.fd_cache_size, budget.max_concurrent_reads);
+        let write_maint_pool =
+            crate::fd::WriteMaintenancePool::new(budget.max_write_maintenance_fds);
         let engine = Self {
             db,
             index: DashMap::new(),
@@ -124,11 +173,15 @@ impl StorageEngine {
             hook,
             leases: LeaseTable::default(),
             fd_provider,
+            budget,
+            write_maint_pool,
+            active_segment: Mutex::new(crate::packed::ActiveSegmentState::default()),
             buffer_pool,
             staging: Arc::new(Mutex::new(std::collections::HashSet::new())),
             upload_locks: DashMap::new(),
             config,
         };
+        recover_segments(&engine)?;
         engine.run_gc()?;
         {
             let read = engine.db.begin_read().map_err(db_error)?;
@@ -142,7 +195,6 @@ impl StorageEngine {
                 );
             }
         }
-        recover_segments(&engine.db, &engine.config.data_dir)?;
         Ok(engine)
     }
     pub fn create_bucket(&self, bucket: &str, public_read: bool) -> Result<(), StorageError> {
@@ -159,6 +211,7 @@ impl StorageEngine {
                     meta::encode(&BucketMeta {
                         created_at: now(),
                         public_read,
+                        bucket_id: meta::new_bucket_id()?,
                     })?
                     .as_slice(),
                 )
@@ -175,6 +228,30 @@ impl StorageEngine {
             .ok_or(StorageError::NoSuchBucket)?;
         meta::decode(value.value())
     }
+    pub fn ensure_bucket_id(&self, bucket: &str) -> Result<BucketMeta, StorageError> {
+        let _guard = self.publication.lock().map_err(db_error)?;
+        let txn = self.db.begin_write().map_err(db_error)?;
+        let result;
+        {
+            let mut table = txn.open_table(meta::BUCKETS).map_err(db_error)?;
+            result = {
+                let value = table
+                    .get(bucket)
+                    .map_err(db_error)?
+                    .ok_or(StorageError::NoSuchBucket)?;
+                let mut value: BucketMeta = meta::decode(value.value())?;
+                if value.bucket_id == [0; 16] {
+                    value.bucket_id = meta::new_bucket_id()?;
+                }
+                value
+            };
+            table
+                .insert(bucket, meta::encode(&result)?.as_slice())
+                .map_err(db_error)?;
+        }
+        txn.commit().map_err(db_error)?;
+        Ok(result)
+    }
     pub fn list_buckets(&self) -> Result<Vec<(String, BucketMeta)>, StorageError> {
         let txn = self.db.begin_read().map_err(db_error)?;
         let table = txn.open_table(meta::BUCKETS).map_err(db_error)?;
@@ -188,9 +265,31 @@ impl StorageEngine {
 }
 
 impl StorageEngine {
+    pub fn max_connections(&self) -> usize {
+        self.budget.max_connections
+    }
+    pub fn write_maintenance_pool(&self) -> &crate::fd::WriteMaintenancePool {
+        &self.write_maint_pool
+    }
+    pub fn fd_provider(&self) -> &crate::fd::FdProvider {
+        &self.fd_provider
+    }
+    pub fn fd_wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.config.fd_wait_timeout_ms)
+    }
+    pub fn packed_threshold_bytes(&self) -> u64 {
+        self.config.packed_threshold_bytes
+    }
     pub fn begin_blob_write(
         &self,
         expected_len: Option<u64>,
+    ) -> Result<crate::io_ops::StagedBlobWriter, StorageError> {
+        self.begin_blob_write_with_permit(expected_len, None)
+    }
+    pub fn begin_blob_write_with_permit(
+        &self,
+        expected_len: Option<u64>,
+        permit: Option<crate::fd::WriteMaintenancePermit>,
     ) -> Result<crate::io_ops::StagedBlobWriter, StorageError> {
         use std::os::fd::AsFd;
         let mut id = [0_u8; 16];
@@ -201,22 +300,17 @@ impl StorageEngine {
         let fd = self
             .io
             .openat_create_tmp(self.dirs.tmp.as_fd(), &name, cold)?;
-        let tmp = std::fs::File::from(self.dirs.tmp.as_fd().try_clone_to_owned()?);
-        let shard = std::fs::File::from(
-            self.dirs.shards[usize::from(id[0])]
-                .as_fd()
-                .try_clone_to_owned()?,
-        );
         self.staging.lock().map_err(db_error)?.insert(id);
-        Ok(crate::io_ops::StagedBlobWriter::new(
+        crate::io_ops::StagedBlobWriter::new_with_pinned_dirs(
             fd.into(),
-            tmp,
-            shard,
+            Arc::clone(&self.dirs),
             name,
             id,
+            expected_len,
             (self.config.sync_mode, cold),
             (Arc::clone(&self.io), Arc::clone(&self.staging)),
-        ))
+            permit,
+        )
     }
     pub fn get_pinned(
         &self,
@@ -252,26 +346,135 @@ impl StorageEngine {
                 other => other,
             })
     }
+    fn reader_extent(meta: &ObjectMeta) -> Result<(u64, u64), StorageError> {
+        match meta.location {
+            meta::ObjectLocation::Blob { .. } => Ok((0, meta.size)),
+            meta::ObjectLocation::Packed { offset, length, .. } if length == meta.size => {
+                Ok((offset, length))
+            }
+            _ => Err(StorageError::CorruptedObject),
+        }
+    }
+    pub fn try_open_reader_cached(
+        &self,
+        pinned: &crate::lease::PinnedObject,
+    ) -> Option<OpenedReader> {
+        let (base_offset, length) = Self::reader_extent(&pinned.meta).ok()?;
+        let cached_fd = self
+            .fd_provider
+            .get_cached(&(&pinned.meta.location).into())?;
+        Some(OpenedReader {
+            cached_fd,
+            base_offset,
+            length,
+        })
+    }
+    fn open_meta_with_permit(
+        &self,
+        meta: &ObjectMeta,
+        permit: crate::fd::FdPermit,
+    ) -> Result<OpenedReader, StorageError> {
+        use std::os::fd::AsFd;
+        let (base_offset, length) = Self::reader_extent(meta)?;
+        let (dir, name) = match meta.location {
+            meta::ObjectLocation::Blob { blob_id } => (
+                self.dirs.shards[usize::from(blob_id[0])].as_fd(),
+                hex::encode(blob_id),
+            ),
+            meta::ObjectLocation::Packed { segment_id, .. } => (
+                self.dirs.segments.as_fd(),
+                crate::packed::segment_file_name(segment_id),
+            ),
+        };
+        let cached_fd = self
+            .fd_provider
+            .open_with_permit(
+                (&meta.location).into(),
+                permit,
+                self.io.as_ref(),
+                dir,
+                &name,
+            )
+            .map_err(|e| match e {
+                StorageError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    StorageError::CorruptedObject
+                }
+                other => other,
+            })?;
+        Ok(OpenedReader {
+            cached_fd,
+            base_offset,
+            length,
+        })
+    }
+    pub fn open_reader_with_permit(
+        &self,
+        pinned: &crate::lease::PinnedObject,
+        permit: crate::fd::FdPermit,
+    ) -> Result<OpenedReader, StorageError> {
+        self.open_meta_with_permit(&pinned.meta, permit)
+    }
+    pub async fn open_reader_async(
+        self: &Arc<Self>,
+        pinned: &crate::lease::PinnedObject,
+    ) -> Result<OpenedReader, StorageError> {
+        if let Some(reader) = self.try_open_reader_cached(pinned) {
+            return Ok(reader);
+        }
+        let permit = self
+            .fd_provider
+            .acquire_permit_async(self.fd_wait_timeout())
+            .await?;
+        let engine = Arc::clone(self);
+        let meta = Arc::clone(&pinned.meta);
+        tokio::task::spawn_blocking(move || engine.open_meta_with_permit(&meta, permit))
+            .await
+            .map_err(db_error)?
+    }
     pub fn read_slice_single_block(
         &self,
         pinned: &crate::lease::PinnedObject,
         offset: u64,
         len: u64,
     ) -> Result<bytes::Bytes, StorageError> {
+        let reader = match self.try_open_reader_cached(pinned) {
+            Some(reader) => reader,
+            None => self.open_reader_with_permit(
+                pinned,
+                self.fd_provider
+                    .try_acquire_permit()
+                    .ok_or(StorageError::SlowDown)?,
+            )?,
+        };
+        self.read_slice_single_block_with_reader(&reader, offset, len)
+    }
+    pub fn read_slice_single_block_with_reader(
+        &self,
+        reader: &OpenedReader,
+        offset: u64,
+        len: u64,
+    ) -> Result<bytes::Bytes, StorageError> {
         use std::os::fd::AsFd;
         if offset
             .checked_add(len)
-            .is_none_or(|end| end > pinned.meta.size)
+            .is_none_or(|end| end > reader.length)
         {
             return Err(StorageError::CorruptedObject);
         }
-        let fd = self.open_blob_reader(pinned)?;
+        let physical_offset = reader
+            .base_offset
+            .checked_add(offset)
+            .ok_or(StorageError::CorruptedObject)?;
         let mut data = vec![0_u8; usize::try_from(len).map_err(db_error)?];
         let mut done = 0;
         while done < data.len() {
-            let n = self
-                .io
-                .pread(fd.fd.as_fd(), &mut data[done..], offset + done as u64)?;
+            let n = self.io.pread(
+                reader.cached_fd.fd.as_fd(),
+                &mut data[done..],
+                physical_offset
+                    .checked_add(done as u64)
+                    .ok_or(StorageError::CorruptedObject)?,
+            )?;
             if n == 0 {
                 return Err(StorageError::CorruptedObject);
             }
@@ -291,6 +494,30 @@ impl StorageEngine {
     where
         F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
     {
+        self.publish_blob_with_derived(
+            bucket,
+            key,
+            staged,
+            content_type,
+            user_meta,
+            None,
+            precondition,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_blob_with_derived<F>(
+        &self,
+        bucket: &str,
+        key: &str,
+        staged: crate::io_ops::StagedBlob,
+        content_type: String,
+        user_meta: std::collections::BTreeMap<String, String>,
+        derived_source: DerivedPublishPolicy,
+        precondition: F,
+    ) -> Result<ObjectMeta, StorageError>
+    where
+        F: FnOnce(Option<&ObjectMeta>) -> Result<(), StorageError>,
+    {
         let _guard = self.publication.lock().map_err(db_error)?;
         self.ensure_index_consistent()?;
         self.head_bucket(bucket)?;
@@ -299,6 +526,7 @@ impl StorageEngine {
             .get(&(bucket.to_owned(), key.to_owned()))
             .map(|v| Arc::clone(v.value()));
         precondition(previous.as_deref())?;
+        self.check_derived_destination(previous.as_deref(), derived_source.as_ref())?;
         let txn = self.db.begin_write().map_err(db_error)?;
         let generation;
         let meta;
@@ -322,13 +550,14 @@ impl StorageEngine {
                 last_modified: now(),
                 content_type,
                 user_meta,
+                derived_source,
             };
             let mut objects = txn.open_table(meta::OBJECTS).map_err(db_error)?;
             objects
                 .insert((bucket, key), meta::encode(&meta)?.as_slice())
                 .map_err(db_error)?;
             if let Some(old) = &previous {
-                crate::operations::queue_location(&txn, &old.location)?;
+                crate::operations::dereference_location_in_txn(&txn, &old.location)?;
             }
         }
         if let Err(error) = txn.commit() {
@@ -343,6 +572,39 @@ impl StorageEngine {
             self.leases.mark_pending((&old.location).into());
         }
         Ok(meta)
+    }
+    pub(crate) fn check_derived_destination(
+        &self,
+        previous: Option<&ObjectMeta>,
+        source: Option<&meta::DerivedSource>,
+    ) -> Result<(), StorageError> {
+        let (Some(previous), Some(source)) = (previous, source) else {
+            return Ok(());
+        };
+        let prior = previous
+            .derived_source
+            .as_ref()
+            .ok_or(StorageError::PreconditionFailed)?;
+        if prior.src_bucket != source.src_bucket || prior.src_key != source.src_key {
+            return Err(StorageError::PreconditionFailed);
+        }
+        if prior.src_bucket_id == source.src_bucket_id {
+            return if prior.src_generation <= source.src_generation {
+                Ok(())
+            } else {
+                Err(StorageError::PreconditionFailed)
+            };
+        }
+        let live_id = match self.head_bucket(&prior.src_bucket) {
+            Ok(bucket) => Some(bucket.bucket_id),
+            Err(StorageError::NoSuchBucket) => None,
+            Err(error) => return Err(error),
+        };
+        if live_id != Some(prior.src_bucket_id) {
+            Ok(())
+        } else {
+            Err(StorageError::PreconditionFailed)
+        }
     }
 }
 
@@ -415,30 +677,96 @@ impl StorageEngine {
     }
 }
 
-fn recover_segments(db: &redb::Database, data_dir: &std::path::Path) -> Result<(), StorageError> {
-    let txn = db.begin_read().map_err(db_error)?;
+fn recover_segments(engine: &StorageEngine) -> Result<(), StorageError> {
+    use std::{collections::HashMap, os::fd::AsFd};
+    let txn = engine.db.begin_read().map_err(db_error)?;
     let segments = txn.open_table(meta::SEGMENTS).map_err(db_error)?;
+    let objects = txn.open_table(meta::OBJECTS).map_err(db_error)?;
+    let mut rows = HashMap::new();
     for row in segments.iter().map_err(db_error)? {
         let (id, value) = row.map_err(db_error)?;
         let segment: meta::SegmentMeta = meta::decode(value.value())?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(
-                data_dir
-                    .join("segments")
-                    .join(format!("seg-{:08}.dat", id.value())),
-            )
+        rows.insert(id.value(), segment);
+    }
+    for row in objects.iter().map_err(db_error)? {
+        let (_, value) = row.map_err(db_error)?;
+        let object: ObjectMeta = meta::decode(value.value())?;
+        if let meta::ObjectLocation::Packed {
+            segment_id,
+            offset,
+            length,
+        } = object.location
+        {
+            let segment = rows.get(&segment_id).ok_or(StorageError::CorruptedObject)?;
+            if segment.state == meta::SegmentState::Retired
+                || offset < crate::packed::PACKED_HEADER_LEN
+                || length != object.size
+                || offset
+                    .checked_add(length)
+                    .is_none_or(|end| end > segment.committed_len)
+            {
+                return Err(StorageError::CorruptedObject);
+            }
+        }
+    }
+    let dir = engine.config.data_dir.join("segments");
+    let mut tails = Vec::new();
+    for (&id, segment) in &rows {
+        if segment.state == meta::SegmentState::Retired {
+            continue;
+        }
+        let name = crate::packed::segment_file_name(id);
+        let fd = engine
+            .io
+            .openat_read(engine.dirs.segments.as_fd(), &name)
             .map_err(|_| StorageError::CorruptedObject)?;
-        let actual = file.metadata()?.len();
+        let actual = std::fs::File::from(fd).metadata()?.len();
         if actual < segment.committed_len {
             return Err(StorageError::CorruptedObject);
         }
         if actual > segment.committed_len {
-            file.set_len(segment.committed_len)?;
-            file.sync_all()?;
+            tails.push((name, segment.committed_len));
         }
     }
+    drop(objects);
+    drop(segments);
+    drop(txn);
+    for (name, length) in tails {
+        let fd = engine
+            .io
+            .openat_segment_rw(engine.dirs.segments.as_fd(), &name, false, false)?;
+        engine.io.ftruncate_file(fd.as_fd(), length)?;
+        engine.io.sync_file(fd.as_fd(), engine.config.sync_mode)?;
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(crate::packed::parse_segment_file_name)
+        else {
+            continue;
+        };
+        if rows
+            .get(&id)
+            .is_none_or(|segment| segment.state == meta::SegmentState::Retired)
+        {
+            engine.io.unlinkat_file(
+                engine.dirs.segments.as_fd(),
+                &crate::packed::segment_file_name(id),
+            )?;
+        }
+    }
+    let write = engine.db.begin_write().map_err(db_error)?;
+    {
+        let mut table = write.open_table(meta::SEGMENTS).map_err(db_error)?;
+        for (id, segment) in rows {
+            if segment.state == meta::SegmentState::Retired {
+                table.remove(id).map_err(db_error)?;
+            }
+        }
+    }
+    write.commit().map_err(db_error)?;
     Ok(())
 }
 
@@ -460,10 +788,10 @@ impl StorageEngine {
             );
         }
         for entry in &self.index {
-            if current
-                .get(entry.key())
-                .is_none_or(|object| object.generation != entry.value().generation)
-            {
+            if current.get(entry.key()).is_none_or(|object| {
+                object.generation != entry.value().generation
+                    || object.location != entry.value().location
+            }) {
                 self.leases.mark_pending((&entry.value().location).into());
             }
         }

@@ -1,7 +1,7 @@
 # Phase 2: soko-server Configuration, Built-in Rustls TLS, and HTTP/2 Authority Normalization
 
 **Plan ID**: `phase2-server-tls-config`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/architecture.md#layer-breakdown`, `design-docs/specs/command.md#soko-serve-flags-and-options`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -96,10 +96,19 @@ Extend `ServerConfig` (and TOML `[derivatives]` parsing/validation) with all Pha
 ---
 
 ## Completion Criteria
-- [ ] `ServerConfig` and TOML parser support all Phase 2 options with strict validation.
-- [ ] `tls.rs` implements `build_tls_acceptor` (ALPN `h2` + `http/1.1`) and `normalize_request_host`.
-- [ ] Unit tests in `config.rs` and `tests/config_and_tls.rs` pass cleanly.
+- [x] `ServerConfig` and TOML parser support all Phase 2 options with strict validation.
+- [x] `tls.rs` implements `build_tls_acceptor` (ALPN `h2` + `http/1.1`) and `normalize_request_host`.
+- [x] Unit tests in `config.rs` and `tests/config_and_tls.rs` pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution).
+
+### Session: 2026-12-03 (implementation)
+- Implemented Phase 2 configuration, validation, TLS acceptor, host normalization, and scoped tests.
+- Required nextest and Clippy gates remain blocked by concurrent sibling compilation/lint failures in `crates/soko-client/src/transport.rs` and `crates/soko-storage/src/io_ops.rs`; complete logs are in `tmp/phase2-read-acceleration-20261203-1/phase2-server-tls-config/nextest-2.log` and `clippy-2.log`. Rerun both after those files are repaired.
+- Formal review and integration remain downstream.
+
+### Session: 2026-12-03 (verification retry)
+- Scoped nextest passed 13 tests and scoped Clippy passed after the sibling fixes; logs: `tmp/phase2-read-acceleration-20261203-1/phase2-server-tls-config/nextest-retry-3.log` and `clippy-retry-3.log` in the same directory.
+- Formal review and integration remain downstream.

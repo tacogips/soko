@@ -1,7 +1,7 @@
 # Phase 2: soko-server Full Wiring (Sendfile Fast Path, TLS/H2, Derivatives Worker, Compaction Timer, CLI)
 
 **Plan ID**: `phase2-server-wiring`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md`, `design-docs/specs/design-storage-engine.md`, `design-docs/specs/command.md` (includes all 4 Step 3 findings: `P2-HTTP-FRAMING`, `P2-FD-POOL-PROGRESS`, `P2-PACKED-RECOVERY-REFERENCES`, `P2-DERIVATIVE-LIST-VISIBILITY`)
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -115,10 +115,17 @@ Wire all Phase 2 server capabilities into `soko-server` and the `soko` CLI binar
 ---
 
 ## Completion Criteria
-- [ ] `fast_read.rs`, `derivatives.rs`, `server.rs`, `ops_object.rs`, `ops_bucket.rs`, `ops_multipart.rs`, and `cli.rs` wire all 6 Phase 2 server features with all 4 Step 3 review findings enforced.
-- [ ] Every file in `crates/soko-server/src/` is under 1000 lines.
-- [ ] `cargo nextest run -p soko-server` and `cargo clippy -p soko-server --all-targets -- -D warnings` pass cleanly.
+- [x] `fast_read.rs`, `derivatives.rs`, `server.rs`, `ops_object.rs`, `ops_bucket.rs`, `ops_multipart.rs`, and `cli.rs` wire all 6 Phase 2 server features with all 4 Step 3 review findings enforced.
+- [x] Every file in `crates/soko-server/src/` is under 1000 lines.
+- [x] `cargo nextest run -p soko-server` and `cargo clippy -p soko-server --all-targets -- -D warnings` pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 4 execution).
+- **Partial implementation**: The maintenance CLI now uses read-only offline verification and supports offline compaction with validated ratio and active-segment sealing. CLI regression coverage was adjusted for compaction.
+- **Outstanding**: Server fast path, TLS/H2, derivative worker and provenance, packed write and FD admission wiring, remaining CLI flags, and required final verification remain incomplete.
+- **Initial aggregate verification**: `nextest-cli-partial-1.log` failed because the `soko-client` executable was absent from the isolated build directory; this is not a passing final-source gate.
+- **Partial-tree verification**: After building `soko-client` in the plan's external build directory, `nextest-partial-2.log` passed 52 tests and `clippy-partial-1.log` passed. These checks do not establish completion of the outstanding wiring.
+- **Continuation**: Wired TLS/H2 listener dispatch, host normalization and TLS body authorization policy, serve configuration flags, and snapshot-filtered derivative listing. Fast reads, derivative worker and object provenance checks, packed PUT, off-pool admission, connection limits, and compaction timer remain incomplete. Live TLS and listing authorization regressions remain to be added.
+- **Second continuation**: Added unconditional derivative provenance authorization for GET/HEAD and CopyObject before conditional evaluation, and asynchronous reader admission with packed offsets for inline and streamed GET. Added a regression covering both read modes, denied derivative reads/copies, and recreated source buckets. Fast sendfile, derivative worker, packed PUT, write maintenance admission, connection limits, compaction timer, live TLS and listing authorization regressions remain incomplete.
+- **Completion**: Implemented `crates/soko-server/src/derivatives.rs` (bounded worker, concurrency semaphore, re-pin/generation/size/recursion checks, `ensure_bucket_id`, dedicated bucket audience containment, off-pool `open_reader_async` + `WriteMaintenancePool` batch permits, WebP/qpdf codecs, packed/blob atomic publish), `crates/soko-server/src/fast_read.rs` (plaintext HTTP/1.1 zero-copy fast path with `PrefixedIo` Hyper handoff, pipelined byte preservation, unconditional provenance check, `HEAD`/`304`/`0`-byte bypass, off-pool `open_reader_async`, blocking `sendfile_response_blocking` with physical offset), `server.rs` (`ConnectionPermit` acquired before `accept()` with `TcpStream` dropped before permit, plaintext `ZeroCopyMode::Auto` dispatch, background compaction timer and derivative worker with clean shutdown), `ops_object.rs` (packed PUT with spillover + off-pool permits + derivative enqueue, `copy` off-pool permit + derivative enqueue), `ops_multipart.rs` (off-pool permits for `upload`/`complete` + derivative enqueue), and `tests/phase2_wiring.rs` integration tests. Verified `cargo fmt --all`, `cargo clippy -p soko-server --all-targets -- -D warnings` (0 warnings), `cargo nextest run -p soko-server` (57/57 passed), and `wc -l crates/soko-server/src/*.rs` (all files strictly under 1000 lines).

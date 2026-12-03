@@ -1,7 +1,7 @@
 # Phase 2: soko-client Rustls HTTPS, HTTP/2, and Custom CA Trust
 
 **Plan ID**: `phase2-client-tls-h2`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-soko-client.md#transport-connection-management-and-capability-guardrails`, `design-docs/specs/command.md#soko-client-global--read-optimization-flags`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -83,11 +83,16 @@ Upgrade `soko-client`'s `HyperTransport`, `SokoClientBuilder`, and `soko-client`
 ---
 
 ## Completion Criteria
-- [ ] `HyperTransport` supports `http://` and `https://` via `rustls` with ALPN `["h2", "http/1.1"]` and custom PEM CA trust.
-- [ ] `SokoClientBuilder` and `SokoClient` preserve `http`/`https` schemes and expose `ca_cert_pem` / `ca_cert_path`.
-- [ ] `soko-client` CLI accepts `--ca-cert` / `SOKO_CA_CERT`.
-- [ ] `cargo nextest run -p soko-client` and `cargo clippy -p soko-client --all-targets -- -D warnings` pass cleanly.
+- [x] `HyperTransport` supports `http://` and `https://` via `rustls` with ALPN `["h2", "http/1.1"]` and custom PEM CA trust.
+- [x] `SokoClientBuilder` and `SokoClient` preserve `http`/`https` schemes and expose `ca_cert_pem` / `ca_cert_path`.
+- [x] `soko-client` CLI accepts `--ca-cert` / `SOKO_CA_CERT`.
+- [x] `cargo nextest run -p soko-client` and `cargo clippy -p soko-client --all-targets -- -D warnings` pass cleanly.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution).
+
+### Session: 2026-12-03 (implementation)
+- Implemented the dual HTTP/HTTPS transport with system and custom CA roots, ALPN, client endpoint scheme preservation, and CLI CA option.
+- Added in-process TLS and CLI integration tests, including SigV4 verification for path-style and virtual-host HTTP/2 requests.
+- Scoped nextest passed 29/29 and clippy passed with exit 0 on final Rust source. Logs: `tmp/phase2-read-acceleration-20261203-1/phase2-client-tls-h2/nextest-agent-final.log` and `tmp/phase2-read-acceleration-20261203-1/phase2-client-tls-h2/clippy-agent-final.log`. Independent review remains pending.

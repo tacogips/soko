@@ -21,6 +21,11 @@ pub struct StorageConfig {
     pub fd_reserve: usize,
     pub buffer_pool_chunks: usize,
     pub stream_chunk_size: usize,
+    pub segment_max_bytes: u64,
+    pub compact_min_dead_ratio: f64,
+    pub fd_wait_timeout_ms: u64,
+    pub max_write_maintenance_fds: Option<usize>,
+    pub derivatives_enabled: bool,
 }
 
 impl StorageConfig {
@@ -37,6 +42,11 @@ impl StorageConfig {
             fd_reserve: 128,
             buffer_pool_chunks: 256,
             stream_chunk_size: 65_536,
+            segment_max_bytes: 268_435_456,
+            compact_min_dead_ratio: 0.5,
+            fd_wait_timeout_ms: 5_000,
+            max_write_maintenance_fds: None,
+            derivatives_enabled: false,
         }
     }
 }
@@ -69,6 +79,12 @@ pub enum StorageError {
     CorruptedObject,
     #[error("insufficient file descriptor limit")]
     InsufficientFdLimit,
+    #[error("resource temporarily unavailable")]
+    SlowDown,
+    #[error("repair required: {0}")]
+    RepairRequired(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("metadata error: {0}")]
@@ -100,6 +116,8 @@ pub struct MultipartPartInput {
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
     pub checked_objects: u64,
+    pub checked_segments: u64,
+    pub checked_packed_objects: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,3 +126,26 @@ pub struct GcReport {
 }
 
 pub type UserMetadata = BTreeMap<String, String>;
+
+#[derive(Debug, Clone)]
+pub struct CompactOptions {
+    pub min_dead_ratio: f64,
+    pub force: bool,
+    pub seal_active: bool,
+}
+impl Default for CompactOptions {
+    fn default() -> Self {
+        Self {
+            min_dead_ratio: 0.5,
+            force: false,
+            seal_active: false,
+        }
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct CompactReport {
+    pub segments_compacted: u64,
+    pub objects_relocated: u64,
+    pub bytes_reclaimed: u64,
+    pub segments_retired: u64,
+}

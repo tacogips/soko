@@ -74,6 +74,29 @@ fn listing_honors_prefix_delimiter_start_after_and_continuation() {
 }
 
 #[test]
+fn filtered_listing_hides_prefixes_before_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();
+    engine.create_bucket("bucket", false).unwrap();
+    put(&engine, "a/hidden", b"xx");
+    put(&engine, "b/visible", b"x");
+    put(&engine, "c/visible", b"x");
+    let opts = ListObjectsOptions {
+        delimiter: Some("/".into()),
+        max_keys: Some(1),
+        ..Default::default()
+    };
+    let page = engine
+        .list_objects_v2_filtered("bucket", &opts, |object, lookup| {
+            assert!(lookup("bucket")?.is_some());
+            Ok(object.size == 1)
+        })
+        .unwrap();
+    assert_eq!(page.common_prefixes, vec!["b/"]);
+    assert_eq!(page.next_continuation_token.as_deref(), Some("b/"));
+}
+
+#[test]
 fn copied_object_survives_source_delete_and_verify_detects_missing_blob() {
     let dir = tempfile::tempdir().unwrap();
     let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();

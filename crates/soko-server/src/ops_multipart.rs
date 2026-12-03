@@ -1,6 +1,7 @@
 //! Multipart operations with ownership and body verification.
 
 use crate::{
+    derivatives::DerivativeHandle,
     payload::PayloadVerifier,
     response::ResponseBody,
     server::{empty, s3_error, storage_error, xml},
@@ -167,6 +168,7 @@ pub(crate) async fn complete(
     id: String,
     request: Request<Incoming>,
     body_auth: BodyAuth,
+    derivatives: Option<DerivativeHandle>,
 ) -> Result<Response<ResponseBody>, S3Error> {
     let bytes = verified_xml(
         request,
@@ -184,13 +186,27 @@ pub(crate) async fn complete(
             etag: part.etag,
         })
         .collect::<Vec<_>>();
+    let permit = engine
+        .write_maintenance_pool()
+        .acquire_batch(2, engine.fd_wait_timeout())
+        .await
+        .map_err(storage_error)?;
     let b = bucket.clone();
     let k = key.clone();
-    let meta =
-        tokio::task::spawn_blocking(move || engine.complete_multipart_upload(&b, &k, &id, &parts))
-            .await
-            .map_err(|_| s3_error(500, "InternalError"))?
-            .map_err(storage_error)?;
+    let meta = tokio::task::spawn_blocking(move || {
+        engine.complete_multipart_upload_with_permit(&b, &k, &id, &parts, Some(permit))
+    })
+    .await
+    .map_err(|_| s3_error(500, "InternalError"))?
+    .map_err(storage_error)?;
+    if let Some(handle) = derivatives {
+        handle.enqueue_if_eligible(
+            bucket.clone(),
+            key.clone(),
+            meta.generation,
+            meta.content_type.clone(),
+        );
+    }
     let body = encode_complete_multipart_result_xml(&CompleteMultipartResult {
         location: format!("/{bucket}/{key}"),
         bucket,
@@ -216,8 +232,14 @@ pub(crate) async fn upload(
         &body_auth.secret,
         body_auth.allow_unsigned,
     )?;
+    let permit = engine
+        .write_maintenance_pool()
+        .acquire_batch(1, engine.fd_wait_timeout())
+        .await
+        .map_err(storage_error)?;
     let (tx, rx) = mpsc::channel(2);
     let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         engine.upload_part_reader(
             &bucket,
             &key,

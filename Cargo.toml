@@ -35,8 +35,8 @@ serde_json = "1"
 ciborium = "0.2"
 getrandom = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "signal", "sync", "time"] }
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 toml = "0.9"
@@ -44,6 +44,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 proptest = "1"
 tempfile = "3"
+moka = { version = "0.12", features = ["sync"] }
+crc32c = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
+tower-service = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rcgen = "0.13"
 
 [profile.dev]
 # Keep line numbers for backtraces while cutting debug info size and link time.

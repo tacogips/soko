@@ -1,13 +1,13 @@
 //! Command line interface for the server and storage maintenance.
 
 use crate::{
-    config::{ServerConfig, parse_capabilities},
+    config::{ServerConfig, ZeroCopyMode, parse_capabilities, parse_thumbnail_sizes_csv},
     server::start_server,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use soko_s3_core::types::BucketName;
-use soko_storage::{StorageConfig, StorageEngine, SyncMode};
+use soko_storage::{CompactOptions, StorageConfig, StorageEngine, SyncMode};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -31,7 +31,12 @@ enum Command {
     },
     Gc,
     Verify,
-    Compact,
+    Compact {
+        #[arg(long, default_value_t = 0.5)]
+        min_dead_ratio: f64,
+        #[arg(long)]
+        force: bool,
+    },
 }
 #[derive(Subcommand)]
 enum BucketCommand {
@@ -72,6 +77,22 @@ struct ServeArgs {
     allow_unsigned_payload: bool,
     #[arg(long)]
     packed_threshold: Option<u64>,
+    #[arg(long)]
+    segment_max_bytes: Option<u64>,
+    #[arg(long)]
+    compact_interval_secs: Option<u64>,
+    #[arg(long)]
+    compact_dead_ratio: Option<f64>,
+    #[arg(long)]
+    derivatives_enabled: bool,
+    #[arg(long)]
+    derivatives_bucket: Option<String>,
+    #[arg(long)]
+    derivatives_prefix: Option<String>,
+    #[arg(long)]
+    thumbnail_sizes: Option<String>,
+    #[arg(long)]
+    qpdf_bin: Option<PathBuf>,
     #[arg(long, value_parser = ["auto", "off"])]
     zero_copy: Option<String>,
     #[arg(long, value_parser = ["strict", "barrier", "relaxed"])]
@@ -126,9 +147,32 @@ fn runtime(error: impl Into<anyhow::Error>) -> (i32, anyhow::Error) {
 }
 fn run(cli: Cli) -> CliResult {
     match cli.command {
-        Command::Compact => Err(invalid(anyhow::anyhow!(
-            "compact is unsupported in phase 1"
-        ))),
+        Command::Compact {
+            min_dead_ratio,
+            force,
+        } => {
+            if !min_dead_ratio.is_finite() || !(0.0 < min_dead_ratio && min_dead_ratio <= 1.0) {
+                return Err(invalid(anyhow::anyhow!("min-dead-ratio must be in (0, 1]")));
+            }
+            let data_dir = cli.data_dir.unwrap_or_else(|| PathBuf::from("./data"));
+            let engine = StorageEngine::open(StorageConfig::new(data_dir)).map_err(runtime)?;
+            engine
+                .run_compaction(
+                    &CompactOptions {
+                        min_dead_ratio,
+                        force,
+                        seal_active: true,
+                    },
+                    None,
+                )
+                .map_err(runtime)?;
+            Ok(())
+        }
+        Command::Verify => {
+            let data_dir = cli.data_dir.unwrap_or_else(|| PathBuf::from("./data"));
+            StorageEngine::verify_offline(&data_dir).map_err(runtime)?;
+            Ok(())
+        }
         Command::Key {
             command: KeyCommand::Generate { caps, buckets },
         } => {
@@ -185,9 +229,6 @@ fn run(cli: Cli) -> CliResult {
                 Command::Gc => {
                     engine.run_gc().map_err(runtime)?;
                 }
-                Command::Verify => {
-                    engine.verify_integrity().map_err(runtime)?;
-                }
                 _ => return Err(runtime(anyhow::anyhow!("invalid command"))),
             }
             Ok(())
@@ -196,11 +237,6 @@ fn run(cli: Cli) -> CliResult {
 }
 
 fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
-    if args.tls_cert.is_some() || args.tls_key.is_some() {
-        return Err(invalid(anyhow::anyhow!(
-            "built-in TLS is unsupported in phase 1"
-        )));
-    }
     let mut config = match args.config {
         Some(path) => ServerConfig::from_toml(&std::fs::read_to_string(path).map_err(invalid)?)
             .map_err(invalid)?,
@@ -237,6 +273,43 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
     if let Some(value) = args.packed_threshold {
         config.packed_threshold = value;
     }
+    if let Some(value) = args.segment_max_bytes {
+        config.segment_max_bytes = value;
+    }
+    if let Some(value) = args.compact_interval_secs {
+        config.compact_interval_secs = value;
+    }
+    if let Some(value) = args.compact_dead_ratio {
+        config.compact_dead_ratio = value;
+    }
+    if let Some(value) = args.zero_copy {
+        config.zero_copy = match value.as_str() {
+            "auto" => ZeroCopyMode::Auto,
+            "off" => ZeroCopyMode::Off,
+            _ => return Err(invalid(anyhow::anyhow!("invalid zero-copy mode"))),
+        };
+    }
+    if args.derivatives_enabled {
+        config.derivatives.enabled = true;
+    }
+    if let Some(value) = args.derivatives_bucket {
+        config.derivatives.target_bucket = Some(value);
+    }
+    if let Some(value) = args.derivatives_prefix {
+        config.derivatives.prefix = value;
+    }
+    if let Some(value) = args.thumbnail_sizes {
+        config.derivatives.thumbnail_sizes = parse_thumbnail_sizes_csv(&value).map_err(invalid)?;
+    }
+    if let Some(value) = args.qpdf_bin {
+        config.derivatives.qpdf_bin = value;
+    }
+    if let Some(value) = args.tls_cert {
+        config.tls_cert = Some(value);
+    }
+    if let Some(value) = args.tls_key {
+        config.tls_key = Some(value);
+    }
     if let Some(value) = args.sync_mode {
         config.sync_mode = match value.as_str() {
             "strict" => SyncMode::Strict,
@@ -257,6 +330,9 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
     storage.inline_read_threshold = config.inline_read_threshold;
     storage.cold_write_threshold = config.cold_write_threshold;
     storage.packed_threshold_bytes = config.packed_threshold;
+    storage.segment_max_bytes = config.segment_max_bytes;
+    storage.compact_min_dead_ratio = config.compact_dead_ratio;
+    storage.derivatives_enabled = config.derivatives.enabled;
     storage.fd_cache_size = config.fd_cache_size;
     let engine = Arc::new(StorageEngine::open(storage).map_err(runtime)?);
     let rt = tokio::runtime::Builder::new_multi_thread()
