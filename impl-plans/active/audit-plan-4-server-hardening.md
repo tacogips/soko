@@ -2,7 +2,7 @@
 
 **Plan ID**: `audit-plan-4-server-hardening`
 **Wave**: 3 (Depends on `audit-plan-0-deps-foundation`, `audit-plan-2-s3-core-hardening`, `audit-plan-3-storage-hardening`; runs in parallel with `audit-plan-5-client-hardening`)
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/architecture.md#server-architecture-soko`, `design-docs/specs/design-storage-engine.md#sendfile--http11-framing-contract-phase-2`, `design-docs/specs/command.md#soko-server-cli`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -16,7 +16,7 @@ Fix all audited HTTP/S3 conformance, security, concurrency, `sendfile`/TLS/accep
 ### Non-Goals
 - Do **not** modify `Cargo.toml`, `Cargo.lock`, or `crates/soko-server/Cargo.toml` (all manifests are read-only after Plan 0).
 - Do **not** touch `crates/soko-s3-core/`, `crates/soko-storage/`, `crates/soko-client/`, `verification/*.lean`, `design-docs/`, or `README.md`.
-- Do **not** grow existing large test files (`e2e_phase2_sendfile_packed.rs` [920 lines], `e2e_phase2_derivatives.rs` [888 lines], `phase3_read_paths.rs` [864 lines]); place all new regression tests in the three dedicated `audit_*.rs` test files (and update only the outdated missing-`Host` fixture in `sendfile_framing.rs`).
+- Do **not** grow existing large test files (`e2e_phase2_sendfile_packed.rs` [920 lines], `e2e_phase2_derivatives.rs` [888 lines], `phase3_read_paths.rs` [864 lines], `e2e_phase2_tls_h2.rs` [842 lines]); place all new regression tests in the three dedicated `audit_*.rs` test files, and make only the narrow authorized compatibility updates in `sendfile_framing.rs` (missing-`Host` fixture) and `e2e_phase2_tls_h2.rs:282-285` (`ClientError::TlsValidation` per Amendment 2026-12-03 round 2).
 
 ---
 
@@ -37,6 +37,7 @@ Fix all audited HTTP/S3 conformance, security, concurrency, `sendfile`/TLS/accep
   - `crates/soko-server/src/sendfile.rs`
   - `crates/soko-server/src/server.rs`
   - `crates/soko-server/src/tls.rs`
+  - `crates/soko-server/tests/e2e_phase2_tls_h2.rs`
   - `crates/soko-server/tests/sendfile_framing.rs`
   - `crates/soko-server/tests/audit_host_and_framing.rs`
   - `crates/soko-server/tests/audit_bucket_instance_and_derivatives.rs`
@@ -141,9 +142,11 @@ Fix all audited HTTP/S3 conformance, security, concurrency, `sendfile`/TLS/accep
 ## Verification Commands
 
 ```bash
+CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-4 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-4 RUSTC_WRAPPER= cargo build --locked -p soko-client --bin soko-client
 CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-4 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-4 RUSTC_WRAPPER= NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked -p soko-server
 CARGO_TERM_QUIET=true mise exec -- env CARGO_TARGET_DIR=/tmp/soko-audit-plan-4 CARGO_BUILD_BUILD_DIR=/tmp/soko-audit-plan-4 RUSTC_WRAPPER= cargo clippy --locked -p soko-server --all-targets -- -D warnings
-CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-server/src/*.rs crates/soko-server/tests/sendfile_framing.rs crates/soko-server/tests/audit_*.rs
+CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-server/src/*.rs crates/soko-server/tests/e2e_phase2_tls_h2.rs crates/soko-server/tests/sendfile_framing.rs crates/soko-server/tests/audit_*.rs
+test "$(wc -l < crates/soko-server/tests/e2e_phase2_tls_h2.rs)" -lt 1000
 ```
 
 ---
@@ -158,7 +161,23 @@ CARGO_TERM_QUIET=true mise exec -- rustfmt --edition 2024 --check crates/soko-se
 - [ ] `cargo clippy --locked -p soko-server --all-targets -- -D warnings` exits `0`
 - [ ] Every file under `crates/soko-server/` is strictly `< 1000` lines and passes `rustfmt --edition 2024 --check`
 
+---
+
+## Amendment 2026-12-03 (blocked-wave-scope-or-contract, round 2)
+
+- **Blocker Resolved**: Existing integration test `tls_h2_sdk_operations_and_untrusted_ca_rejection` in `crates/soko-server/tests/e2e_phase2_tls_h2.rs:282-285` asserted `matches!(err, ClientError::Transport(_))` for an untrusted CA certificate rejection, whereas accepted `audit-plan-5-client-hardening` intentionally returns `ClientError::TlsValidation(_)` (in `crates/soko-client/src/transport.rs:169,335`) so non-transient TLS validation failures are distinguished from transient network errors and never retried. `crates/soko-server/tests/e2e_phase2_tls_h2.rs` was outside this plan's original `writePaths`.
+- **Decision & Contract**:
+  1. Preserve accepted `audit-plan-5-client-hardening`'s `ClientError::TlsValidation(String)` contract untouched (`crates/soko-client/src/transport.rs` remains outside Plan 4's `writePaths`).
+  2. Authorize exact extra repository path `crates/soko-server/tests/e2e_phase2_tls_h2.rs` (currently 842 lines; disjoint from `audit-plan-6-docs-and-e2e-verification` and all accepted plans) in this plan's `writePaths`.
+  3. Scope edits in `crates/soko-server/tests/e2e_phase2_tls_h2.rs` strictly to updating lines 282–285 (`tls_h2_sdk_operations_and_untrusted_ca_rejection`) to assert `matches!(err, ClientError::TlsValidation(_))` (with an accurate assertion message, e.g., `"expected TLS validation error, got {err:?}"`). Do not add new tests to `e2e_phase2_tls_h2.rs` and keep it strictly `< 1000` lines.
+  4. On re-dispatch, also complete the remaining required regression tests in `crates/soko-server/tests/audit_bucket_instance_and_derivatives.rs` (deterministic public-to-private bucket replacement across `GET`/`HEAD` Hyper & `fast_read` and `CopyObject`, same-bucket and dedicated-bucket packed & blob derivative publication races on vacant destination keys, and `linearize_pdf` oversized output `> 2 * max_source_bytes` skip), build `soko-client` binary into `/tmp/soko-audit-plan-4`, and pass all verification commands (`nextest` across all 100+ `soko-server` tests with `0` failed and `0` skipped, `clippy -D warnings`, `rustfmt --edition 2024 --check` including `e2e_phase2_tls_h2.rs`, and `< 1000` line checks).
+
 ## Progress Log
 
 ### Session: 2026-12-03
 - **Status**: Planned (ready for Wave 3 execution after Plans 0, 2, 3).
+
+### Session: 2026-12-03 implementation
+- Implemented server module split, host validation, snapshot-bound authorization, derivative publication checks, sendfile controls, TLS/CLI and response hardening; detailed edit intentions are retained in the plan evidence directory.
+- Clippy, scoped rustfmt, and server Rust line-count checks passed. Full server nextest remains blocked: `tests/e2e_phase2_tls_h2.rs` expects `ClientError::Transport`, while the sibling client returns `ClientError::TlsValidation`; 64 tests passed, one failed, and 38 were not run. Serial reconciliation or a scope amendment is required.
+- Additional deterministic regression coverage remains needed for bucket replacement and derivative publication races and oversized qpdf output. Formal review remains downstream.
