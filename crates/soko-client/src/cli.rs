@@ -13,7 +13,6 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Instant,
 };
 
 #[derive(Parser)]
@@ -89,6 +88,10 @@ enum Command {
         uri: String,
         #[arg(long, default_value_t = 1)]
         iterations: u32,
+        #[arg(long, default_value = "sequential", value_parser = ["sequential", "range", "tail"])]
+        profile: String,
+        #[arg(long, default_value_t = 65_536)]
+        tail_bytes: u64,
     },
 }
 
@@ -206,6 +209,25 @@ async fn execute(args: &Args) -> Result<(), CliError> {
         && !(1..=604_800).contains(expires)
     {
         return Err(CliError::Invalid("expires must be in 1..=604800".into()));
+    }
+    if let Command::BenchRead {
+        iterations,
+        profile,
+        tail_bytes,
+        ..
+    } = &args.command
+    {
+        if *iterations == 0 {
+            return Err(CliError::Invalid("iterations must be positive".into()));
+        }
+        if *tail_bytes == 0 {
+            return Err(CliError::Invalid("tail-bytes must be positive".into()));
+        }
+        if profile == "tail" && args.range.is_some() {
+            return Err(CliError::Invalid(
+                "--range cannot be combined with --profile tail".into(),
+            ));
+        }
     }
     let endpoint = args
         .endpoint
@@ -464,38 +486,34 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                 .map_err(|_| CliError::Invalid("invalid method".into()))?;
             println!("{}", client.presign_url(method, &bucket, &key, *expires)?);
         }
-        Command::BenchRead { uri, iterations } => {
-            if *iterations == 0 {
-                return Err(CliError::Invalid("iterations must be positive".into()));
-            }
+        Command::BenchRead {
+            uri,
+            iterations,
+            profile,
+            tail_bytes,
+        } => {
             let (bucket, key) = object(uri)?;
-            let mut samples = Vec::new();
-            let mut total = 0usize;
-            for _ in 0..*iterations {
-                let start = Instant::now();
-                total += benchmark_iteration(
-                    &client,
-                    &bucket,
-                    &key,
-                    range,
-                    args.chunk_size,
-                    args.concurrency,
-                )
-                .await?;
-                samples.push(start.elapsed().as_secs_f64());
-            }
-            samples.sort_by(f64::total_cmp);
-            let elapsed: f64 = samples.iter().sum();
-            let p50 = samples[(samples.len() - 1) / 2] * 1000.0;
-            let p99 = samples[(samples.len() - 1) * 99 / 100] * 1000.0;
-            let mbps = total as f64 / 1_000_000.0 / elapsed;
+            let profile = match profile.as_str() {
+                "sequential" => crate::bench::BenchProfile::Sequential,
+                "range" => crate::bench::BenchProfile::Range,
+                "tail" => crate::bench::BenchProfile::Tail,
+                _ => return Err(CliError::Invalid("invalid benchmark profile".into())),
+            };
+            let cfg = crate::bench::BenchConfig {
+                profile,
+                iterations: *iterations,
+                range,
+                chunk_size: args.chunk_size,
+                concurrency: args.concurrency,
+                tail_bytes: *tail_bytes,
+            };
+            let report = crate::bench::run_bench_read(&client, &bucket, &key, &cfg).await?;
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({"throughput_mb_s": mbps, "p50_ms": p50, "p99_ms": p99})
-                );
+                let json =
+                    serde_json::to_string(&report).map_err(|e| CliError::Invalid(e.to_string()))?;
+                println!("{json}");
             } else {
-                println!("{mbps:.2} MB/s p50={p50:.2}ms p99={p99:.2}ms");
+                println!("{}", crate::bench::format_bench_text(&report));
             }
         }
     }
@@ -547,107 +565,4 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), CliError> {
         let _ = std::fs::remove_file(&staging);
     }
     result.map_err(CliError::from)
-}
-
-async fn benchmark_iteration(
-    client: &crate::SokoClient,
-    bucket: &BucketName,
-    key: &ObjectKey,
-    range: Option<RangeSpec>,
-    chunk_size: u64,
-    concurrency: usize,
-) -> Result<usize, CliError> {
-    use soko_s3_core::{range::resolve_range, range_plan::ChunkExpectation, types::S3Op};
-    let meta = client.head_object(bucket, key).await?;
-    let size = meta.content_length.ok_or_else(|| {
-        CliError::Client(ClientError::ChunkValidation(
-            "missing content length".into(),
-        ))
-    })?;
-    let etag = meta.etag.filter(|v| !v.weak).ok_or_else(|| {
-        CliError::Client(ClientError::ChunkValidation("missing strong ETag".into()))
-    })?;
-    if size == 0 && range.is_none() {
-        return Ok(client.get_object(bucket, key).await?.len());
-    }
-    let resolved = match range {
-        Some(spec) => resolve_range(spec, size),
-        None => size
-            .checked_sub(1)
-            .map(|last| soko_s3_core::range::ResolvedRange { first: 0, last }),
-    }
-    .ok_or_else(|| {
-        CliError::Client(ClientError::S3(soko_s3_core::types::S3Error {
-            status: 416,
-            code: "InvalidRange".into(),
-            message: "range is unsatisfiable".into(),
-            resource: None,
-            request_id: None,
-        }))
-    })?;
-    let mut next = Some(resolved.first);
-    let mut workers = tokio::task::JoinSet::new();
-    let mut total = 0_usize;
-    loop {
-        while workers.len() < concurrency {
-            let Some(first) = next else { break };
-            let last = first.saturating_add(chunk_size - 1).min(resolved.last);
-            next = if last == resolved.last {
-                None
-            } else {
-                Some(last + 1)
-            };
-            let client = client.clone();
-            let bucket = bucket.clone();
-            let key = key.clone();
-            let etag = etag.clone();
-            workers.spawn(async move {
-                let headers = vec![
-                    ("range".into(), format!("bytes={first}-{last}")),
-                    ("if-match".into(), etag.to_string()),
-                ];
-                let response = client
-                    .request(
-                        S3Op::GetObject,
-                        http::Method::GET,
-                        Some(&bucket),
-                        Some(&key),
-                        "",
-                        headers,
-                        Bytes::new(),
-                    )
-                    .await?;
-                let expectation = ChunkExpectation {
-                    first,
-                    last,
-                    total_size: size,
-                    etag,
-                };
-                let body =
-                    crate::transport::read_validated_range_body(response, &expectation).await?;
-                Ok::<usize, ClientError>(body.len())
-            });
-        }
-        match workers.join_next().await {
-            Some(Ok(Ok(len))) => {
-                total = total.checked_add(len).ok_or_else(|| {
-                    CliError::Client(ClientError::ChunkValidation(
-                        "benchmark size overflow".into(),
-                    ))
-                })?;
-            }
-            Some(Ok(Err(error))) => {
-                workers.abort_all();
-                while workers.join_next().await.is_some() {}
-                return Err(error.into());
-            }
-            Some(Err(error)) => {
-                workers.abort_all();
-                while workers.join_next().await.is_some() {}
-                return Err(ClientError::Transport(error.to_string()).into());
-            }
-            None => break,
-        }
-    }
-    Ok(total)
 }

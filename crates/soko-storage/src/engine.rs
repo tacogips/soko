@@ -63,6 +63,8 @@ pub struct StorageEngine {
     pub(crate) write_maint_pool: crate::fd::WriteMaintenancePool,
     pub(crate) active_segment: Mutex<crate::packed::ActiveSegmentState>,
     pub(crate) buffer_pool: crate::fd::BufferPool,
+    pub(crate) tail_cache: crate::tail_cache::TailSliceCache,
+    pub(crate) read_backend: Arc<dyn crate::read_backend::ReadBackend>,
     pub(crate) staging: Arc<Mutex<std::collections::HashSet<[u8; 16]>>>,
     pub(crate) upload_locks: DashMap<String, Arc<Mutex<()>>>,
     pub(crate) config: StorageConfig,
@@ -105,6 +107,11 @@ impl StorageEngine {
         {
             return Err(StorageError::InvalidArgument(
                 "invalid segment size or compaction ratio".into(),
+            ));
+        }
+        if config.tail_cache_max_slice == 0 || config.tail_cache_max_slice > u64::from(u32::MAX) {
+            return Err(StorageError::InvalidArgument(
+                "invalid tail_cache_max_slice".into(),
             ));
         }
         let budget = FdBudget::calculate_phase2(
@@ -163,6 +170,17 @@ impl StorageEngine {
             crate::fd::FdProvider::with_cache(budget.fd_cache_size, budget.max_concurrent_reads);
         let write_maint_pool =
             crate::fd::WriteMaintenancePool::new(budget.max_write_maintenance_fds);
+        let tail_cache = crate::tail_cache::TailSliceCache::new(
+            config.tail_cache_bytes,
+            config.tail_cache_max_slice,
+            config.inline_read_threshold,
+        );
+        let read_backend = crate::read_backend::build_read_backend(
+            config.io_engine,
+            Arc::clone(&io),
+            &dirs,
+            fd_provider.clone(),
+        )?;
         let engine = Self {
             db,
             index: DashMap::new(),
@@ -177,6 +195,8 @@ impl StorageEngine {
             write_maint_pool,
             active_segment: Mutex::new(crate::packed::ActiveSegmentState::default()),
             buffer_pool,
+            tail_cache,
+            read_backend,
             staging: Arc::new(Mutex::new(std::collections::HashSet::new())),
             upload_locks: DashMap::new(),
             config,
@@ -346,7 +366,7 @@ impl StorageEngine {
                 other => other,
             })
     }
-    fn reader_extent(meta: &ObjectMeta) -> Result<(u64, u64), StorageError> {
+    pub(crate) fn reader_extent(meta: &ObjectMeta) -> Result<(u64, u64), StorageError> {
         match meta.location {
             meta::ObjectLocation::Blob { .. } => Ok((0, meta.size)),
             meta::ObjectLocation::Packed { offset, length, .. } if length == meta.size => {
@@ -386,14 +406,16 @@ impl StorageEngine {
                 crate::packed::segment_file_name(segment_id),
             ),
         };
+        let use_noatime = self.config.read_hint != crate::config::ReadHintPolicy::Off;
         let cached_fd = self
             .fd_provider
-            .open_with_permit(
+            .open_with_permit_noatime(
                 (&meta.location).into(),
                 permit,
                 self.io.as_ref(),
                 dir,
                 &name,
+                use_noatime,
             )
             .map_err(|e| match e {
                 StorageError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {

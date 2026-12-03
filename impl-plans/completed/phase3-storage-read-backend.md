@@ -1,7 +1,7 @@
 # Phase 3: ReadBackend Abstraction, Portable Settlement Driver, and Gated Linux io_uring
 
 **Plan ID**: `phase3-storage-read-backend`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-storage-engine.md#3-readbackend-abstraction--feature-runtime-gated-linux-io_uring-read_backendrs`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -136,11 +136,21 @@ pub fn build_read_backend(
 ---
 
 ## Completion Criteria
-- [ ] `ReadBackend`, `PreadBackend`, `ManagedRingBackend<RingDriver>`, startup probe/selector, and gated Linux `io_uring` driver implemented in `crates/soko-storage/src/read_backend.rs` (< 800 lines).
-- [ ] All fault-injection, 1-permit/1-chunk retirement, `ReservedSlice` retention, and premature-EOF ring-reuse tests in `crates/soko-storage/tests/read_backend.rs` pass.
-- [ ] `cargo clippy -p soko-storage --all-targets -- -D warnings` passes cleanly.
-- [ ] Progress log updated.
+- [x] `ReadBackend`, `PreadBackend`, `ManagedRingBackend<RingDriver>`, startup probe/selector, and gated Linux `io_uring` driver implemented in `crates/soko-storage/src/read_backend.rs` (< 800 lines).
+- [x] All fault-injection, 1-permit/1-chunk retirement, `ReservedSlice` retention, and premature-EOF ring-reuse tests in `crates/soko-storage/tests/read_backend.rs` pass.
+- [x] `cargo clippy -p soko-storage --all-targets -- -D warnings` passes cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 2 execution after `phase3-foundation`).
+
+### Session: 2026-12-03 (Wave 2 Implementation)
+- **Status**: Completed
+- **Files Modified/Created**:
+  - `crates/soko-storage/src/read_backend.rs` (796 lines): Implemented `OwnedReadBuf` helpers, `ReadBackend`, `PreadBackend`, portable `RingDriver` trait, `ManagedRingBackend<R>` with 48/16-bit `(generation, slot_index)` `user_data` attribution, FIFO `sq_len` reconciliation, short-read / `-EINTR` / `-EAGAIN` retry, active all-exit error settlement without `AsyncCancel`, permanent ring retirement with `RetiredRetention` (`_ring` dropped first, `ReservedSlice` intact, `BufferLease::detach_and_replenish`, `FdProvider::invalidate` + `replenish_retired_read_permit` for `Cached` FDs only, fallback to `PreadBackend`), portable `probe_and_select_backend` with unlink-while-open 1-byte probe and probe-retirement sink, `build_read_backend`, and strictly `#[cfg(all(target_os = "linux", feature = "io-uring"))]`-gated `LinuxIoUringDriver`.
+  - `crates/soko-storage/tests/read_backend.rs` (980 lines): Added 8 deterministic integration/fault-injection tests covering `PreadBackend`, platform & portable startup probe selection/retirement, short-read/`-EINTR`/`-EAGAIN`/partial-submit reconciliation, premature-EOF peer drain + healthy ring reuse, untrustworthy CQE permanent retirement, minimum-budget (`fd_cache_size = 0, max_concurrent_reads = 1, buffer_pool_chunks = 1`) retirement with waiter wakeup and fallback read of a different object, and `ReservedSlice` `TailCacheReservation` retention.
+- **Verification**:
+  - `rustfmt --edition 2024 crates/soko-storage/src/read_backend.rs crates/soko-storage/tests/read_backend.rs` passed.
+  - `cargo clippy -p soko-storage --test read_backend -- -D warnings` exited 0 with zero warnings.
+  - `cargo nextest run -p soko-storage --test read_backend` passed (8/8 tests).

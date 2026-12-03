@@ -16,6 +16,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = []
+io-uring = ["soko-storage/io-uring"]
+
 [dependencies]
 soko-s3-core = { path = "../soko-s3-core" }
 soko-storage = { path = "../soko-storage" }

@@ -9,6 +9,38 @@ pub enum SyncMode {
     Relaxed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadHintPolicy {
+    #[default]
+    Auto,
+    Sequential,
+    Random,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IoEngineMode {
+    #[default]
+    Auto,
+    Pread,
+    IoUring,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveReadBackend {
+    Pread,
+    IoUring,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TailCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bypasses: u64,
+    pub entry_count: u64,
+    pub accounted_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
@@ -26,6 +58,10 @@ pub struct StorageConfig {
     pub fd_wait_timeout_ms: u64,
     pub max_write_maintenance_fds: Option<usize>,
     pub derivatives_enabled: bool,
+    pub tail_cache_bytes: u64,
+    pub tail_cache_max_slice: u64,
+    pub read_hint: ReadHintPolicy,
+    pub io_engine: IoEngineMode,
 }
 
 impl StorageConfig {
@@ -47,6 +83,10 @@ impl StorageConfig {
             fd_wait_timeout_ms: 5_000,
             max_write_maintenance_fds: None,
             derivatives_enabled: false,
+            tail_cache_bytes: 0,
+            tail_cache_max_slice: 262_144,
+            read_hint: ReadHintPolicy::Auto,
+            io_engine: IoEngineMode::Auto,
         }
     }
 }
@@ -75,6 +115,8 @@ pub enum StorageError {
     DatabaseLocked,
     #[error("unsupported in phase 1: {0}")]
     UnsupportedPhase1(&'static str),
+    #[error("unsupported io engine: {0}")]
+    UnsupportedIoEngine(String),
     #[error("committed object is corrupted")]
     CorruptedObject,
     #[error("insufficient file descriptor limit")]

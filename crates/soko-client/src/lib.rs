@@ -1,4 +1,5 @@
 //! Asynchronous S3 client and command line interface.
+pub mod bench;
 pub mod cache;
 pub mod cli;
 pub mod client;

@@ -1,7 +1,7 @@
 # Phase 3: Server Configuration & CLI Flags (`--tail-cache-*`, `--read-hint`, `--io-engine`)
 
 **Plan ID**: `phase3-server-config`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/command.md#soko-serve-flags-and-options`, `design-docs/specs/design-storage-engine.md#phase-3-extreme-nvme-read-scaling`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -82,10 +82,18 @@ Add Phase 3 configuration fields, validation rules, and CLI/TOML parsing to `sok
 ---
 
 ## Completion Criteria
-- [ ] `ServerConfig`, `FileConfig`, `validate()`, and `ServeArgs`/`serve()` support all 4 Phase 3 flags/TOML fields with exit code `2` on invalid values and unsupported explicit `io_uring`.
-- [ ] `phase3_config_cli`, `server_cli`, `config_and_tls`, and clippy `-D warnings` pass cleanly.
-- [ ] Progress log updated.
+- [x] `ServerConfig`, `FileConfig`, `validate()`, and `ServeArgs`/`serve()` support all 4 Phase 3 flags/TOML fields with exit code `2` on invalid values and unsupported explicit `io_uring`.
+- [x] `phase3_config_cli`, `server_cli`, `config_and_tls`, and clippy `-D warnings` pass cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
-- **Status**: Planned (Ready for Wave 2 execution after `phase3-foundation`).
+- **Status**: Completed
+- **Changes**:
+  - `crates/soko-server/src/config.rs`: Added `parse_read_hint` and `parse_io_engine`, extended `ServerConfig` and `FileConfig` with `tail_cache_bytes` (default `0`), `tail_cache_max_slice` (default `262_144`), `read_hint` (default `ReadHintPolicy::Auto`), and `io_engine` (default `IoEngineMode::Auto`), wired TOML parsing in `from_toml`, and added `validate()` checks for `tail_cache_max_slice` bounds (`1..=u32::MAX`) and unsupported `IoEngineMode::IoUring` on non-Linux or non-`io-uring`-feature builds.
+  - `crates/soko-server/src/cli.rs`: Added `--tail-cache-bytes`, `--tail-cache-max-slice`, `--read-hint`, and `--io-engine` flags to `ServeArgs`, applied CLI overrides over TOML values in `serve()`, propagated all 4 fields into `StorageConfig`, and mapped `StorageError::UnsupportedIoEngine` to CLI exit code `2`.
+  - `crates/soko-server/tests/phase3_config_cli.rs`: Added unit and CLI integration tests covering defaults, parsers, TOML parsing, `validate()` bounds/unsupported `io_uring`, CLI precedence over TOML, and exit code `2` diagnostics.
+- **Verification**:
+  - `rustfmt --edition 2024` on owned files passed.
+  - `cargo clippy -p soko-server --lib --bin soko --test phase3_config_cli --test server_cli --test config_and_tls --no-deps -- -D warnings` exited 0 (note: `--no-deps` used because sibling `soko-client` crate is concurrently edited by another Wave 2 subagent).
+  - `cargo nextest run -p soko-server --lib --test phase3_config_cli --test server_cli --test config_and_tls`: 27 passed, 0 failed.

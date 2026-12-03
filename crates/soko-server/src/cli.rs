@@ -1,13 +1,16 @@
 //! Command line interface for the server and storage maintenance.
 
 use crate::{
-    config::{ServerConfig, ZeroCopyMode, parse_capabilities, parse_thumbnail_sizes_csv},
+    config::{
+        ServerConfig, ZeroCopyMode, parse_capabilities, parse_io_engine, parse_read_hint,
+        parse_thumbnail_sizes_csv,
+    },
     server::start_server,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use soko_s3_core::types::BucketName;
-use soko_storage::{CompactOptions, StorageConfig, StorageEngine, SyncMode};
+use soko_storage::{CompactOptions, StorageConfig, StorageEngine, StorageError, SyncMode};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -95,6 +98,14 @@ struct ServeArgs {
     qpdf_bin: Option<PathBuf>,
     #[arg(long, value_parser = ["auto", "off"])]
     zero_copy: Option<String>,
+    #[arg(long)]
+    tail_cache_bytes: Option<u64>,
+    #[arg(long)]
+    tail_cache_max_slice: Option<u64>,
+    #[arg(long, value_parser = ["auto", "sequential", "random", "off"])]
+    read_hint: Option<String>,
+    #[arg(long, value_parser = ["auto", "pread", "io_uring"])]
+    io_engine: Option<String>,
     #[arg(long, value_parser = ["strict", "barrier", "relaxed"])]
     sync_mode: Option<String>,
     #[arg(long)]
@@ -289,6 +300,18 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
             _ => return Err(invalid(anyhow::anyhow!("invalid zero-copy mode"))),
         };
     }
+    if let Some(value) = args.tail_cache_bytes {
+        config.tail_cache_bytes = value;
+    }
+    if let Some(value) = args.tail_cache_max_slice {
+        config.tail_cache_max_slice = value;
+    }
+    if let Some(value) = args.read_hint {
+        config.read_hint = parse_read_hint(&value).map_err(invalid)?;
+    }
+    if let Some(value) = args.io_engine {
+        config.io_engine = parse_io_engine(&value).map_err(invalid)?;
+    }
     if args.derivatives_enabled {
         config.derivatives.enabled = true;
     }
@@ -334,7 +357,14 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
     storage.compact_min_dead_ratio = config.compact_dead_ratio;
     storage.derivatives_enabled = config.derivatives.enabled;
     storage.fd_cache_size = config.fd_cache_size;
-    let engine = Arc::new(StorageEngine::open(storage).map_err(runtime)?);
+    storage.tail_cache_bytes = config.tail_cache_bytes;
+    storage.tail_cache_max_slice = config.tail_cache_max_slice;
+    storage.read_hint = config.read_hint;
+    storage.io_engine = config.io_engine;
+    let engine = Arc::new(StorageEngine::open(storage).map_err(|err| match err {
+        StorageError::UnsupportedIoEngine(msg) => invalid(anyhow::anyhow!(msg)),
+        other => runtime(other),
+    })?);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.worker_threads)
         .max_blocking_threads(config.disk_io_threads)

@@ -1,7 +1,7 @@
 # Phase 3: Server Read-Path Wiring (`ops_object.rs` & `fast_read.rs`)
 
 **Plan ID**: `phase3-server-read-wiring`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-storage-engine.md#phase-3-extreme-nvme-read-scaling`, `design-docs/specs/architecture.md#layer-breakdown`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -79,10 +79,11 @@ Wire the opt-in L1 tail/footer slice cache, advisory OS read hints, and `ReadBac
 ---
 
 ## Completion Criteria
-- [ ] `ops_object.rs` (< 1000 lines) and `fast_read.rs` wire L1 tail cache (hit/admitted miss/bypass), `advise_read`, and batched `ReadBackend` streaming while preserving all auth, provenance, conditional, and framing invariants.
-- [ ] All tests in `phase3_read_paths`, `sendfile_framing`, `e2e_phase2_sendfile_packed`, `e2e_phase2_derivatives`, and clippy `-D warnings` pass cleanly.
-- [ ] Progress log updated.
+- [x] `ops_object.rs` (< 1000 lines) and `fast_read.rs` wire L1 tail cache (hit/admitted miss/bypass), `advise_read`, and batched `ReadBackend` streaming while preserving all auth, provenance, conditional, and framing invariants.
+- [x] All tests in `phase3_read_paths`, `sendfile_framing`, `e2e_phase2_sendfile_packed`, `e2e_phase2_derivatives`, and clippy `-D warnings` pass cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 4 execution after `phase3-storage-engine-wiring` and `phase3-server-config`).
+- **Status (Completed)**: Wired L1 tail cache fast path (hit, admitted miss fill, and unadmitted/oversized bypass), `ReadHintPolicy` advisory calls (`advise_read`), `read_slice_owned_with_reader`, and batched `read_streaming_batch` into `crates/soko-server/src/ops_object.rs` (929 lines) and `crates/soko-server/src/fast_read.rs` (383 lines), strictly after auth, `get_pinned`, cross-bucket derivative provenance checks, and RFC 9110 conditional/range evaluation. Added comprehensive integration tests in `crates/soko-server/tests/phase3_read_paths.rs` covering both Hyper (`--zero-copy off`) and plaintext `fast_read` (`--zero-copy auto`) paths. Verified with `cargo fmt --all`, `cargo clippy -p soko-server --all-targets -- -D warnings`, and `cargo nextest run -p soko-server`.

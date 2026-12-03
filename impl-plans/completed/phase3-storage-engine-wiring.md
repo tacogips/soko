@@ -1,7 +1,7 @@
 # Phase 3: StorageEngine Wiring (L1 Tail Cache, Read Hints, ReadBackend & Batched Streaming)
 
 **Plan ID**: `phase3-storage-engine-wiring`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-storage-engine.md#phase-3-extreme-nvme-read-scaling`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -155,10 +155,11 @@ impl StorageEngine {
 ---
 
 ## Completion Criteria
-- [ ] `crates/soko-storage/src/read_ops.rs` and minimal `engine.rs`/`lib.rs` wiring implemented; all files `< 1000` lines.
-- [ ] All `soko-storage` tests (Phase 1, Phase 2, and Phase 3) and clippy `-D warnings` pass cleanly.
-- [ ] Progress log updated.
+- [x] `crates/soko-storage/src/read_ops.rs` and minimal `engine.rs`/`lib.rs` wiring implemented; all files `< 1000` lines.
+- [x] All `soko-storage` tests (Phase 1, Phase 2, and Phase 3) and clippy `-D warnings` pass cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 3 execution after `phase3-storage-tail-cache` and `phase3-storage-read-backend`).
+- **Completed**: Wired `TailSliceCache`, `ReadBackend`, `ReadHintPolicy` (`open_with_permit_noatime` + `advise_read` mode deduplication), and deadlock-free batched `BufferPool` streaming (`read_streaming_batch`) into `StorageEngine` via `crates/soko-storage/src/engine.rs`, `crates/soko-storage/src/read_ops.rs`, and `crates/soko-storage/src/lib.rs`. Added integration tests in `crates/soko-storage/tests/phase3_engine_reads.rs`. Verified `cargo fmt --all`, `cargo clippy -p soko-storage --all-targets -- -D warnings`, and `cargo nextest run -p soko-storage` (88/88 passed). All source files remain strictly under 1000 lines (`engine.rs`: 827 lines, `read_ops.rs`: 293 lines, `lib.rs`: 39 lines, `phase3_engine_reads.rs`: 605 lines).

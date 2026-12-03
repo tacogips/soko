@@ -1,7 +1,7 @@
 # Phase 3: Enhanced `soko-client bench-read` Workload Profiles (`sequential|range|tail`)
 
 **Plan ID**: `phase3-client-bench`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/command.md#soko-client-bench-read-profiles--output-schema`, `design-docs/specs/notes.md#benchmark-targets--optimization-priority`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -126,11 +126,13 @@ pub async fn run_bench_read(
 ---
 
 ## Completion Criteria
-- [ ] `crates/soko-client/src/bench.rs` implemented and wired into `cli.rs` and `lib.rs`.
-- [ ] All existing `soko-client` tests and new `bench_read_profiles` tests pass cleanly.
-- [ ] `cargo clippy -p soko-client --all-targets -- -D warnings` passes cleanly.
-- [ ] Progress log updated.
+- [x] `crates/soko-client/src/bench.rs` implemented and wired into `cli.rs` and `lib.rs`.
+- [x] All existing `soko-client` tests and new `bench_read_profiles` tests pass cleanly.
+- [x] `cargo clippy -p soko-client --all-targets -- -D warnings` passes cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
-- **Status**: Planned (Ready for Wave 2 execution after `phase3-foundation`).
+- **Status**: Completed.
+- **Summary**: Implemented `crates/soko-client/src/bench.rs` (`BenchProfile`, `BenchConfig`, `BenchReport`, `format_bench_text`, `percentile_ms`, `plan_range_offsets`, `run_bench_read`), exposed `pub mod bench` in `crates/soko-client/src/lib.rs`, extended `Command::BenchRead` in `crates/soko-client/src/cli.rs` with `--profile sequential|range|tail` and `--tail-bytes` plus pre-connect validation, removed the legacy `benchmark_iteration` helper, and added unit and mock-server CLI tests in `crates/soko-client/tests/bench_read_profiles.rs`.
+- **Verification**: `cargo clippy -p soko-client --all-targets -- -D warnings` exited 0; `cargo nextest run -p soko-client` passed 37/37 tests across 7 binaries.

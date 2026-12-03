@@ -2,7 +2,10 @@ use std::{
     fs::{self, File},
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::Duration,
 };
 
@@ -176,7 +179,14 @@ impl WriteMaintenancePool {
 pub use crate::lease::FileKey;
 pub struct CachedFd {
     pub fd: OwnedFd,
+    hint_mode: AtomicU8,
     _permit: FdPermit,
+}
+impl CachedFd {
+    #[must_use]
+    pub fn try_update_hint_mode(&self, next_mode: u8) -> bool {
+        self.hint_mode.swap(next_mode, Ordering::AcqRel) != next_mode
+    }
 }
 type CacheSlot = Arc<Mutex<Option<Arc<CachedFd>>>>;
 
@@ -184,6 +194,7 @@ type CacheSlot = Arc<Mutex<Option<Arc<CachedFd>>>>;
 pub struct FdProvider {
     semaphore: Arc<tokio::sync::Semaphore>,
     cache: Option<moka::sync::Cache<FileKey, CacheSlot>>,
+    retired_permit_replenished: Arc<AtomicBool>,
 }
 pub struct FdPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -212,6 +223,7 @@ impl FdProvider {
                     .max_capacity(fd_cache_size as u64)
                     .build()
             }),
+            retired_permit_replenished: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn get_cached(&self, key: &FileKey) -> Option<Arc<CachedFd>> {
@@ -254,9 +266,21 @@ impl FdProvider {
         dir: BorrowedFd<'_>,
         name: &str,
     ) -> Result<Arc<CachedFd>, StorageError> {
-        let fd = io.openat_read(dir, name)?;
+        self.open_with_permit_noatime(key, permit, io, dir, name, false)
+    }
+    pub fn open_with_permit_noatime(
+        &self,
+        key: FileKey,
+        permit: FdPermit,
+        io: &dyn PlatformIo,
+        dir: BorrowedFd<'_>,
+        name: &str,
+        use_noatime: bool,
+    ) -> Result<Arc<CachedFd>, StorageError> {
+        let fd = io.openat_read_with_noatime(dir, name, use_noatime)?;
         let fd = Arc::new(CachedFd {
             fd,
+            hint_mode: AtomicU8::new(0),
             _permit: permit,
         });
         if let Some(cache) = &self.cache {
@@ -264,6 +288,18 @@ impl FdProvider {
             cache.run_pending_tasks();
         }
         Ok(fd)
+    }
+    pub fn replenish_retired_read_permit(&self) -> bool {
+        if self
+            .retired_permit_replenished
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.semaphore.add_permits(1);
+            true
+        } else {
+            false
+        }
     }
     pub fn invalidate(&self, key: &FileKey) {
         if let Some(cache) = &self.cache {
@@ -302,13 +338,14 @@ pub struct PinnedBlobFd {
 struct PoolState {
     buffers: Mutex<Vec<bytes::BytesMut>>,
     changed: Condvar,
+    chunk_size: usize,
 }
 #[derive(Clone)]
 pub struct BufferPool {
     state: Arc<PoolState>,
 }
 pub struct BufferLease {
-    buffer: bytes::BytesMut,
+    buffer: Option<bytes::BytesMut>,
     state: Arc<PoolState>,
 }
 impl BufferPool {
@@ -321,8 +358,20 @@ impl BufferPool {
             state: Arc::new(PoolState {
                 buffers: Mutex::new(buffers),
                 changed: Condvar::new(),
+                chunk_size,
             }),
         }
+    }
+    pub fn try_acquire(&self) -> Result<Option<BufferLease>, StorageError> {
+        let mut buffers = self
+            .state
+            .buffers
+            .lock()
+            .map_err(|_| StorageError::Metadata("buffer pool lock poisoned".into()))?;
+        Ok(buffers.pop().map(|buffer| BufferLease {
+            buffer: Some(buffer),
+            state: Arc::clone(&self.state),
+        }))
     }
     pub fn acquire(&self) -> Result<BufferLease, StorageError> {
         let mut buffers = self
@@ -338,34 +387,53 @@ impl BufferPool {
                 .map_err(|_| StorageError::Metadata("buffer pool lock poisoned".into()))?;
         }
         Ok(BufferLease {
-            buffer: buffers.pop().unwrap_or_default(),
+            buffer: Some(buffers.pop().unwrap_or_default()),
             state: Arc::clone(&self.state),
         })
+    }
+}
+impl BufferLease {
+    #[must_use]
+    pub fn detach_and_replenish(mut self) -> bytes::BytesMut {
+        let detached = self.buffer.take().unwrap_or_default();
+        if let Ok(mut buffers) = self.state.buffers.lock() {
+            buffers.push(bytes::BytesMut::with_capacity(self.state.chunk_size));
+            self.state.changed.notify_one();
+        }
+        detached
     }
 }
 impl std::ops::Deref for BufferLease {
     type Target = bytes::BytesMut;
     fn deref(&self) -> &Self::Target {
-        &self.buffer
+        match self.buffer.as_ref() {
+            Some(buf) => buf,
+            None => unreachable!("buffer lease already detached"),
+        }
     }
 }
 impl std::ops::DerefMut for BufferLease {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.buffer
+        match self.buffer.as_mut() {
+            Some(buf) => buf,
+            None => unreachable!("buffer lease already detached"),
+        }
     }
 }
 impl Drop for BufferLease {
     fn drop(&mut self) {
-        self.buffer.clear();
-        if let Ok(mut buffers) = self.state.buffers.lock() {
-            buffers.push(std::mem::take(&mut self.buffer));
-            self.state.changed.notify_one();
+        if let Some(mut buffer) = self.buffer.take() {
+            buffer.clear();
+            if let Ok(mut buffers) = self.state.buffers.lock() {
+                buffers.push(buffer);
+                self.state.changed.notify_one();
+            }
         }
     }
 }
 
 impl AsRef<[u8]> for BufferLease {
     fn as_ref(&self) -> &[u8] {
-        &self.buffer
+        self.buffer.as_deref().unwrap_or(&[])
     }
 }

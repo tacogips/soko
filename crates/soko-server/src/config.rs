@@ -4,7 +4,7 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use serde::Deserialize;
 use soko_s3_core::types::{BucketName, BucketScope, Capabilities, KeyEntry};
-use soko_storage::SyncMode;
+use soko_storage::{IoEngineMode, ReadHintPolicy, SyncMode};
 
 /// Controls the plaintext zero-copy path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +62,27 @@ fn validate_sizes(sizes: &[u32]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parses a read-hint policy name (`auto`, `sequential`, `random`, `off`).
+pub fn parse_read_hint(value: &str) -> anyhow::Result<ReadHintPolicy> {
+    match value {
+        "auto" => Ok(ReadHintPolicy::Auto),
+        "sequential" => Ok(ReadHintPolicy::Sequential),
+        "random" => Ok(ReadHintPolicy::Random),
+        "off" => Ok(ReadHintPolicy::Off),
+        _ => anyhow::bail!("invalid read hint policy: {value}"),
+    }
+}
+
+/// Parses an I/O engine mode name (`auto`, `pread`, `io_uring`).
+pub fn parse_io_engine(value: &str) -> anyhow::Result<IoEngineMode> {
+    match value {
+        "auto" => Ok(IoEngineMode::Auto),
+        "pread" => Ok(IoEngineMode::Pread),
+        "io_uring" => Ok(IoEngineMode::IoUring),
+        _ => anyhow::bail!("invalid io engine: {value}"),
+    }
+}
+
 /// Runtime configuration for the HTTP server.
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -79,6 +100,10 @@ pub struct ServerConfig {
     pub compact_interval_secs: u64,
     pub compact_dead_ratio: f64,
     pub zero_copy: ZeroCopyMode,
+    pub tail_cache_bytes: u64,
+    pub tail_cache_max_slice: u64,
+    pub read_hint: ReadHintPolicy,
+    pub io_engine: IoEngineMode,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub derivatives: DerivativesConfig,
@@ -106,6 +131,10 @@ impl Default for ServerConfig {
             compact_interval_secs: 60,
             compact_dead_ratio: 0.5,
             zero_copy: ZeroCopyMode::Auto,
+            tail_cache_bytes: 0,
+            tail_cache_max_slice: 262_144,
+            read_hint: ReadHintPolicy::Auto,
+            io_engine: IoEngineMode::Auto,
             tls_cert: None,
             tls_key: None,
             derivatives: DerivativesConfig::default(),
@@ -134,6 +163,10 @@ struct FileConfig {
     compact_interval_secs: Option<u64>,
     compact_dead_ratio: Option<f64>,
     zero_copy: Option<String>,
+    tail_cache_bytes: Option<u64>,
+    tail_cache_max_slice: Option<u64>,
+    read_hint: Option<String>,
+    io_engine: Option<String>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     derivatives: Option<DerivativesConfig>,
@@ -216,6 +249,18 @@ impl ServerConfig {
                 "off" => ZeroCopyMode::Off,
                 _ => anyhow::bail!("invalid zero-copy mode"),
             };
+        }
+        if let Some(value) = file.tail_cache_bytes {
+            config.tail_cache_bytes = value;
+        }
+        if let Some(value) = file.tail_cache_max_slice {
+            config.tail_cache_max_slice = value;
+        }
+        if let Some(value) = file.read_hint {
+            config.read_hint = parse_read_hint(&value)?;
+        }
+        if let Some(value) = file.io_engine {
+            config.io_engine = parse_io_engine(&value)?;
         }
         config.tls_cert = file.tls_cert;
         config.tls_key = file.tls_key;
@@ -321,6 +366,18 @@ impl ServerConfig {
         }
         if self.worker_threads == 0 || self.disk_io_threads == 0 {
             anyhow::bail!("thread counts must be positive");
+        }
+        if self.tail_cache_max_slice == 0 || self.tail_cache_max_slice > u64::from(u32::MAX) {
+            anyhow::bail!("tail_cache_max_slice must be between 1 and {}", u32::MAX);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        if self.io_engine == IoEngineMode::IoUring {
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("io_engine=io_uring is only supported on Linux");
+            #[cfg(target_os = "linux")]
+            anyhow::bail!(
+                "io_engine=io_uring requires soko-server to be built with Cargo feature `io-uring`"
+            );
         }
         Ok(())
     }

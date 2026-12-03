@@ -3,8 +3,72 @@ use std::{
     os::fd::{BorrowedFd, OwnedFd},
 };
 
-use crate::config::SyncMode;
+use crate::config::{ReadHintPolicy, SyncMode};
 use rustix::fs::{AtFlags, Mode, OFlags};
+
+pub const SEQUENTIAL_HINT_MIN_BYTES: u64 = 262_144;
+pub const RANDOM_PREFETCH_MIN_BYTES: u64 = 4_096;
+pub const PREFETCH_MAX_BYTES: u64 = 4_194_304;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveReadHint {
+    None,
+    Sequential {
+        offset: u64,
+        len: u64,
+    },
+    Random {
+        offset: u64,
+        len: u64,
+        prefetch_len: u64,
+    },
+}
+
+#[must_use]
+pub fn classify_read_hint(
+    policy: ReadHintPolicy,
+    is_packed: bool,
+    is_partial_range: bool,
+    phys_offset: u64,
+    slice_len: u64,
+) -> EffectiveReadHint {
+    if slice_len == 0 {
+        return EffectiveReadHint::None;
+    }
+    match policy {
+        ReadHintPolicy::Off => EffectiveReadHint::None,
+        ReadHintPolicy::Sequential => EffectiveReadHint::Sequential {
+            offset: phys_offset,
+            len: slice_len,
+        },
+        ReadHintPolicy::Random => EffectiveReadHint::Random {
+            offset: phys_offset,
+            len: slice_len,
+            prefetch_len: slice_len.min(PREFETCH_MAX_BYTES),
+        },
+        ReadHintPolicy::Auto => {
+            if is_packed || is_partial_range {
+                let prefetch_len = if slice_len >= RANDOM_PREFETCH_MIN_BYTES {
+                    slice_len.min(PREFETCH_MAX_BYTES)
+                } else {
+                    0
+                };
+                EffectiveReadHint::Random {
+                    offset: phys_offset,
+                    len: slice_len,
+                    prefetch_len,
+                }
+            } else if slice_len >= SEQUENTIAL_HINT_MIN_BYTES {
+                EffectiveReadHint::Sequential {
+                    offset: phys_offset,
+                    len: slice_len,
+                }
+            } else {
+                EffectiveReadHint::None
+            }
+        }
+    }
+}
 
 pub trait PlatformIo: Send + Sync {
     fn preallocate(&self, _fd: BorrowedFd<'_>, _len: u64) -> io::Result<()> {
@@ -22,6 +86,15 @@ pub trait PlatformIo: Send + Sync {
     fn openat_read_nocache(&self, dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
         self.openat_read(dir, name)
     }
+    fn openat_read_with_noatime(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &str,
+        _use_noatime: bool,
+    ) -> io::Result<OwnedFd> {
+        self.openat_read(dir, name)
+    }
+    fn advise_read(&self, _fd: BorrowedFd<'_>, _hint: EffectiveReadHint, _apply_fd_mode: bool) {}
     fn openat_segment_rw(
         &self,
         dir: BorrowedFd<'_>,
@@ -85,6 +158,47 @@ fn mac_fcntl(fd: BorrowedFd<'_>, command: libc::c_int, value: libc::c_int) -> io
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_rdadvise(fd: BorrowedFd<'_>, offset: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    let Ok(ra_offset) = libc::off_t::try_from(offset) else {
+        tracing::trace!(offset, "F_RDADVISE offset overflow ignored");
+        return;
+    };
+    let Ok(ra_count) = libc::c_int::try_from(len) else {
+        tracing::trace!(len, "F_RDADVISE count overflow ignored");
+        return;
+    };
+    let advisory = libc::radvisory {
+        ra_offset,
+        ra_count,
+    };
+    // SAFETY: fd is borrowed for the duration of the fcntl call and `advisory` is a valid radvisory struct.
+    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_RDADVISE, &advisory) };
+    if result == -1 {
+        let err = io::Error::last_os_error();
+        tracing::trace!(%err, offset, len, "F_RDADVISE hint ignored");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_posix_fadvise(fd: BorrowedFd<'_>, offset: u64, len: u64, advice: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        tracing::trace!(offset, "posix_fadvise offset overflow ignored");
+        return;
+    };
+    let Ok(length) = libc::off_t::try_from(len) else {
+        tracing::trace!(len, "posix_fadvise len overflow ignored");
+        return;
+    };
+    // SAFETY: fd is borrowed for the duration of the posix_fadvise call.
+    let rc = unsafe { libc::posix_fadvise(fd.as_raw_fd(), off, length, advice) };
+    if rc != 0 {
+        tracing::trace!(rc, offset, len, advice, "posix_fadvise hint ignored");
     }
 }
 
@@ -226,6 +340,96 @@ impl PlatformIo for NativePlatformIo {
             mac_fcntl(fd.as_fd(), libc::F_NOCACHE, 1)?;
         }
         Ok(fd)
+    }
+    fn openat_read_with_noatime(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &str,
+        use_noatime: bool,
+    ) -> io::Result<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        if use_noatime {
+            match rustix::fs::openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOATIME,
+                Mode::empty(),
+            ) {
+                Ok(fd) => return Ok(fd),
+                Err(err) => {
+                    let io_err: io::Error = err.into();
+                    if matches!(
+                        io_err.raw_os_error(),
+                        Some(code)
+                            if code == libc::EPERM
+                                || code == libc::EINVAL
+                                || code == libc::EOPNOTSUPP
+                    ) {
+                        tracing::trace!(
+                            %io_err,
+                            "O_NOATIME openat rejected; retrying without O_NOATIME"
+                        );
+                        return self.openat_read(dir, name);
+                    }
+                    return Err(io_err);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_noatime;
+        self.openat_read(dir, name)
+    }
+    fn advise_read(&self, fd: BorrowedFd<'_>, hint: EffectiveReadHint, apply_fd_mode: bool) {
+        match hint {
+            EffectiveReadHint::None => {}
+            EffectiveReadHint::Sequential { offset, len } => {
+                #[cfg(target_os = "linux")]
+                {
+                    if apply_fd_mode {
+                        linux_posix_fadvise(fd, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+                    }
+                    let prefetch = len.min(PREFETCH_MAX_BYTES);
+                    if prefetch > 0 {
+                        linux_posix_fadvise(fd, offset, prefetch, libc::POSIX_FADV_WILLNEED);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if apply_fd_mode && let Err(err) = mac_fcntl(fd, libc::F_RDAHEAD, 1) {
+                        tracing::trace!(%err, "F_RDAHEAD sequential hint ignored");
+                    }
+                    if len >= 65_536 {
+                        mac_rdadvise(fd, offset, len.min(PREFETCH_MAX_BYTES));
+                    }
+                }
+            }
+            EffectiveReadHint::Random {
+                offset,
+                prefetch_len,
+                ..
+            } => {
+                #[cfg(target_os = "linux")]
+                {
+                    if apply_fd_mode {
+                        linux_posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
+                    }
+                    let prefetch = prefetch_len.min(PREFETCH_MAX_BYTES);
+                    if prefetch > 0 {
+                        linux_posix_fadvise(fd, offset, prefetch, libc::POSIX_FADV_WILLNEED);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if apply_fd_mode && let Err(err) = mac_fcntl(fd, libc::F_RDAHEAD, 0) {
+                        tracing::trace!(%err, "F_RDAHEAD random hint ignored");
+                    }
+                    let prefetch = prefetch_len.min(PREFETCH_MAX_BYTES);
+                    if prefetch > 0 {
+                        mac_rdadvise(fd, offset, prefetch);
+                    }
+                }
+            }
+        }
     }
     fn openat_segment_rw(
         &self,

@@ -1,7 +1,7 @@
 # Phase 3 Foundation: Feature Gating, Shared Storage Contracts, Read Hints, and Pool/FD Primitives
 
 **Plan ID**: `phase3-foundation`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/architecture.md`, `design-docs/specs/design-storage-engine.md#phase-3-extreme-nvme-read-scaling`, `design-docs/specs/command.md`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -152,11 +152,18 @@ pub fn classify_read_hint(
 ---
 
 ## Completion Criteria
-- [ ] Optional `io-uring` feature gated on `target_os = "linux"` in `crates/soko-storage/Cargo.toml` and forwarded in `crates/soko-server/Cargo.toml`; `Cargo.lock` updated cleanly.
-- [ ] Phase 3 config/error types, `classify_read_hint`, `PlatformIo` advisory methods, `CachedFd`/`FdProvider`/`BufferPool` extensions, and compiling stubs in `tail_cache.rs` & `read_backend.rs` implemented.
-- [ ] `platform_read_hints`, `fd_cache_and_budget`, `durability`, and clippy `-D warnings` pass cleanly.
-- [ ] Progress log updated.
+- [x] Optional `io-uring` feature gated on `target_os = "linux"` in `crates/soko-storage/Cargo.toml` and forwarded in `crates/soko-server/Cargo.toml`; `Cargo.lock` updated cleanly.
+- [x] Phase 3 config/error types, `classify_read_hint`, `PlatformIo` advisory methods, `CachedFd`/`FdProvider`/`BufferPool` extensions, and compiling stubs in `tail_cache.rs` & `read_backend.rs` implemented.
+- [x] `platform_read_hints`, `fd_cache_and_budget`, `durability`, and clippy `-D warnings` pass cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
 - **Status**: Planned (Ready for Wave 1 execution).
+- **Completed**:
+  - Added Linux-gated optional `io-uring` feature and dependency in `crates/soko-storage/Cargo.toml`, forwarded `io-uring` feature in `crates/soko-server/Cargo.toml`, and updated `Cargo.lock`.
+  - Added `ReadHintPolicy`, `IoEngineMode`, `ActiveReadBackend`, `TailCacheStats`, `StorageConfig` Phase 3 fields, and `StorageError::UnsupportedIoEngine` in `crates/soko-storage/src/config.rs`.
+  - Added `SEQUENTIAL_HINT_MIN_BYTES`, `RANDOM_PREFETCH_MIN_BYTES`, `PREFETCH_MAX_BYTES`, `EffectiveReadHint`, `classify_read_hint`, `PlatformIo::{openat_read_with_noatime, advise_read}` with default impls, and `NativePlatformIo` macOS/Linux implementations in `crates/soko-storage/src/platform.rs`.
+  - Added `CachedFd::try_update_hint_mode`, `FdProvider::{open_with_permit_noatime, replenish_retired_read_permit}`, `BufferPool::try_acquire`, and `BufferLease::detach_and_replenish` in `crates/soko-storage/src/fd.rs`.
+  - Added compiling Phase 3 Wave 2 contract stubs in `crates/soko-storage/src/tail_cache.rs` (including `Drop`-tracked `TailCacheReservation` + `ReservedSlice`) and `crates/soko-storage/src/read_backend.rs`, and wired exports in `crates/soko-storage/src/lib.rs`.
+  - Added `crates/soko-storage/tests/platform_read_hints.rs` (7 tests) and verified `cargo fmt --all`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo nextest run -p soko-storage` (66 passed, 0 failed).

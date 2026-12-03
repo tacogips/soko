@@ -1,7 +1,7 @@
 # Phase 3: Opt-In Hard-Byte-Bounded L1 Tail/Footer Slice Cache
 
 **Plan ID**: `phase3-storage-tail-cache`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-storage-engine.md#1-opt-in-bounded-l1-tailfooter-slice-cache-tail_cachers`
 **Created**: 2026-12-03
 **Last Updated**: 2026-12-03
@@ -126,11 +126,12 @@ impl TailSliceCache {
 ---
 
 ## Completion Criteria
-- [ ] `TailSliceCache`, `ReservedSlice`, `TailCacheReservation`, and `TailCacheKey` fully implemented in `crates/soko-storage/src/tail_cache.rs`.
-- [ ] Hard synchronous byte cap, per-fill guard, eviction-assisted admission, and allocation-bound drop release verified by all tests in `crates/soko-storage/tests/tail_cache.rs`.
-- [ ] `cargo clippy -p soko-storage --all-targets -- -D warnings` passes cleanly.
-- [ ] Progress log updated.
+- [x] `TailSliceCache`, `ReservedSlice`, `TailCacheReservation`, and `TailCacheKey` fully implemented in `crates/soko-storage/src/tail_cache.rs`.
+- [x] Hard synchronous byte cap, per-fill guard, eviction-assisted admission, and allocation-bound drop release verified by all tests in `crates/soko-storage/tests/tail_cache.rs`.
+- [x] `cargo clippy -p soko-storage --all-targets -- -D warnings` passes cleanly.
+- [x] Progress log updated.
 
 ## Progress Log
 ### Session: 2026-12-03
-- **Status**: Planned (Ready for Wave 2 execution after `phase3-foundation`).
+- **Status**: Completed
+- **Summary**: Implemented `TailSliceCache` in `crates/soko-storage/src/tail_cache.rs` (341 lines) with synchronous atomic CAS byte admission (`accounted_bytes <= max_bytes`), per-fill `effective_max_slice` clamping (`min(max_slice, max_bytes, inline_read_threshold, 16 MiB)`), bounded victim-queue eviction-assisted admission, atomic Moka `entry(key).or_insert_with(...)` duplicate-race handling with immediate loser drop, and sole drop-bound reservation release via `TailCacheReservation::drop`. Added 8 integration/concurrency tests in `crates/soko-storage/tests/tail_cache.rs` (324 lines); `cargo clippy -p soko-storage --test tail_cache -- -D warnings` and `cargo nextest run -p soko-storage --test tail_cache` both passed with zero warnings.

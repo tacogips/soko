@@ -2,7 +2,7 @@
 
 use std::{os::fd::AsFd, sync::Arc};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -237,6 +237,34 @@ async fn handle_fast_object_read(
         return write_raw_blocking(stream, header_bytes, Vec::new()).await;
     }
 
+    let pinned = Arc::new(pinned);
+    let is_partial_range = plan.status == StatusCode::PARTIAL_CONTENT;
+    let is_packed = matches!(
+        pinned.meta.location,
+        soko_storage::ObjectLocation::Packed { .. }
+    );
+
+    if let Some(cached) = engine.try_get_tail_cached(&pinned, plan.offset, plan.length) {
+        return write_raw_blocking_bytes(stream, header_bytes, cached).await;
+    }
+
+    if engine.is_tail_cache_eligible(&pinned, plan.offset, plan.length) {
+        match engine
+            .try_read_and_cache_tail_async(&pinned, plan.offset, plan.length, is_partial_range)
+            .await
+        {
+            Ok(Some(bytes)) => {
+                return write_raw_blocking_bytes(stream, header_bytes, bytes).await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let err = storage_error(err);
+                return send_raw_error(stream, &head.method, &err, &[], request_id, keep_alive)
+                    .await;
+            }
+        }
+    }
+
     let reader = match engine.open_reader_async(&pinned).await {
         Ok(reader) => reader,
         Err(err) => {
@@ -251,8 +279,16 @@ async fn handle_fast_object_read(
     };
 
     let length = plan.length;
+    let engine_advise = Arc::clone(engine);
     let outcome = tokio::task::spawn_blocking(move || {
         let _pinned = pinned;
+        engine_advise.advise_read(
+            &reader,
+            is_packed,
+            is_partial_range,
+            physical_offset,
+            length,
+        );
         let result = sendfile_response_blocking(
             stream.as_fd(),
             &header_bytes,
@@ -318,6 +354,22 @@ async fn write_raw_blocking(
     stream: TcpStream,
     header_bytes: Vec<u8>,
     body_bytes: Vec<u8>,
+) -> Option<TcpStream> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let result = write_all_raw_response(stream.as_fd(), &header_bytes, &body_bytes);
+        (stream, result)
+    })
+    .await;
+    match outcome {
+        Ok((stream, SendOutcome::Complete)) => Some(stream),
+        Ok((_, SendOutcome::FatalClose(_))) | Err(_) => None,
+    }
+}
+
+async fn write_raw_blocking_bytes(
+    stream: TcpStream,
+    header_bytes: Vec<u8>,
+    body_bytes: Bytes,
 ) -> Option<TcpStream> {
     let outcome = tokio::task::spawn_blocking(move || {
         let result = write_all_raw_response(stream.as_fd(), &header_bytes, &body_bytes);

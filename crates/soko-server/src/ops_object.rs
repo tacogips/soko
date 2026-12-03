@@ -3,7 +3,6 @@
 use std::{
     convert::Infallible,
     io,
-    os::fd::AsFd,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -348,10 +347,33 @@ pub async fn get(
             "application/xml",
         )?;
     }
+    let pinned = Arc::new(pinned);
+    let is_partial_range = status == StatusCode::PARTIAL_CONTENT;
+    let is_packed = matches!(
+        pinned.meta.location,
+        soko_storage::ObjectLocation::Packed { .. }
+    );
     if (status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT)
         && method != Method::HEAD
         && length > 0
     {
+        if let Some(data) = engine.try_get_tail_cached(&pinned, offset, length) {
+            *response.body_mut() = Full::new(data)
+                .map_err(|never: Infallible| match never {})
+                .boxed();
+            return Ok(response);
+        }
+        if engine.is_tail_cache_eligible(&pinned, offset, length)
+            && let Some(data) = engine
+                .try_read_and_cache_tail_async(&pinned, offset, length, is_partial_range)
+                .await
+                .map_err(storage_error)?
+        {
+            *response.body_mut() = Full::new(data)
+                .map_err(|never: Infallible| match never {})
+                .boxed();
+            return Ok(response);
+        }
         let reader = engine
             .open_reader_async(&pinned)
             .await
@@ -359,8 +381,13 @@ pub async fn get(
         if length <= inline_threshold {
             let cloned = engine.clone();
             let data = tokio::task::spawn_blocking(move || {
-                let _pinned = pinned;
-                cloned.read_slice_single_block_with_reader(&reader, offset, length)
+                cloned.read_slice_owned_with_reader(
+                    &pinned,
+                    &reader,
+                    offset,
+                    length,
+                    is_partial_range,
+                )
             })
             .await
             .map_err(|_| s3_error(500, "InternalError"))?
@@ -380,20 +407,25 @@ pub async fn get(
                 .base_offset
                 .checked_add(offset)
                 .ok_or_else(|| s3_error(500, "InternalError"))?;
-            let (sender, receiver) = mpsc::channel(2);
+            let (sender, receiver) = mpsc::channel(4);
             tokio::task::spawn_blocking(move || {
-                let _pinned = pinned;
+                engine.advise_read(&reader, is_packed, is_partial_range, physical_start, length);
                 let mut position = physical_start;
                 while position < physical_end {
-                    let count = (physical_end - position).min(65_536);
-                    match engine.read_slice_chunk(
-                        reader.cached_fd.fd.as_fd(),
-                        position,
-                        count as usize,
-                    ) {
-                        Ok(bytes) => {
-                            if sender.blocking_send(Ok(bytes)).is_err() {
+                    match engine.read_streaming_batch(&pinned, &reader, position, physical_end) {
+                        Ok(chunks) => {
+                            if chunks.is_empty() {
+                                let _ = sender.blocking_send(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "empty streaming batch before physical_end",
+                                )));
                                 break;
+                            }
+                            for chunk in chunks {
+                                position += chunk.len() as u64;
+                                if sender.blocking_send(Ok(chunk)).is_err() {
+                                    return;
+                                }
                             }
                         }
                         Err(error) => {
@@ -401,7 +433,6 @@ pub async fn get(
                             break;
                         }
                     }
-                    position += count;
                 }
             });
             *response.body_mut() = StreamBody { receiver }.boxed();
