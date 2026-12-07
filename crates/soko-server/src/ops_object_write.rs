@@ -15,7 +15,7 @@ use soko_s3_core::{
 use soko_storage::{ObjectMeta, StorageEngine};
 use std::{convert::Infallible, io, sync::Arc};
 
-fn write_precondition(
+pub(crate) fn write_precondition(
     meta: Option<&ObjectMeta>,
     headers: &HeaderMap,
     method: ConditionalMethod,

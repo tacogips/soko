@@ -127,7 +127,32 @@ pub(crate) fn evaluate_get_head(
     if_match: Option<&ETagListCondition>,
     if_none_match: Option<&ETagListCondition>,
 ) -> Result<ReadPlan, S3Error> {
-    let tag = ETag::parse(&meta.etag).map_err(|_| s3_error(500, "InternalError"))?;
+    evaluate_read_plan(
+        method,
+        headers,
+        meta.size,
+        &meta.etag,
+        meta.last_modified,
+        &meta.content_type,
+        &meta.user_meta,
+        if_match,
+        if_none_match,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_read_plan(
+    method: &Method,
+    headers: &HeaderMap,
+    size: u64,
+    etag: &str,
+    last_modified: i64,
+    content_type: &str,
+    user_meta: &std::collections::BTreeMap<String, String>,
+    if_match: Option<&ETagListCondition>,
+    if_none_match: Option<&ETagListCondition>,
+) -> Result<ReadPlan, S3Error> {
+    let tag = ETag::parse(etag).map_err(|_| s3_error(500, "InternalError"))?;
     let condition = eval_conditional(
         if *method == Method::HEAD {
             ConditionalMethod::Head
@@ -135,7 +160,7 @@ pub(crate) fn evaluate_get_head(
             ConditionalMethod::Get
         },
         Some(&tag),
-        Some(Timestamp(meta.last_modified)),
+        Some(Timestamp(last_modified)),
         if_match,
         date(headers.get(header::IF_UNMODIFIED_SINCE)),
         if_none_match,
@@ -147,7 +172,7 @@ pub(crate) fn evaluate_get_head(
         ConditionalOutcome::PreconditionFailed412 => StatusCode::PRECONDITION_FAILED,
     };
     let mut offset = 0;
-    let mut length = meta.size;
+    let mut length = size;
     let mut content_range = None;
     if status == StatusCode::OK && *method != Method::HEAD {
         let range_allowed = headers.get(header::IF_RANGE).is_none_or(|value| {
@@ -156,7 +181,7 @@ pub(crate) fn evaluate_get_head(
             };
             let parsed = parse_if_range(value);
             parsed.is_ok_and(|value| {
-                eval_if_range(&value, &tag, Timestamp(meta.last_modified), false)
+                eval_if_range(&value, &tag, Timestamp(last_modified), false)
                     == IfRangeOutcome::ApplyRange
             })
         });
@@ -167,12 +192,12 @@ pub(crate) fn evaluate_get_head(
         {
             match parse_range_header(value) {
                 RangeHeaderParse::Valid(spec) => {
-                    if let Some(range) = resolve_range(spec, meta.size) {
+                    if let Some(range) = resolve_range(spec, size) {
                         length = range
                             .length()
                             .ok_or_else(|| s3_error(500, "InternalError"))?;
                         offset = range.first;
-                        content_range = Some(format_content_range(range, meta.size));
+                        content_range = Some(format_content_range(range, size));
                         status = StatusCode::PARTIAL_CONTENT;
                     } else {
                         status = StatusCode::RANGE_NOT_SATISFIABLE;
@@ -184,17 +209,17 @@ pub(crate) fn evaluate_get_head(
         }
     }
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        content_range = Some(format_unsatisfiable_range(meta.size));
+        content_range = Some(format_unsatisfiable_range(size));
     }
-    let last_modified = Timestamp(meta.last_modified)
+    let last_modified = Timestamp(last_modified)
         .format_http_date()
         .map_err(|_| s3_error(500, "InternalError"))?;
-    let mut out_headers = Vec::with_capacity(6 + meta.user_meta.len());
-    out_headers.push(("etag".into(), meta.etag.clone()));
+    let mut out_headers = Vec::with_capacity(6 + user_meta.len());
+    out_headers.push(("etag".into(), etag.to_owned()));
     out_headers.push(("last-modified".into(), last_modified));
     out_headers.push(("accept-ranges".into(), "bytes".into()));
-    out_headers.push(("content-type".into(), meta.content_type.clone()));
-    for (name, value) in &meta.user_meta {
+    out_headers.push(("content-type".into(), content_type.to_owned()));
+    for (name, value) in user_meta {
         out_headers.push((format!("x-amz-meta-{name}"), value.clone()));
     }
     if let Some(value) = content_range {

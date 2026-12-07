@@ -1,0 +1,25 @@
+[package]
+name = "soko-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+soko-s3-core = { path = "../soko-s3-core" }
+rusqlite.workspace = true
+argon2.workspace = true
+sha2.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+subtle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

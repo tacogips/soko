@@ -1,10 +1,48 @@
 //! Server configuration and credential loading.
 
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 use serde::Deserialize;
+use soko_adapters::{
+    LocalDirMountConfig, MountBackendConfig, SftpAuthConfig, SftpHostKeyPolicy, SftpMountConfig,
+};
 use soko_s3_core::types::{BucketName, BucketScope, Capabilities, KeyEntry};
 use soko_storage::{IoEngineMode, ReadHintPolicy, SyncMode};
+
+/// Static storage adapter mount configured via TOML or CLI flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntryConfig {
+    pub bucket: String,
+    pub public_read: bool,
+    pub config: MountBackendConfig,
+}
+
+/// Parses a `--mount-local <bucket=path[:ro]>` CLI specification.
+pub fn parse_mount_local_arg(spec: &str) -> anyhow::Result<MountEntryConfig> {
+    let (bucket, rest) = spec.split_once('=').ok_or_else(|| {
+        anyhow::anyhow!("invalid --mount-local format, expected <bucket=path[:ro]>")
+    })?;
+    BucketName::new(bucket).map_err(|_| anyhow::anyhow!("invalid mount bucket name: {bucket}"))?;
+    let (raw_path, read_only) = match rest.strip_suffix(":ro") {
+        Some(path) => (path, true),
+        None => (rest, false),
+    };
+    if raw_path.is_empty() {
+        anyhow::bail!("mount local path must not be empty");
+    }
+    Ok(MountEntryConfig {
+        bucket: bucket.to_owned(),
+        public_read: false,
+        config: MountBackendConfig::LocalDir(LocalDirMountConfig {
+            root_path: PathBuf::from(raw_path),
+            read_only,
+        }),
+    })
+}
 
 /// Controls the plaintext zero-copy path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,6 +149,10 @@ pub struct ServerConfig {
     pub worker_threads: usize,
     pub disk_io_threads: usize,
     pub keys: HashMap<String, KeyEntry>,
+    pub auth_db: Option<PathBuf>,
+    pub gui_enabled: bool,
+    pub admin_bootstrap: Option<(String, String)>,
+    pub mounts: Vec<MountEntryConfig>,
 }
 
 impl Default for ServerConfig {
@@ -142,6 +184,10 @@ impl Default for ServerConfig {
             worker_threads: cpus,
             disk_io_threads: cpus.saturating_mul(2),
             keys: HashMap::new(),
+            auth_db: None,
+            gui_enabled: true,
+            admin_bootstrap: None,
+            mounts: Vec::new(),
         }
     }
 }
@@ -173,7 +219,33 @@ struct FileConfig {
     fd_cache_size: Option<usize>,
     worker_threads: Option<usize>,
     disk_io_threads: Option<usize>,
+    auth_db: Option<PathBuf>,
+    gui_enabled: Option<bool>,
     keys: Vec<FileKey>,
+    mounts: Vec<FileMount>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMount {
+    bucket: String,
+    kind: String,
+    #[serde(default)]
+    public_read: bool,
+    #[serde(default)]
+    read_only: bool,
+    root_path: Option<PathBuf>,
+    host: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: Option<String>,
+    password_env: Option<String>,
+    private_key_path: Option<PathBuf>,
+    private_key_env: Option<String>,
+    passphrase: Option<String>,
+    passphrase_env: Option<String>,
+    remote_root: Option<String>,
+    host_key_fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +348,10 @@ impl ServerConfig {
         if let Some(value) = file.disk_io_threads {
             config.disk_io_threads = value;
         }
+        config.auth_db = file.auth_db;
+        if let Some(value) = file.gui_enabled {
+            config.gui_enabled = value;
+        }
         if let Some(value) = file.sync_mode {
             config.sync_mode = match value.as_str() {
                 "strict" => SyncMode::Strict,
@@ -283,6 +359,9 @@ impl ServerConfig {
                 "relaxed" => SyncMode::Relaxed,
                 _ => anyhow::bail!("invalid sync mode"),
             };
+        }
+        for mount in file.mounts {
+            config.mounts.push(parse_file_mount(mount)?);
         }
         for key in file.keys {
             let scope = match key.buckets {
@@ -370,6 +449,14 @@ impl ServerConfig {
         if self.tail_cache_max_slice == 0 || self.tail_cache_max_slice > u64::from(u32::MAX) {
             anyhow::bail!("tail_cache_max_slice must be between 1 and {}", u32::MAX);
         }
+        let mut seen_mounts = HashSet::with_capacity(self.mounts.len());
+        for mount in &self.mounts {
+            BucketName::new(&mount.bucket)
+                .map_err(|_| anyhow::anyhow!("invalid mount bucket name: {}", mount.bucket))?;
+            if !seen_mounts.insert(mount.bucket.as_str()) {
+                anyhow::bail!("duplicate mount bucket: {}", mount.bucket);
+            }
+        }
         #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
         if self.io_engine == IoEngineMode::IoUring {
             #[cfg(not(target_os = "linux"))]
@@ -381,6 +468,77 @@ impl ServerConfig {
         }
         Ok(())
     }
+}
+
+fn parse_file_mount(mount: FileMount) -> anyhow::Result<MountEntryConfig> {
+    BucketName::new(&mount.bucket)
+        .map_err(|_| anyhow::anyhow!("invalid mount bucket name: {}", mount.bucket))?;
+    let backend = match mount.kind.as_str() {
+        "local_dir" => {
+            let root_path = mount
+                .root_path
+                .ok_or_else(|| anyhow::anyhow!("local_dir mount requires root_path"))?;
+            MountBackendConfig::LocalDir(LocalDirMountConfig {
+                root_path,
+                read_only: mount.read_only,
+            })
+        }
+        "sftp" => {
+            let host = mount
+                .host
+                .ok_or_else(|| anyhow::anyhow!("sftp mount requires host"))?;
+            let username = mount
+                .username
+                .ok_or_else(|| anyhow::anyhow!("sftp mount requires username"))?;
+            let auth = match (
+                mount.password_env,
+                mount.password,
+                mount.private_key_path,
+                mount.private_key_env,
+            ) {
+                (Some(env_var), None, None, None) => SftpAuthConfig::PasswordEnv { env_var },
+                (None, Some(password), None, None) => SftpAuthConfig::Password { password },
+                (None, None, Some(private_key_path), None) => SftpAuthConfig::PrivateKey {
+                    private_key_path,
+                    passphrase_env: mount.passphrase_env,
+                    passphrase: mount.passphrase,
+                },
+                (None, None, None, Some(env_var)) => SftpAuthConfig::PrivateKeyEnv {
+                    env_var,
+                    passphrase_env: mount.passphrase_env,
+                },
+                (None, None, None, None) => {
+                    anyhow::bail!(
+                        "sftp mount requires one of password_env, password, private_key_path, or private_key_env"
+                    )
+                }
+                _ => {
+                    anyhow::bail!(
+                        "sftp mount must specify exactly one of password_env, password, private_key_path, or private_key_env"
+                    )
+                }
+            };
+            let host_key_policy = match mount.host_key_fingerprint {
+                Some(sha256_fingerprint) => SftpHostKeyPolicy::Strict { sha256_fingerprint },
+                None => SftpHostKeyPolicy::AcceptAny,
+            };
+            MountBackendConfig::Sftp(SftpMountConfig {
+                host,
+                port: mount.port.unwrap_or(22),
+                username,
+                auth,
+                remote_root: mount.remote_root.unwrap_or_else(|| "/".to_owned()),
+                read_only: mount.read_only,
+                host_key_policy,
+            })
+        }
+        other => anyhow::bail!("invalid mount kind: {other}"),
+    };
+    Ok(MountEntryConfig {
+        bucket: mount.bucket,
+        public_read: mount.public_read,
+        config: backend,
+    })
 }
 
 #[cfg(test)]
@@ -424,5 +582,40 @@ mod tests {
         }
         assert!(ServerConfig::from_toml("sync_mode = 'unknown'").is_err());
         assert!(parse_capabilities(&["execute".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_mounts_toml_and_cli_arg() {
+        let config = ServerConfig::from_toml(
+            r#"
+            auth_db = "/tmp/auth.db"
+            gui_enabled = false
+
+            [[mounts]]
+            bucket = "photos"
+            kind = "local_dir"
+            root_path = "/srv/photos"
+            read_only = true
+            public_read = true
+        "#,
+        )
+        .expect("parse mounts");
+        assert_eq!(config.auth_db, Some(PathBuf::from("/tmp/auth.db")));
+        assert!(!config.gui_enabled);
+        assert_eq!(config.mounts.len(), 1);
+        assert_eq!(config.mounts[0].bucket, "photos");
+        assert!(config.mounts[0].public_read);
+        assert!(config.mounts[0].config.is_read_only());
+
+        let cli_ro = parse_mount_local_arg("assets=/var/assets:ro").expect("parse ro");
+        assert_eq!(cli_ro.bucket, "assets");
+        assert!(cli_ro.config.is_read_only());
+
+        let cli_rw = parse_mount_local_arg("uploads=/var/uploads").expect("parse rw");
+        assert_eq!(cli_rw.bucket, "uploads");
+        assert!(!cli_rw.config.is_read_only());
+
+        assert!(parse_mount_local_arg("noequals").is_err());
+        assert!(parse_mount_local_arg("_bad=/tmp").is_err());
     }
 }

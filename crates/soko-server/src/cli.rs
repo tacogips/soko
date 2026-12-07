@@ -2,16 +2,17 @@
 
 use crate::{
     config::{
-        ServerConfig, ZeroCopyMode, parse_capabilities, parse_io_engine, parse_read_hint,
-        parse_thumbnail_sizes_csv,
+        ServerConfig, ZeroCopyMode, parse_capabilities, parse_io_engine, parse_mount_local_arg,
+        parse_read_hint, parse_thumbnail_sizes_csv,
     },
     server::start_server,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
+use soko_auth::{AuthStore, UserRole};
 use soko_s3_core::types::BucketName;
 use soko_storage::{CompactOptions, StorageConfig, StorageEngine, StorageError, SyncMode};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 #[derive(Parser)]
 #[command(name = "soko")]
@@ -31,6 +32,10 @@ enum Command {
     Key {
         #[command(subcommand)]
         command: KeyCommand,
+    },
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
     },
     Gc,
     Verify,
@@ -54,6 +59,34 @@ enum KeyCommand {
         caps: String,
         #[arg(long)]
         buckets: Option<String>,
+    },
+}
+#[derive(Subcommand)]
+enum UserCommand {
+    Create {
+        username: String,
+        #[arg(long)]
+        password: String,
+        #[arg(long, default_value = "user", value_parser = ["admin", "user"])]
+        role: String,
+        #[arg(long, env = "SOKO_AUTH_DB")]
+        auth_db: Option<PathBuf>,
+    },
+    List {
+        #[arg(long, env = "SOKO_AUTH_DB")]
+        auth_db: Option<PathBuf>,
+    },
+    Passwd {
+        username: String,
+        #[arg(long)]
+        password: String,
+        #[arg(long, env = "SOKO_AUTH_DB")]
+        auth_db: Option<PathBuf>,
+    },
+    Delete {
+        username: String,
+        #[arg(long, env = "SOKO_AUTH_DB")]
+        auth_db: Option<PathBuf>,
     },
 }
 #[derive(Args)]
@@ -114,6 +147,16 @@ struct ServeArgs {
     tls_cert: Option<PathBuf>,
     #[arg(long)]
     tls_key: Option<PathBuf>,
+    #[arg(long, env = "SOKO_AUTH_DB")]
+    auth_db: Option<PathBuf>,
+    #[arg(long)]
+    no_gui: bool,
+    #[arg(long, env = "SOKO_ADMIN_USER")]
+    admin_user: Option<String>,
+    #[arg(long, env = "SOKO_ADMIN_PASSWORD")]
+    admin_password: Option<String>,
+    #[arg(long = "mount-local")]
+    mount_local: Vec<String>,
     #[arg(long, value_parser = ["error", "warn", "info", "debug", "trace"])]
     log_level: Option<String>,
 }
@@ -218,6 +261,7 @@ fn run(cli: Cli) -> CliResult {
             println!("{}", toml::to_string(&keys).map_err(runtime)?);
             Ok(())
         }
+        Command::User { command } => run_user_command(cli.data_dir, command),
         Command::Serve(args) => serve(cli.data_dir, *args),
         command => {
             if let Command::Bucket {
@@ -253,6 +297,65 @@ fn run(cli: Cli) -> CliResult {
                 }
                 _ => return Err(runtime(anyhow::anyhow!("invalid command"))),
             }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_auth_db_path(data_dir: Option<PathBuf>, auth_db: Option<PathBuf>) -> PathBuf {
+    auth_db.unwrap_or_else(|| {
+        data_dir
+            .unwrap_or_else(|| PathBuf::from("./data"))
+            .join("auth.db")
+    })
+}
+
+fn run_user_command(data_dir: Option<PathBuf>, command: UserCommand) -> CliResult {
+    match command {
+        UserCommand::Create {
+            username,
+            password,
+            role,
+            auth_db,
+        } => {
+            let role = UserRole::from_str(&role).map_err(invalid)?;
+            let path = resolve_auth_db_path(data_dir, auth_db);
+            let store = AuthStore::open(&path).map_err(runtime)?;
+            let user = store
+                .create_user(&username, &password, role)
+                .map_err(runtime)?;
+            println!("created user {} (role={})", user.username, user.role);
+            Ok(())
+        }
+        UserCommand::List { auth_db } => {
+            let path = resolve_auth_db_path(data_dir, auth_db);
+            let store = AuthStore::open(&path).map_err(runtime)?;
+            for user in store.list_users().map_err(runtime)? {
+                let status = if user.enabled { "enabled" } else { "disabled" };
+                println!("{}\t{}\t{}", user.username, user.role, status);
+            }
+            Ok(())
+        }
+        UserCommand::Passwd {
+            username,
+            password,
+            auth_db,
+        } => {
+            let path = resolve_auth_db_path(data_dir, auth_db);
+            let store = AuthStore::open(&path).map_err(runtime)?;
+            store
+                .update_password(&username, &password)
+                .map_err(runtime)?;
+            println!("updated password for {username}");
+            Ok(())
+        }
+        UserCommand::Delete { username, auth_db } => {
+            let path = resolve_auth_db_path(data_dir, auth_db);
+            let store = AuthStore::open(&path).map_err(runtime)?;
+            if !store.delete_user(&username).map_err(runtime)? {
+                return Err(runtime(anyhow::anyhow!("user '{username}' not found")));
+            }
+            println!("deleted user {username}");
             Ok(())
         }
     }
@@ -367,6 +470,31 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
     }
     if args.allow_unsigned_payload {
         config.allow_unsigned_payload = true;
+    }
+    if let Some(path) = args.auth_db {
+        config.auth_db = Some(path);
+    }
+    if config.auth_db.is_none() {
+        config.auth_db = Some(config.data_dir.join("auth.db"));
+    }
+    if args.no_gui {
+        config.gui_enabled = false;
+    }
+    match (args.admin_user, args.admin_password) {
+        (Some(username), Some(password)) => {
+            config.admin_bootstrap = Some((username, password));
+        }
+        (None, None) => {}
+        _ => {
+            return Err(invalid(anyhow::anyhow!(
+                "--admin-user and --admin-password must be provided together"
+            )));
+        }
+    }
+    for spec in args.mount_local {
+        config
+            .mounts
+            .push(parse_mount_local_arg(&spec).map_err(invalid)?);
     }
     config.validate().map_err(invalid)?;
     let mut storage = StorageConfig::new(config.data_dir.clone());

@@ -53,6 +53,11 @@ rustls-native-certs = "0.8"
 tower-service = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rcgen = "0.13"
+rusqlite = { version = "0.43", features = ["bundled"] }
+argon2 = "0.6"
+async-trait = "0.1"
+russh = "0.66"
+russh-sftp = "4.0"
 
 [profile.dev]
 # Keep line numbers for backtraces while cutting debug info size and link time.

@@ -15,11 +15,12 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use soko_adapters::{MountBackendConfig, MountRegistry, MountedBucket, build_adapter};
+use soko_auth::AuthStore;
 use soko_s3_core::{
     auth::{AuthDecision, ResolvedRoute, authorize_server, resolve_route},
-    sigv4::verify_request,
-    types::{BucketScope, HttpRequestHead, S3Error, S3Op, Timestamp},
-    xml::{BucketItem, encode_list_buckets_xml},
+    sigv4::{VerifiedAuth, verify_request},
+    types::{HttpRequestHead, KeyEntry, S3Error, S3Op, Timestamp},
 };
 use soko_storage::{BucketReadSnapshot, CompactOptions, StorageEngine, StorageError};
 use tokio::{
@@ -31,12 +32,23 @@ use tokio::{
 use crate::{
     config::{ServerConfig, ZeroCopyMode},
     derivatives::{DerivativeHandle, spawn_derivative_worker},
+    ops_adapter::AdapterCopyRequest,
     ops_object::ProvenanceAuth,
     response::{ResponseBody, error_response},
 };
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct ServerContext {
+    pub config: Arc<ServerConfig>,
+    pub engine: Arc<StorageEngine>,
+    pub clock: Clock,
+    pub derivatives: Option<DerivativeHandle>,
+    pub auth_store: Option<Arc<AuthStore>>,
+    pub mounts: MountRegistry,
+}
 
 pub(crate) fn next_request_id() -> String {
     REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed).to_string()
@@ -47,9 +59,23 @@ pub struct RunningServer {
     pub addr: SocketAddr,
     shutdown_tx: oneshot::Sender<()>,
     pub(crate) handle: JoinHandle<anyhow::Result<()>>,
+    auth_store: Option<Arc<AuthStore>>,
+    mounts: MountRegistry,
 }
 
 impl RunningServer {
+    /// Returns the active SQLite [`AuthStore`], if configured.
+    #[must_use]
+    pub fn auth_store(&self) -> Option<&Arc<AuthStore>> {
+        self.auth_store.as_ref()
+    }
+
+    /// Returns the active [`MountRegistry`] for storage adapter buckets.
+    #[must_use]
+    pub fn mounts(&self) -> &MountRegistry {
+        &self.mounts
+    }
+
     /// Stops the listener and waits for its tasks.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let _ = self.shutdown_tx.send(());
@@ -83,6 +109,19 @@ pub async fn start_server_with_clock(
     clock: Clock,
 ) -> anyhow::Result<RunningServer> {
     config.validate()?;
+    let (auth_store, mounts) = initialize_auth_and_mounts(&config)?;
+    start_server_with_state(config, engine, clock, auth_store, mounts).await
+}
+
+/// Starts the HTTP server with pre-initialized [`AuthStore`] and [`MountRegistry`] state.
+pub async fn start_server_with_state(
+    config: ServerConfig,
+    engine: Arc<StorageEngine>,
+    clock: Clock,
+    auth_store: Option<Arc<AuthStore>>,
+    mounts: MountRegistry,
+) -> anyhow::Result<RunningServer> {
+    config.validate()?;
     let tls = match (&config.tls_cert, &config.tls_key) {
         (Some(cert), Some(key)) => Some(crate::tls::build_tls_acceptor(cert, key)?),
         _ => None,
@@ -110,6 +149,15 @@ pub async fn start_server_with_clock(
         (Some(tx), Some(task))
     } else {
         (None, None)
+    };
+
+    let ctx = ServerContext {
+        config: config.clone(),
+        engine: engine.clone(),
+        clock,
+        derivatives,
+        auth_store: auth_store.clone(),
+        mounts: mounts.clone(),
     };
 
     let conn_sem = Arc::new(Semaphore::new(engine.max_connections()));
@@ -141,23 +189,14 @@ pub async fn start_server_with_clock(
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 }
             };
-            let (config, engine, clock) = (config.clone(), engine.clone(), clock.clone());
+            let ctx = ctx.clone();
             let tls = tls.clone();
-            let derivatives = derivatives.clone();
             connections.spawn(async move {
                 {
                     if let Some(acceptor) = tls {
                         let _permit = permit;
-                        let service = service_fn(move |request| {
-                            handle_request(
-                                request,
-                                config.clone(),
-                                engine.clone(),
-                                clock.clone(),
-                                true,
-                                derivatives.clone(),
-                            )
-                        });
+                        let service =
+                            service_fn(move |request| handle_request(request, ctx.clone(), true));
                         if let Ok(Ok(stream)) = tokio::time::timeout(
                             std::time::Duration::from_secs(10),
                             acceptor.accept(stream),
@@ -170,28 +209,12 @@ pub async fn start_server_with_clock(
                                 .serve_connection(TokioIo::new(stream), service)
                                 .await;
                         }
-                    } else if config.zero_copy == ZeroCopyMode::Auto {
-                        crate::fast_read::serve_plaintext_connection(
-                            stream,
-                            permit,
-                            config,
-                            engine,
-                            clock,
-                            derivatives,
-                        )
-                        .await;
+                    } else if ctx.config.zero_copy == ZeroCopyMode::Auto {
+                        crate::fast_read::serve_plaintext_connection(stream, permit, ctx).await;
                     } else {
                         let _permit = permit;
-                        let service = service_fn(move |request| {
-                            handle_request(
-                                request,
-                                config.clone(),
-                                engine.clone(),
-                                clock.clone(),
-                                false,
-                                derivatives.clone(),
-                            )
-                        });
+                        let service =
+                            service_fn(move |request| handle_request(request, ctx.clone(), false));
                         let _ = http1::Builder::new()
                             .keep_alive(true)
                             .serve_connection(TokioIo::new(stream), service)
@@ -220,7 +243,50 @@ pub async fn start_server_with_clock(
         addr,
         shutdown_tx,
         handle,
+        auth_store,
+        mounts,
     })
+}
+
+fn initialize_auth_and_mounts(
+    config: &ServerConfig,
+) -> anyhow::Result<(Option<Arc<AuthStore>>, MountRegistry)> {
+    let auth_store = if let Some(path) = &config.auth_db {
+        let store = Arc::new(AuthStore::open(path)?);
+        if let Some((username, password)) = &config.admin_bootstrap {
+            store.bootstrap_admin_if_empty(username, password)?;
+        }
+        Some(store)
+    } else {
+        None
+    };
+
+    let mounts = MountRegistry::new();
+    for entry in &config.mounts {
+        let adapter = build_adapter(&entry.config)?;
+        mounts.upsert(MountedBucket {
+            bucket: entry.bucket.clone(),
+            public_read: entry.public_read,
+            config: entry.config.clone(),
+            adapter,
+        });
+    }
+    if let Some(store) = &auth_store {
+        for rec in store.list_mounts()? {
+            if !rec.enabled || mounts.contains(&rec.bucket) {
+                continue;
+            }
+            let backend_cfg: MountBackendConfig = serde_json::from_str(&rec.config_json)?;
+            let adapter = build_adapter(&backend_cfg)?;
+            mounts.upsert(MountedBucket {
+                bucket: rec.bucket,
+                public_read: rec.public_read,
+                config: backend_cfg,
+                adapter,
+            });
+        }
+    }
+    Ok((auth_store, mounts))
 }
 
 fn spawn_compaction_timer(
@@ -322,33 +388,72 @@ pub(crate) fn storage_error(error: StorageError) -> S3Error {
     }
 }
 
+pub(crate) fn verify_and_lookup_key(
+    head: &HttpRequestHead,
+    config: &ServerConfig,
+    auth_store: Option<&AuthStore>,
+    now: Timestamp,
+    is_tls: bool,
+    has_body: bool,
+) -> (Result<VerifiedAuth, S3Error>, Option<KeyEntry>) {
+    if let Some(store) = auth_store {
+        store.with_key_cache(|dynamic_keys| {
+            let verified = verify_request(
+                head,
+                &config.region,
+                now,
+                config.allow_unsigned_payload,
+                is_tls,
+                has_body,
+                |id| config.keys.get(id).or_else(|| dynamic_keys.get(id)),
+            );
+            let key = verified.as_ref().ok().and_then(|auth| {
+                config
+                    .keys
+                    .get(&auth.access_key_id)
+                    .or_else(|| dynamic_keys.get(&auth.access_key_id))
+                    .cloned()
+            });
+            (verified, key)
+        })
+    } else {
+        let verified = verify_request(
+            head,
+            &config.region,
+            now,
+            config.allow_unsigned_payload,
+            is_tls,
+            has_body,
+            |id| config.keys.get(id),
+        );
+        let key = verified
+            .as_ref()
+            .ok()
+            .and_then(|auth| config.keys.get(&auth.access_key_id).cloned());
+        (verified, key)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_read_request(
     head: &HttpRequestHead,
     bucket: &str,
     operation: S3Op,
     config: &ServerConfig,
+    auth_store: Option<&AuthStore>,
     bucket_public: bool,
     clock: &Clock,
     is_tls: bool,
 ) -> Result<ProvenanceAuth, S3Error> {
-    let verified = verify_request(
-        head,
-        &config.region,
-        clock(),
-        config.allow_unsigned_payload,
-        is_tls,
-        false,
-        |id| config.keys.get(id),
-    );
+    let (verified, matched_key) =
+        verify_and_lookup_key(head, config, auth_store, clock(), is_tls, false);
     let public_read = config.public_read || bucket_public;
     let auth = match verified {
         Ok(auth) => Some(auth),
         Err(_) if public_read => None,
         Err(error) => return Err(error),
     };
-    let key = auth
-        .as_ref()
-        .and_then(|auth| config.keys.get(&auth.access_key_id));
+    let key = auth.as_ref().and(matched_key.as_ref());
     if authorize_server(public_read, auth.is_some(), key, bucket, operation) != AuthDecision::Allow
     {
         return Err(s3_error(403, "AccessDenied"));
@@ -362,24 +467,16 @@ pub(crate) async fn authorize_read_request(
 
 pub(crate) async fn handle_request(
     request: Request<Incoming>,
-    config: Arc<ServerConfig>,
-    engine: Arc<StorageEngine>,
-    clock: Clock,
+    ctx: ServerContext,
     is_tls: bool,
-    derivatives: Option<DerivativeHandle>,
 ) -> Result<Response<ResponseBody>, Infallible> {
+    let request = match crate::gui::maybe_handle_gui(&ctx, request, is_tls).await {
+        Ok(response) => return Ok(response),
+        Err(request) => request,
+    };
     let request_id = next_request_id();
     let method = request.method().clone();
-    let result = process_request(
-        request,
-        config,
-        engine,
-        clock,
-        is_tls,
-        derivatives,
-        &request_id,
-    )
-    .await;
+    let result = process_request(request, ctx, is_tls, &request_id).await;
     let mut response = match result {
         Ok(response) => response,
         Err(error) => error_response(&method, &error, &request_id),
@@ -392,13 +489,18 @@ pub(crate) async fn handle_request(
 
 async fn process_request(
     request: Request<Incoming>,
-    config: Arc<ServerConfig>,
-    engine: Arc<StorageEngine>,
-    clock: Clock,
+    ctx: ServerContext,
     is_tls: bool,
-    derivatives: Option<DerivativeHandle>,
     request_id: &str,
 ) -> Result<Response<ResponseBody>, S3Error> {
+    let ServerContext {
+        config,
+        engine,
+        clock,
+        derivatives,
+        auth_store,
+        mounts,
+    } = ctx;
     let mut head = HttpRequestHead {
         method: request.method().clone(),
         uri: request.uri().to_string(),
@@ -427,14 +529,13 @@ async fn process_request(
             | ResolvedRoute::UploadPart { .. }
             | ResolvedRoute::CompleteMultipartUpload { .. }
     );
-    let verified = verify_request(
+    let (verified, matched_key) = verify_and_lookup_key(
         &head,
-        &config.region,
+        &config,
+        auth_store.as_deref(),
         clock(),
-        config.allow_unsigned_payload,
         is_tls,
         has_body,
-        |id| config.keys.get(id),
     );
     let read_object = match &route {
         ResolvedRoute::GetObject { bucket, key } | ResolvedRoute::HeadObject { bucket, key } => {
@@ -442,7 +543,12 @@ async fn process_request(
         }
         _ => None,
     };
-    let read_snapshot = if let Some((bucket, key)) = read_object {
+    let mounted_read = read_object
+        .as_ref()
+        .and_then(|(bucket, _)| mounts.get(bucket));
+    let read_snapshot = if mounted_read.is_none()
+        && let Some((bucket, key)) = read_object
+    {
         let engine = engine.clone();
         Some(
             tokio::task::spawn_blocking(move || engine.get_pinned_with_bucket(&bucket, &key))
@@ -453,18 +559,24 @@ async fn process_request(
     } else {
         None
     };
-    let bucket_public = if let Some(snapshot) = &read_snapshot {
+    let bucket_public = if let Some(mounted) = &mounted_read {
+        mounted.public_read
+    } else if let Some(snapshot) = &read_snapshot {
         matches!(snapshot, BucketReadSnapshot::Present { bucket, .. } if bucket.public_read)
     } else if let ResolvedRoute::HeadBucket { bucket } = &route {
-        let bucket = bucket.as_str().to_owned();
-        let engine = engine.clone();
-        tokio::task::spawn_blocking(move || {
-            engine
-                .head_bucket(&bucket)
-                .is_ok_and(|meta| meta.public_read)
-        })
-        .await
-        .unwrap_or(false)
+        if let Some(mounted) = mounts.get(bucket.as_str()) {
+            mounted.public_read
+        } else {
+            let bucket = bucket.as_str().to_owned();
+            let engine = engine.clone();
+            tokio::task::spawn_blocking(move || {
+                engine
+                    .head_bucket(&bucket)
+                    .is_ok_and(|meta| meta.public_read)
+            })
+            .await
+            .unwrap_or(false)
+        }
     } else {
         false
     };
@@ -500,9 +612,7 @@ async fn process_request(
             (bucket.as_str(), S3Op::MultipartUpload)
         }
     };
-    let key = auth
-        .as_ref()
-        .and_then(|auth| config.keys.get(&auth.access_key_id));
+    let key = auth.as_ref().and(matched_key.as_ref());
     if authorize_server(public_read, auth.is_some(), key, bucket, operation) != AuthDecision::Allow
     {
         return Err(s3_error(403, "AccessDenied"));
@@ -520,6 +630,29 @@ async fn process_request(
         metadata_directive,
     } = &route
     {
+        let src_mount = mounts.get(src_bucket.as_str());
+        let dst_mount = mounts.get(dst_bucket.as_str());
+        if src_mount.is_some() || dst_mount.is_some() {
+            return crate::ops_adapter::copy_object(
+                engine,
+                auth_store,
+                AdapterCopyRequest {
+                    src_bucket: src_bucket.as_str().to_owned(),
+                    src_key: src_key.as_str().to_owned(),
+                    src_mount,
+                    dst_bucket: dst_bucket.as_str().to_owned(),
+                    dst_key: dst_key.as_str().to_owned(),
+                    dst_mount,
+                    directive: *metadata_directive,
+                    headers: request.headers().clone(),
+                    config_public_read: config.public_read,
+                    sig_valid: auth.is_some(),
+                    key: key.cloned(),
+                    derivatives,
+                },
+            )
+            .await;
+        }
         crate::ops_object::validate_copy_conditions(request.headers())?;
         let source_bucket = src_bucket.as_str().to_owned();
         let source_key = src_key.as_str().to_owned();
@@ -577,6 +710,17 @@ async fn process_request(
             continuation_token,
             start_after,
         } => {
+            if let Some(mounted) = mounts.get(bucket.as_str()) {
+                return crate::ops_adapter::list_objects_v2(
+                    mounted,
+                    prefix.clone().unwrap_or_default(),
+                    delimiter.clone(),
+                    start_after.clone(),
+                    continuation_token.clone(),
+                    *max_keys,
+                )
+                .await;
+            }
             let options = soko_storage::ListObjectsOptions {
                 prefix: prefix.clone().unwrap_or_default(),
                 delimiter: delimiter.clone(),
@@ -597,12 +741,21 @@ async fn process_request(
         }
         ResolvedRoute::DeleteObjects { bucket } => {
             let auth = auth.ok_or_else(|| s3_error(403, "AccessDenied"))?;
-            let secret = config
-                .keys
-                .get(&auth.access_key_id)
+            let secret = key
                 .ok_or_else(|| s3_error(403, "AccessDenied"))?
                 .secret_access_key
                 .clone();
+            if let Some(mounted) = mounts.get(bucket.as_str()) {
+                return crate::ops_adapter::delete_objects(
+                    mounted,
+                    auth_store,
+                    request,
+                    auth,
+                    secret,
+                    effective_allow_unsigned,
+                )
+                .await;
+            }
             return crate::ops_bucket::delete_objects(
                 engine,
                 bucket.as_str().to_owned(),
@@ -617,6 +770,9 @@ async fn process_request(
     }
     match &route {
         ResolvedRoute::CreateMultipartUpload { bucket, key } => {
+            if mounts.contains(bucket.as_str()) {
+                return Err(s3_error(501, "NotImplemented"));
+            }
             return crate::ops_multipart::create(
                 engine,
                 bucket.as_str().to_owned(),
@@ -630,6 +786,9 @@ async fn process_request(
             key,
             upload_id,
         } => {
+            if mounts.contains(bucket.as_str()) {
+                return Err(s3_error(501, "NotImplemented"));
+            }
             return crate::ops_multipart::abort(
                 engine,
                 bucket.as_str().to_owned(),
@@ -640,21 +799,22 @@ async fn process_request(
         }
         ResolvedRoute::UploadPart {
             bucket,
-            key,
+            key: obj_key,
             upload_id,
             part_number,
         } => {
+            if mounts.contains(bucket.as_str()) {
+                return Err(s3_error(501, "NotImplemented"));
+            }
             let auth = auth.ok_or_else(|| s3_error(403, "AccessDenied"))?;
-            let secret = config
-                .keys
-                .get(&auth.access_key_id)
+            let secret = key
                 .ok_or_else(|| s3_error(403, "AccessDenied"))?
                 .secret_access_key
                 .clone();
             return crate::ops_multipart::upload(
                 engine,
                 bucket.as_str().to_owned(),
-                key.as_str().to_owned(),
+                obj_key.as_str().to_owned(),
                 upload_id.clone(),
                 *part_number,
                 request,
@@ -668,20 +828,21 @@ async fn process_request(
         }
         ResolvedRoute::CompleteMultipartUpload {
             bucket,
-            key,
+            key: obj_key,
             upload_id,
         } => {
+            if mounts.contains(bucket.as_str()) {
+                return Err(s3_error(501, "NotImplemented"));
+            }
             let auth = auth.ok_or_else(|| s3_error(403, "AccessDenied"))?;
-            let secret = config
-                .keys
-                .get(&auth.access_key_id)
+            let secret = key
                 .ok_or_else(|| s3_error(403, "AccessDenied"))?
                 .secret_access_key
                 .clone();
             return crate::ops_multipart::complete(
                 engine,
                 bucket.as_str().to_owned(),
-                key.as_str().to_owned(),
+                obj_key.as_str().to_owned(),
                 upload_id.clone(),
                 request,
                 crate::ops_multipart::BodyAuth {
@@ -696,18 +857,31 @@ async fn process_request(
         _ => {}
     }
     match &route {
-        ResolvedRoute::PutObject { bucket, key } => {
+        ResolvedRoute::PutObject {
+            bucket,
+            key: obj_key,
+        } => {
             let auth = auth.ok_or_else(|| s3_error(403, "AccessDenied"))?;
-            let secret = config
-                .keys
-                .get(&auth.access_key_id)
+            let secret = key
                 .ok_or_else(|| s3_error(403, "AccessDenied"))?
                 .secret_access_key
                 .clone();
+            if let Some(mounted) = mounts.get(bucket.as_str()) {
+                return crate::ops_adapter::put(
+                    mounted,
+                    auth_store,
+                    obj_key.as_str().to_owned(),
+                    request,
+                    auth,
+                    secret,
+                    effective_allow_unsigned,
+                )
+                .await;
+            }
             return crate::ops_object::put(
                 engine,
                 bucket.as_str().to_owned(),
-                key.as_str().to_owned(),
+                obj_key.as_str().to_owned(),
                 request,
                 auth,
                 secret,
@@ -716,11 +890,23 @@ async fn process_request(
             )
             .await;
         }
-        ResolvedRoute::DeleteObject { bucket, key } => {
+        ResolvedRoute::DeleteObject {
+            bucket,
+            key: obj_key,
+        } => {
+            if let Some(mounted) = mounts.get(bucket.as_str()) {
+                return crate::ops_adapter::delete(
+                    mounted,
+                    auth_store,
+                    obj_key.as_str().to_owned(),
+                    request.headers().clone(),
+                )
+                .await;
+            }
             return crate::ops_object::delete(
                 engine,
                 bucket.as_str().to_owned(),
-                key.as_str().to_owned(),
+                obj_key.as_str().to_owned(),
                 request.headers().clone(),
             )
             .await;
@@ -728,7 +914,25 @@ async fn process_request(
         _ => {}
     }
     match &route {
-        ResolvedRoute::GetObject { bucket, key } | ResolvedRoute::HeadObject { bucket, key } => {
+        ResolvedRoute::GetObject {
+            bucket,
+            key: obj_key,
+        }
+        | ResolvedRoute::HeadObject {
+            bucket,
+            key: obj_key,
+        } => {
+            if let Some(mounted) = mounted_read {
+                return crate::ops_adapter::head_or_get(
+                    mounted,
+                    auth_store,
+                    obj_key.as_str().to_owned(),
+                    request.method().clone(),
+                    request.headers().clone(),
+                    request_id,
+                )
+                .await;
+            }
             let pinned = match read_snapshot.expect("object route has a snapshot") {
                 BucketReadSnapshot::MissingBucket => return Err(s3_error(404, "NoSuchBucket")),
                 BucketReadSnapshot::Present { object: None, .. } => {
@@ -743,7 +947,7 @@ async fn process_request(
                 engine,
                 pinned,
                 bucket.as_str().to_owned(),
-                key.as_str().to_owned(),
+                obj_key.as_str().to_owned(),
                 request.method().clone(),
                 request.headers().clone(),
                 config.inline_read_threshold,
@@ -754,22 +958,20 @@ async fn process_request(
         }
         _ => {}
     }
-    let scope = key.map(|key| key.scope.clone());
-    tokio::task::spawn_blocking(move || match route {
+    let scope = key.map(|k| k.scope.clone());
+    match route {
         ResolvedRoute::ListBuckets => {
-            let buckets = engine.list_buckets().map_err(storage_error)?;
-            let mut items = Vec::new();
-            for (name, meta) in buckets {
-                if matches!(&scope, Some(BucketScope::AllowList(allowed)) if !allowed.contains(&name)) { continue; }
-                let date = Timestamp(meta.created_at).format_iso8601().map_err(|_| s3_error(500, "InternalError"))?;
-                items.push(BucketItem { name, creation_date: date });
-            }
-            let body = encode_list_buckets_xml(&items).map_err(|_| s3_error(500, "InternalError"))?;
-            Ok(xml(body))
+            crate::ops_bucket::list_buckets(engine, mounts, auth_store, scope).await
         }
-        ResolvedRoute::HeadBucket { bucket } => { engine.head_bucket(bucket.as_str()).map_err(storage_error)?; Ok(empty(StatusCode::OK)) }
-        ResolvedRoute::CreateBucket { bucket } => { engine.create_bucket(bucket.as_str(), false).map_err(storage_error)?; Ok(empty(StatusCode::OK)) }
-        ResolvedRoute::DeleteBucket { bucket } => { engine.delete_bucket(bucket.as_str()).map_err(storage_error)?; Ok(empty(StatusCode::NO_CONTENT)) }
+        ResolvedRoute::HeadBucket { bucket } => {
+            crate::ops_bucket::head_bucket(engine, mounts, bucket.as_str().to_owned()).await
+        }
+        ResolvedRoute::CreateBucket { bucket } => {
+            crate::ops_bucket::create_bucket(engine, mounts, bucket.as_str().to_owned()).await
+        }
+        ResolvedRoute::DeleteBucket { bucket } => {
+            crate::ops_bucket::delete_bucket(engine, mounts, bucket.as_str().to_owned()).await
+        }
         _ => Err(s3_error(501, "NotImplemented")),
-    }).await.map_err(|_| s3_error(500, "InternalError"))?
+    }
 }

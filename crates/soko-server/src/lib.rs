@@ -1,6 +1,10 @@
 //! soko-server crate.
 
 pub mod config;
+mod gui;
+mod gui_api;
+mod gui_api_admin;
+mod ops_adapter;
 mod ops_bucket;
 mod ops_multipart;
 mod ops_object;

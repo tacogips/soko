@@ -1,0 +1,30 @@
+[package]
+name = "soko-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+soko-s3-core = { path = "../soko-s3-core" }
+async-trait.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+time.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

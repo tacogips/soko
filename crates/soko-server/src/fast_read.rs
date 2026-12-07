@@ -19,12 +19,10 @@ use soko_s3_core::{
     types::{S3Error, S3Op},
     xml::encode_error_xml,
 };
-use soko_storage::{BucketReadSnapshot, StorageEngine};
+use soko_storage::BucketReadSnapshot;
 use tokio::{io::AsyncReadExt, net::TcpStream};
 
 use crate::{
-    config::ServerConfig,
-    derivatives::DerivativeHandle,
     ops_object,
     sendfile::{
         PrefixedIo, RawParseOutcome, SendControl, SendOutcome, format_http1_headers,
@@ -32,7 +30,8 @@ use crate::{
         write_all_raw_response_with_control,
     },
     server::{
-        Clock, authorize_read_request, handle_request, next_request_id, s3_error, storage_error,
+        ServerContext, authorize_read_request, handle_request, next_request_id, s3_error,
+        storage_error,
     },
 };
 
@@ -71,10 +70,7 @@ impl Drop for CancelOnDrop {
 pub(crate) async fn serve_plaintext_connection(
     stream: TcpStream,
     permit: tokio::sync::OwnedSemaphorePermit,
-    config: Arc<ServerConfig>,
-    engine: Arc<StorageEngine>,
-    clock: Clock,
-    derivatives: Option<DerivativeHandle>,
+    ctx: ServerContext,
 ) {
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancelled.clone());
@@ -89,8 +85,7 @@ pub(crate) async fn serve_plaintext_connection(
             RawParseOutcome::NeedMoreBytes => match stream.read_buf(&mut read_buf).await {
                 Ok(0) => {
                     if !read_buf.is_empty() {
-                        handoff_to_hyper(read_buf, stream, config, engine, clock, derivatives)
-                            .await;
+                        handoff_to_hyper(read_buf, stream, ctx).await;
                     }
                     return;
                 }
@@ -99,7 +94,7 @@ pub(crate) async fn serve_plaintext_connection(
             },
             RawParseOutcome::Eof => return,
             RawParseOutcome::HandoffToHyper => {
-                handoff_to_hyper(read_buf, stream, config, engine, clock, derivatives).await;
+                handoff_to_hyper(read_buf, stream, ctx).await;
                 return;
             }
             RawParseOutcome::Eligible {
@@ -108,24 +103,32 @@ pub(crate) async fn serve_plaintext_connection(
                 consumed,
             } => {
                 let Ok(uri) = head.uri.parse::<http::Uri>() else {
-                    handoff_to_hyper(read_buf, stream, config, engine, clock, derivatives).await;
+                    handoff_to_hyper(read_buf, stream, ctx).await;
                     return;
                 };
-                if crate::tls::normalize_request_host(&uri, &mut head.headers).is_err() {
-                    handoff_to_hyper(read_buf, stream, config, engine, clock, derivatives).await;
+                if uri.path() == "/_soko" || uri.path().starts_with("/_soko/") {
+                    handoff_to_hyper(read_buf, stream, ctx).await;
                     return;
                 }
-                let (bucket, key, op) = match resolve_route(&head, &config.virtual_host_domains) {
+                if crate::tls::normalize_request_host(&uri, &mut head.headers).is_err() {
+                    handoff_to_hyper(read_buf, stream, ctx).await;
+                    return;
+                }
+                let (bucket, key, op) = match resolve_route(&head, &ctx.config.virtual_host_domains)
+                {
                     Ok(ResolvedRoute::GetObject { bucket, key }) => (bucket, key, S3Op::GetObject),
                     Ok(ResolvedRoute::HeadObject { bucket, key }) => {
                         (bucket, key, S3Op::HeadObject)
                     }
                     _ => {
-                        handoff_to_hyper(read_buf, stream, config, engine, clock, derivatives)
-                            .await;
+                        handoff_to_hyper(read_buf, stream, ctx).await;
                         return;
                     }
                 };
+                if ctx.mounts.contains(bucket.as_str()) {
+                    handoff_to_hyper(read_buf, stream, ctx).await;
+                    return;
+                }
 
                 // Committed to fast path: consume only this request's header bytes,
                 // preserving any pipelined next-request bytes in `read_buf`.
@@ -139,9 +142,7 @@ pub(crate) async fn serve_plaintext_connection(
                     op,
                     keep_alive,
                     &request_id,
-                    &config,
-                    &engine,
-                    &clock,
+                    &ctx,
                 )
                 .await;
                 match next {
@@ -153,30 +154,14 @@ pub(crate) async fn serve_plaintext_connection(
     }
 }
 
-async fn handoff_to_hyper(
-    read_buf: BytesMut,
-    stream: FastConnection,
-    config: Arc<ServerConfig>,
-    engine: Arc<StorageEngine>,
-    clock: Clock,
-    derivatives: Option<DerivativeHandle>,
-) {
+async fn handoff_to_hyper(read_buf: BytesMut, stream: FastConnection, ctx: ServerContext) {
     let FastConnection {
         stream,
         _permit,
         control: _,
     } = stream;
     let prefixed = PrefixedIo::new(read_buf.freeze(), stream);
-    let service = service_fn(move |request| {
-        handle_request(
-            request,
-            config.clone(),
-            engine.clone(),
-            clock.clone(),
-            false,
-            derivatives.clone(),
-        )
-    });
+    let service = service_fn(move |request| handle_request(request, ctx.clone(), false));
     let _ = http1::Builder::new()
         .keep_alive(true)
         .serve_connection(TokioIo::new(prefixed), service)
@@ -192,10 +177,11 @@ async fn handle_fast_object_read(
     op: S3Op,
     keep_alive: bool,
     request_id: &str,
-    config: &Arc<ServerConfig>,
-    engine: &Arc<StorageEngine>,
-    clock: &Clock,
+    ctx: &ServerContext,
 ) -> Option<FastConnection> {
+    let config = &ctx.config;
+    let engine = &ctx.engine;
+    let clock = &ctx.clock;
     let engine_pin = Arc::clone(engine);
     let b = bucket.to_owned();
     let k = key.to_owned();
@@ -230,8 +216,17 @@ async fn handle_fast_object_read(
     };
     let public =
         matches!(&snapshot, BucketReadSnapshot::Present { bucket, .. } if bucket.public_read);
-    let provenance = match authorize_read_request(head, bucket, op, config, public, clock, false)
-        .await
+    let provenance = match authorize_read_request(
+        head,
+        bucket,
+        op,
+        config,
+        ctx.auth_store.as_deref(),
+        public,
+        clock,
+        false,
+    )
+    .await
     {
         Ok(provenance) => provenance,
         Err(err) => {

@@ -23,6 +23,8 @@ io-uring = ["soko-storage/io-uring"]
 [dependencies]
 soko-s3-core = { path = "../soko-s3-core" }
 soko-storage = { path = "../soko-storage" }
+soko-auth = { path = "../soko-auth" }
+soko-adapters = { path = "../soko-adapters" }
 libc.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
@@ -41,6 +43,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 md-5.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -50,5 +53,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 time.workspace = true
-serde_json.workspace = true
+async-trait.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
 soko-client = { path = "../soko-client" }
