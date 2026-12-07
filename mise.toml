@@ -179,6 +179,26 @@ run = "cargo audit"
 description = "Run all CI checks"
 run = "mise run lint && mise run test && mise run build"
 
+[tasks."console:install"]
+description = "Install SolidJS console dependencies with Bun"
+dir = "console"
+run = "bun install"
+
+[tasks."console:build"]
+description = "Typecheck and build the SolidJS Web Console with Bun"
+dir = "console"
+run = "bun run typecheck && bun run build"
+
+[tasks."console:dev"]
+description = "Run the SolidJS Web Console Vite dev server"
+dir = "console"
+run = "bun run dev"
+
+[tasks."console:start"]
+description = "Run the standalone Bun production server for the SolidJS Web Console"
+dir = "console"
+run = "bun run start"
+
 [tasks.install-git-hooks]
 description = "Install mise tools and the repository pre-commit hook"
 run = '''

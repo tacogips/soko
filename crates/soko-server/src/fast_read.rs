@@ -106,10 +106,6 @@ pub(crate) async fn serve_plaintext_connection(
                     handoff_to_hyper(read_buf, stream, ctx).await;
                     return;
                 };
-                if uri.path() == "/_soko" || uri.path().starts_with("/_soko/") {
-                    handoff_to_hyper(read_buf, stream, ctx).await;
-                    return;
-                }
                 if crate::tls::normalize_request_host(&uri, &mut head.headers).is_err() {
                     handoff_to_hyper(read_buf, stream, ctx).await;
                     return;

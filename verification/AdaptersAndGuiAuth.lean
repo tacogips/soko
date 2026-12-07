@@ -298,4 +298,23 @@ theorem redactSftpAuth_has_no_inline_secret (auth : SftpAuthModel) :
 theorem redactSftpAuth_preserves_env_auth (v : String) :
     redactSftpAuth (.passwordEnv v) = .passwordEnv v := rfl
 
+/-! ## 6. Separate Public S3 Listener vs Opt-In Admin/Console Listener Isolation -/
+
+inductive ListenerKind where
+  | publicS3
+  | adminApi
+  deriving DecidableEq, Repr
+
+def servesAdminEndpoint (listener : ListenerKind) (adminEnabled : Bool) : Bool :=
+  match listener with
+  | .publicS3 => false
+  | .adminApi => adminEnabled
+
+theorem publicS3Listener_never_serves_admin_api (adminEnabled : Bool) :
+    servesAdminEndpoint .publicS3 adminEnabled = false := rfl
+
+theorem disabledAdminListener_exposes_no_admin_surface (listener : ListenerKind) :
+    servesAdminEndpoint listener false = false := by
+  cases listener <;> rfl
+
 end Soko.AdaptersAndGuiAuth

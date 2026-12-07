@@ -1,4 +1,4 @@
-//! Admin-only JSON management API endpoints (`/_soko/api/keys`, `/mounts`, `/users`).
+//! Admin-only JSON management API endpoints (`/api/keys`, `/api/mounts`, `/api/users`).
 
 use std::collections::HashMap;
 
@@ -10,7 +10,7 @@ use soko_auth::{AuthStore, MountRecord, UserRecord, UserRole};
 use soko_s3_core::types::{BucketName, BucketScope, Capabilities};
 
 use crate::{
-    gui_api::{
+    admin_api::{
         adapter_err_response, auth_err_response, empty_status, json_error, json_ok, percent_decode,
         read_json_body,
     },

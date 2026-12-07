@@ -150,7 +150,7 @@ pub struct ServerConfig {
     pub disk_io_threads: usize,
     pub keys: HashMap<String, KeyEntry>,
     pub auth_db: Option<PathBuf>,
-    pub gui_enabled: bool,
+    pub admin_listen: Option<SocketAddr>,
     pub admin_bootstrap: Option<(String, String)>,
     pub mounts: Vec<MountEntryConfig>,
 }
@@ -185,7 +185,7 @@ impl Default for ServerConfig {
             disk_io_threads: cpus.saturating_mul(2),
             keys: HashMap::new(),
             auth_db: None,
-            gui_enabled: true,
+            admin_listen: None,
             admin_bootstrap: None,
             mounts: Vec::new(),
         }
@@ -220,7 +220,7 @@ struct FileConfig {
     worker_threads: Option<usize>,
     disk_io_threads: Option<usize>,
     auth_db: Option<PathBuf>,
-    gui_enabled: Option<bool>,
+    admin_listen: Option<SocketAddr>,
     keys: Vec<FileKey>,
     mounts: Vec<FileMount>,
 }
@@ -349,9 +349,7 @@ impl ServerConfig {
             config.disk_io_threads = value;
         }
         config.auth_db = file.auth_db;
-        if let Some(value) = file.gui_enabled {
-            config.gui_enabled = value;
-        }
+        config.admin_listen = file.admin_listen;
         if let Some(value) = file.sync_mode {
             config.sync_mode = match value.as_str() {
                 "strict" => SyncMode::Strict,
@@ -586,10 +584,11 @@ mod tests {
 
     #[test]
     fn parses_mounts_toml_and_cli_arg() {
+        assert_eq!(ServerConfig::default().admin_listen, None);
         let config = ServerConfig::from_toml(
             r#"
             auth_db = "/tmp/auth.db"
-            gui_enabled = false
+            admin_listen = "127.0.0.1:9001"
 
             [[mounts]]
             bucket = "photos"
@@ -601,7 +600,10 @@ mod tests {
         )
         .expect("parse mounts");
         assert_eq!(config.auth_db, Some(PathBuf::from("/tmp/auth.db")));
-        assert!(!config.gui_enabled);
+        assert_eq!(
+            config.admin_listen,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9001)))
+        );
         assert_eq!(config.mounts.len(), 1);
         assert_eq!(config.mounts[0].bucket, "photos");
         assert!(config.mounts[0].public_read);

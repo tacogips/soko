@@ -25,7 +25,7 @@ use soko_s3_core::{
 use soko_storage::{BucketReadSnapshot, CompactOptions, StorageEngine, StorageError};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, oneshot},
+    sync::{Semaphore, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -57,6 +57,7 @@ pub(crate) fn next_request_id() -> String {
 /// A running listener that can be stopped cleanly.
 pub struct RunningServer {
     pub addr: SocketAddr,
+    admin_addr: Option<SocketAddr>,
     shutdown_tx: oneshot::Sender<()>,
     pub(crate) handle: JoinHandle<anyhow::Result<()>>,
     auth_store: Option<Arc<AuthStore>>,
@@ -64,6 +65,12 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
+    /// Returns the bound address of the optional admin API listener, if enabled.
+    #[must_use]
+    pub const fn admin_addr(&self) -> Option<SocketAddr> {
+        self.admin_addr
+    }
+
     /// Returns the active SQLite [`AuthStore`], if configured.
     #[must_use]
     pub fn auth_store(&self) -> Option<&Arc<AuthStore>> {
@@ -160,6 +167,15 @@ pub async fn start_server_with_state(
         mounts: mounts.clone(),
     };
 
+    let (admin_addr, admin_shutdown, admin_task) = if let Some(bind_addr) = config.admin_listen {
+        let (tx, rx) = watch::channel(false);
+        let (bound, task) =
+            crate::admin_server::spawn_admin_listener(bind_addr, Arc::new(ctx.clone()), rx).await?;
+        (Some(bound), Some(tx), Some(task))
+    } else {
+        (None, None, None)
+    };
+
     let conn_sem = Arc::new(Semaphore::new(engine.max_connections()));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
@@ -225,6 +241,12 @@ pub async fn start_server_with_state(
         }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
+        if let Some(tx) = admin_shutdown {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = admin_task {
+            let _ = task.await;
+        }
         if let Some(tx) = compact_shutdown {
             let _ = tx.send(());
         }
@@ -241,6 +263,7 @@ pub async fn start_server_with_state(
     });
     Ok(RunningServer {
         addr,
+        admin_addr,
         shutdown_tx,
         handle,
         auth_store,
@@ -470,10 +493,6 @@ pub(crate) async fn handle_request(
     ctx: ServerContext,
     is_tls: bool,
 ) -> Result<Response<ResponseBody>, Infallible> {
-    let request = match crate::gui::maybe_handle_gui(&ctx, request, is_tls).await {
-        Ok(response) => return Ok(response),
-        Err(request) => request,
-    };
     let request_id = next_request_id();
     let method = request.method().clone();
     let result = process_request(request, ctx, is_tls, &request_id).await;

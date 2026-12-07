@@ -1,4 +1,4 @@
-//! JSON management API (`/_soko/api/*`) backed by `AuthStore`, `StorageEngine`, and `MountRegistry`.
+//! JSON management API (`/api/*`) backed by `AuthStore`, `StorageEngine`, and `MountRegistry`.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,10 +17,10 @@ use soko_s3_core::types::{BucketName, ObjectKey};
 use soko_storage::{BucketReadSnapshot, ListObjectsOptions, StorageError};
 
 use crate::{
-    gui::{
+    admin_api_admin::{handle_keys_route, handle_mounts_route, handle_users_route},
+    admin_server::{
         SESSION_TTL_SECS, build_clear_session_cookie, build_session_cookie, extract_session_cookie,
     },
-    gui_api_admin::{handle_keys_route, handle_mounts_route, handle_users_route},
     response::ResponseBody,
     server::ServerContext,
 };
@@ -79,7 +79,7 @@ struct GuiListObjectsResponse {
     next_continuation_token: Option<String>,
 }
 
-/// Dispatches all `/_soko/api/*` requests.
+/// Dispatches all `/api/*` (and legacy `/_soko/api/*`) management requests.
 pub(crate) async fn handle_api(
     ctx: &ServerContext,
     req: Request<Incoming>,
@@ -94,7 +94,10 @@ pub(crate) async fn handle_api(
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let sub = path.strip_prefix("/_soko/api").unwrap_or("");
+    let sub = path
+        .strip_prefix("/api")
+        .or_else(|| path.strip_prefix("/_soko/api"))
+        .unwrap_or("");
 
     match (method.clone(), sub) {
         (Method::GET, "/auth/status") => handle_auth_status(&auth_store, &req),

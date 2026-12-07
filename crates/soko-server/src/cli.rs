@@ -149,8 +149,8 @@ struct ServeArgs {
     tls_key: Option<PathBuf>,
     #[arg(long, env = "SOKO_AUTH_DB")]
     auth_db: Option<PathBuf>,
-    #[arg(long)]
-    no_gui: bool,
+    #[arg(long, env = "SOKO_ADMIN_LISTEN")]
+    admin_listen: Option<SocketAddr>,
     #[arg(long, env = "SOKO_ADMIN_USER")]
     admin_user: Option<String>,
     #[arg(long, env = "SOKO_ADMIN_PASSWORD")]
@@ -477,8 +477,8 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
     if config.auth_db.is_none() {
         config.auth_db = Some(config.data_dir.join("auth.db"));
     }
-    if args.no_gui {
-        config.gui_enabled = false;
+    if let Some(value) = args.admin_listen {
+        config.admin_listen = Some(value);
     }
     match (args.admin_user, args.admin_password) {
         (Some(username), Some(password)) => {
