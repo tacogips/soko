@@ -96,26 +96,26 @@ export default function BucketsMounts(props: Props) {
     } else {
       let auth: SftpAuthConfig;
       if (sftpAuthKind() === "password_env") {
-        auth = { kind: "password_env", env_var: sftpEnvVar().trim() };
+        auth = { type: "password_env", env_var: sftpEnvVar().trim() };
       } else if (sftpAuthKind() === "private_key") {
         auth = {
-          kind: "private_key",
+          type: "private_key",
           private_key_path: sftpKeyPath().trim(),
           passphrase_env: sftpPassphraseEnv().trim() || null,
         };
       } else if (sftpAuthKind() === "private_key_env") {
         auth = {
-          kind: "private_key_env",
+          type: "private_key_env",
           env_var: sftpEnvVar().trim(),
           passphrase_env: sftpPassphraseEnv().trim() || null,
         };
       } else {
-        auth = { kind: "password", password: sftpPassword() };
+        auth = { type: "password", password: sftpPassword() };
       }
       const host_key_policy: SftpHostKeyPolicy =
         sftpHostKeyKind() === "strict"
-          ? { kind: "strict", sha256_fingerprint: sftpFingerprint().trim() }
-          : { kind: "accept_any" };
+          ? { mode: "strict", sha256_fingerprint: sftpFingerprint().trim() }
+          : { mode: "accept_any" };
       config = {
         kind: "sftp",
         host: sftpHost().trim(),
@@ -143,8 +143,8 @@ export default function BucketsMounts(props: Props) {
     setError(null);
     setNotice(null);
     try {
-      const res = await api.testMount(bucket);
-      setNotice(`Mount "${bucket}" health check: ${res.status}`);
+      await api.testMount(bucket);
+      setNotice(`Mount "${bucket}" health check: OK`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -344,7 +344,7 @@ export default function BucketsMounts(props: Props) {
                     <td class="mono">
                       {m.config.kind === "local_dir"
                         ? m.config.root_path
-                        : `${m.config.username}@${m.config.host}:${m.config.port}${m.config.remote_root} (${m.config.auth.kind})`}
+                        : `${m.config.username}@${m.config.host}:${m.config.port}${m.config.remote_root} (${m.config.auth.type})`}
                     </td>
                     <td style="white-space: nowrap;">
                       <button class="btn btn-sm" style="margin-right: 6px;" onClick={() => void testMount(m.bucket)}>Test Connection</button>

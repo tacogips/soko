@@ -152,7 +152,7 @@ async fn dispatch_authenticated(
         if let Err(resp) = require_admin(&user) {
             return resp;
         }
-        return handle_users_route(auth_store, req, method, sub).await;
+        return handle_users_route(auth_store, &user, req, method, sub).await;
     }
 
     json_error(StatusCode::NOT_FOUND, "API endpoint not found")
@@ -514,7 +514,15 @@ async fn handle_get_object(
     if let Some(mounted) = ctx.mounts.get(bucket) {
         return match mounted.adapter.get_object(&key, None).await {
             Ok((meta, data)) => {
-                build_object_download_response(data, &meta.content_type, &meta.etag)
+                let mut content_type = meta.content_type;
+                if let Some(store) = ctx.auth_store.as_ref()
+                    && let Ok(Some(rec)) = store.get_object_meta(bucket, &key)
+                    && let Some(ct) = rec.content_type
+                    && !ct.is_empty()
+                {
+                    content_type = ct;
+                }
+                build_object_download_response(data, &content_type, &meta.etag)
             }
             Err(err) => adapter_err_response(err),
         };
@@ -591,6 +599,10 @@ fn build_object_download_response(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
     res
 }
 
@@ -630,16 +642,22 @@ async fn handle_put_object(
             .put_object(&key, body, Some(&content_type))
             .await
         {
-            Ok(meta) => json_ok(
-                StatusCode::OK,
-                &GuiObjectItem {
-                    key: meta.key,
-                    size: meta.size,
-                    etag: meta.etag,
-                    last_modified: meta.last_modified,
-                    content_type: meta.content_type,
-                },
-            ),
+            Ok(meta) => {
+                if let Some(store) = ctx.auth_store.as_ref() {
+                    let _ =
+                        store.put_object_meta(bucket, &key, Some(&content_type), &BTreeMap::new());
+                }
+                json_ok(
+                    StatusCode::OK,
+                    &GuiObjectItem {
+                        key: meta.key,
+                        size: meta.size,
+                        etag: meta.etag,
+                        last_modified: meta.last_modified,
+                        content_type,
+                    },
+                )
+            }
             Err(err) => adapter_err_response(err),
         };
     }
@@ -723,7 +741,12 @@ async fn handle_delete_object(
             return json_error(StatusCode::FORBIDDEN, "mount is read-only");
         }
         return match mounted.adapter.delete_object(&key).await {
-            Ok(()) => empty_status(StatusCode::NO_CONTENT),
+            Ok(()) => {
+                if let Some(store) = ctx.auth_store.as_ref() {
+                    let _ = store.delete_object_meta(bucket, &key);
+                }
+                empty_status(StatusCode::NO_CONTENT)
+            }
             Err(err) => adapter_err_response(err),
         };
     }
@@ -812,7 +835,7 @@ pub(crate) fn auth_err_response(err: AuthError) -> Response<ResponseBody> {
     json_error(status, &err.to_string())
 }
 
-fn storage_err_response(err: StorageError) -> Response<ResponseBody> {
+pub(crate) fn storage_err_response(err: StorageError) -> Response<ResponseBody> {
     let status = match err {
         StorageError::NoSuchBucket | StorageError::NoSuchKey => StatusCode::NOT_FOUND,
         StorageError::BucketAlreadyExists | StorageError::BucketNotEmpty => StatusCode::CONFLICT,

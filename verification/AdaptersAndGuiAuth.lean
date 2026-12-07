@@ -317,4 +317,48 @@ theorem disabledAdminListener_exposes_no_admin_surface (listener : ListenerKind)
     servesAdminEndpoint listener false = false := by
   cases listener <;> rfl
 
+/-! ## 7. Admin Lockout Prevention, Mount Disjointness, and Object Preview Sandboxing -/
+
+/-- Guarded admin-user deletion: denies self-delete and denies deleting the last enabled admin. -/
+def allowDeleteUser (isSelf : Bool) (targetIsEnabledAdmin : Bool) (enabledAdmins : Nat) : Bool :=
+  !isSelf && (!targetIsEnabledAdmin || enabledAdmins > 1)
+
+def remainingEnabledAdmins
+    (isSelf : Bool) (targetIsEnabledAdmin : Bool) (enabledAdmins : Nat) : Nat :=
+  if allowDeleteUser isSelf targetIsEnabledAdmin enabledAdmins && targetIsEnabledAdmin then
+    enabledAdmins - 1
+  else
+    enabledAdmins
+
+theorem deleteUser_preserves_at_least_one_admin
+    (isSelf : Bool) (targetIsEnabledAdmin : Bool) (enabledAdmins : Nat)
+    (hInit : enabledAdmins ≥ 1) :
+    remainingEnabledAdmins isSelf targetIsEnabledAdmin enabledAdmins ≥ 1 := by
+  cases isSelf <;> cases targetIsEnabledAdmin <;> simp [remainingEnabledAdmins, allowDeleteUser]
+  · exact hInit
+  · split <;> omega
+  · exact hInit
+  · exact hInit
+
+/-- Rejects mounting a bucket name if a native bucket with the same name already exists. -/
+def allowMountBucket (nativeExists : Bool) : Bool := !nativeExists
+
+theorem mountBucket_never_shadows_native (nativeExists : Bool)
+    (hAllow : allowMountBucket nativeExists = true) :
+    nativeExists = false := by
+  cases nativeExists <;> simp [allowMountBucket] at hAllow ⊢
+
+structure ObjectDownloadHeaders where
+  sandboxedCsp : Bool
+  nosniff : Bool
+  deriving DecidableEq, Repr
+
+def buildObjectDownloadHeaders : ObjectDownloadHeaders :=
+  { sandboxedCsp := true, nosniff := true }
+
+theorem objectDownload_always_sandboxed :
+    buildObjectDownloadHeaders.sandboxedCsp = true ∧
+    buildObjectDownloadHeaders.nosniff = true := by
+  simp [buildObjectDownloadHeaders]
+
 end Soko.AdaptersAndGuiAuth

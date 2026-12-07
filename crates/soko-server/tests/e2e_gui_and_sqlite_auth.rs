@@ -719,3 +719,223 @@ async fn dynamic_sftp_mount_redacts_secrets_and_serves_s3_range_reads() {
     drop(mock_sftp);
     h.server.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn admin_security_and_mounted_object_meta_regressions() {
+    let h = TestHarness::start_with_admin().await;
+
+    // Setup initial admin
+    let (status, headers, _) = h
+        .admin_json_req(
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            Some(json!({ "username": "admin", "password": "secret-password" })),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let admin_cookie = extract_cookie_pair(&headers).expect("admin cookie");
+
+    // 1. Admin self-delete returns 400 and cannot lock out the admin
+    let (status, _, body) = h
+        .admin_json_req(
+            Method::DELETE,
+            "/api/users/admin",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot delete the currently signed-in user")
+    );
+
+    // Admin session remains valid and admin user is still present
+    let (status, _, users_body) = h
+        .admin_json_req(Method::GET, "/api/users", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        users_body["users"].as_array().expect("users array").len(),
+        1
+    );
+
+    // 2. Create native bucket and upload an HTML file -> verify CSP sandbox & nosniff headers
+    let (status, _, _) = h
+        .admin_json_req(
+            Method::POST,
+            "/api/buckets",
+            Some(&admin_cookie),
+            Some(json!({ "name": "native-docs" })),
+        )
+        .await;
+    assert_eq!(status, 201);
+
+    let (status, _, _) = h
+        .admin_req(
+            Method::PUT,
+            "/api/buckets/native-docs/object?key=index.html",
+            Some(&admin_cookie),
+            vec![("content-type".into(), "text/html".into())],
+            Bytes::from_static(b"<script>alert(1)</script>"),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let (status, resp_headers, resp_body) = h
+        .admin_req(
+            Method::GET,
+            "/api/buckets/native-docs/object?key=index.html",
+            Some(&admin_cookie),
+            Vec::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resp_body, Bytes::from_static(b"<script>alert(1)</script>"));
+    assert_eq!(
+        header_value(&resp_headers, "content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        header_value(&resp_headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+
+    // 3. Mounting over an existing native bucket name returns 409 Conflict (no shadowing)
+    let shadow_dir = tempdir().expect("shadow dir");
+    fs::write(shadow_dir.path().join("index.html"), b"shadowed").expect("write shadow");
+    let (status, _, shadow_err) = h
+        .admin_json_req(
+            Method::POST,
+            "/api/mounts",
+            Some(&admin_cookie),
+            Some(json!({
+                "bucket": "native-docs",
+                "public_read": false,
+                "config": {
+                    "kind": "local_dir",
+                    "root_path": shadow_dir.path(),
+                    "read_only": false
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, 409);
+    assert!(
+        shadow_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("native bucket")
+    );
+
+    // Native object is still served intact
+    let (status, _, native_bytes) = h
+        .admin_req(
+            Method::GET,
+            "/api/buckets/native-docs/object?key=index.html",
+            Some(&admin_cookie),
+            Vec::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        native_bytes,
+        Bytes::from_static(b"<script>alert(1)</script>")
+    );
+
+    // 4. Writable LocalDir mount: PUT / GET / DELETE persists & clears SQLite object_meta Content-Type
+    let rw_mount_dir = tempdir().expect("rw mount dir");
+    let (status, _, _) = h
+        .admin_json_req(
+            Method::POST,
+            "/api/mounts",
+            Some(&admin_cookie),
+            Some(json!({
+                "bucket": "rw-local",
+                "public_read": false,
+                "config": {
+                    "kind": "local_dir",
+                    "root_path": rw_mount_dir.path(),
+                    "read_only": false
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, 201);
+
+    // PUT with custom Content-Type on mounted LocalDir
+    let (status, _, put_body) = h
+        .admin_req(
+            Method::PUT,
+            "/api/buckets/rw-local/object?key=data.bin",
+            Some(&admin_cookie),
+            vec![("content-type".into(), "application/x-soko-custom".into())],
+            Bytes::from_static(b"payload-bytes"),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let put_json: Value = serde_json::from_slice(&put_body).expect("put json");
+    assert_eq!(put_json["content_type"], "application/x-soko-custom");
+
+    // GET overlays persisted Content-Type from SQLite object_meta + sets CSP sandbox & nosniff
+    let (status, get_headers, get_body) = h
+        .admin_req(
+            Method::GET,
+            "/api/buckets/rw-local/object?key=data.bin",
+            Some(&admin_cookie),
+            Vec::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(get_body, Bytes::from_static(b"payload-bytes"));
+    assert_eq!(
+        header_value(&get_headers, "content-type"),
+        Some("application/x-soko-custom")
+    );
+    assert_eq!(
+        header_value(&get_headers, "content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        header_value(&get_headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+
+    // DELETE removes the file AND clears SQLite object_meta
+    let (status, _, _) = h
+        .admin_req(
+            Method::DELETE,
+            "/api/buckets/rw-local/object?key=data.bin",
+            Some(&admin_cookie),
+            Vec::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    // Re-create data.bin directly on disk without object_meta -> GET must NOT serve stale custom Content-Type
+    fs::write(rw_mount_dir.path().join("data.bin"), b"fresh-bytes").expect("write fresh");
+    let (status, fresh_headers, fresh_body) = h
+        .admin_req(
+            Method::GET,
+            "/api/buckets/rw-local/object?key=data.bin",
+            Some(&admin_cookie),
+            Vec::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(fresh_body, Bytes::from_static(b"fresh-bytes"));
+    assert_ne!(
+        header_value(&fresh_headers, "content-type"),
+        Some("application/x-soko-custom")
+    );
+
+    h.server.shutdown().await.expect("shutdown");
+}

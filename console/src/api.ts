@@ -48,7 +48,7 @@ export interface AccessKeySummary {
     can_list: boolean;
     can_admin: boolean;
   };
-  buckets: string[] | "*";
+  scope: string[] | "*";
   description: string;
   enabled: boolean;
   created_at: number;
@@ -61,14 +61,14 @@ export interface CreatedAccessKey {
 }
 
 export type SftpAuthConfig =
-  | { kind: "password_env"; env_var: string }
-  | { kind: "password"; password: string }
-  | { kind: "private_key"; private_key_path: string; passphrase_env?: string | null }
-  | { kind: "private_key_env"; env_var: string; passphrase_env?: string | null };
+  | { type: "password_env"; env_var: string }
+  | { type: "password"; password: string }
+  | { type: "private_key"; private_key_path: string; passphrase_env?: string | null }
+  | { type: "private_key_env"; env_var: string; passphrase_env?: string | null };
 
 export type SftpHostKeyPolicy =
-  | { kind: "strict"; sha256_fingerprint: string }
-  | { kind: "accept_any" };
+  | { mode: "strict"; sha256_fingerprint: string }
+  | { mode: "accept_any" };
 
 export type MountBackendConfig =
   | { kind: "local_dir"; root_path: string; read_only: boolean }
@@ -196,7 +196,7 @@ export const api = {
   deleteMount: (bucket: string) =>
     requestJson<{ ok: boolean }>(`/api/mounts/${encodeURIComponent(bucket)}`, { method: "DELETE" }),
   testMount: (bucket: string) =>
-    requestJson<{ ok: boolean; status: string }>(`/api/mounts/${encodeURIComponent(bucket)}/test`, {
+    requestJson<{ ok: boolean }>(`/api/mounts/${encodeURIComponent(bucket)}/test`, {
       method: "POST",
     }),
 

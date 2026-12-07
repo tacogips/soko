@@ -137,7 +137,7 @@ soko-client --endpoint http://127.0.0.1:9000 ls`}</pre>
                 <tr>
                   <td class="mono">{k.access_key_id}</td>
                   <td>{k.description || "-"}</td>
-                  <td class="mono">{Array.isArray(k.buckets) ? k.buckets.join(", ") : "*"}</td>
+                  <td class="mono">{Array.isArray(k.scope) ? k.scope.join(", ") : "*"}</td>
                   <td>{k.enabled ? "enabled" : "disabled"}</td>
                   <td>{formatTime(k.created_at)}</td>
                   <td style="white-space: nowrap;">

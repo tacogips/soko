@@ -1,6 +1,6 @@
 //! Admin-only JSON management API endpoints (`/api/keys`, `/api/mounts`, `/api/users`).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use soko_adapters::{MountBackendConfig, MountedBucket, build_adapter};
 use soko_auth::{AuthStore, MountRecord, UserRecord, UserRole};
 use soko_s3_core::types::{BucketName, BucketScope, Capabilities};
+use soko_storage::StorageError;
 
 use crate::{
     admin_api::{
         adapter_err_response, auth_err_response, empty_status, json_error, json_ok, percent_decode,
-        read_json_body,
+        read_json_body, storage_err_response,
     },
     response::ResponseBody,
     server::ServerContext,
@@ -263,6 +264,20 @@ async fn handle_create_mount(
         return json_error(StatusCode::BAD_REQUEST, "invalid mount bucket name");
     }
 
+    let engine = Arc::clone(&ctx.engine);
+    let bucket_check = body.bucket.clone();
+    match tokio::task::spawn_blocking(move || engine.head_bucket(&bucket_check)).await {
+        Ok(Ok(_)) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "a native bucket with this name already exists",
+            );
+        }
+        Ok(Err(StorageError::NoSuchBucket)) => {}
+        Ok(Err(err)) => return storage_err_response(err),
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal task error"),
+    }
+
     let adapter = match build_adapter(&body.config) {
         Ok(a) => a,
         Err(err) => return adapter_err_response(err),
@@ -316,6 +331,7 @@ async fn handle_create_mount(
 
 pub(crate) async fn handle_users_route(
     auth_store: &AuthStore,
+    current_user: &UserRecord,
     req: Request<Incoming>,
     method: Method,
     sub: &str,
@@ -365,6 +381,31 @@ pub(crate) async fn handle_users_route(
         let Some(username) = percent_decode(rest) else {
             return json_error(StatusCode::BAD_REQUEST, "invalid username encoding");
         };
+        if username == current_user.username {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "cannot delete the currently signed-in user",
+            );
+        }
+        let users = match auth_store.list_users() {
+            Ok(list) => list,
+            Err(err) => return auth_err_response(err),
+        };
+        let target_is_enabled_admin = users
+            .iter()
+            .any(|u| u.username == username && u.role == UserRole::Admin && u.enabled);
+        if target_is_enabled_admin {
+            let enabled_admins = users
+                .iter()
+                .filter(|u| u.role == UserRole::Admin && u.enabled)
+                .count();
+            if enabled_admins <= 1 {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "cannot delete the last enabled admin user",
+                );
+            }
+        }
         return match auth_store.delete_user(&username) {
             Ok(true) => empty_status(StatusCode::NO_CONTENT),
             Ok(false) => json_error(StatusCode::NOT_FOUND, "user not found"),
