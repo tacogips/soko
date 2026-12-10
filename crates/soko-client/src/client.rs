@@ -97,6 +97,16 @@ impl SokoClientBuilder {
         };
         self
     }
+    /// Configure read and list capabilities without write permissions.
+    #[must_use]
+    pub fn read_and_list(mut self) -> Self {
+        self.caps = Capabilities {
+            can_read: true,
+            can_list: true,
+            ..Capabilities::default()
+        };
+        self
+    }
     #[must_use]
     pub fn concurrency(mut self, n: usize) -> Self {
         self.concurrency = n.clamp(1, 64);
@@ -173,8 +183,8 @@ pub struct SokoClient {
     pub(crate) caps: Capabilities,
     pub(crate) concurrency: usize,
     pub(crate) max_retries: u32,
-    transport: Arc<dyn AsyncTransport>,
-    clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    pub(crate) transport: Arc<dyn AsyncTransport>,
+    pub(crate) clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 impl SokoClient {
     #[allow(clippy::too_many_arguments)]
@@ -651,7 +661,7 @@ impl SokoClient {
 
 /// Read-only facade exposing no write methods.
 #[derive(Clone)]
-pub struct ReadOnlyClient(SokoClient);
+pub struct ReadOnlyClient(pub(crate) SokoClient);
 impl ReadOnlyClient {
     pub fn new(client: SokoClient) -> Self {
         Self(client)
@@ -706,6 +716,70 @@ impl ReadOnlyClient {
         config: soko_s3_core::range_plan::CoalesceConfig,
     ) -> Result<crate::reader::AsyncObjectReader, ClientError> {
         crate::reader::AsyncObjectReader::open(self.0.clone(), bucket, key, config).await
+    }
+    pub(crate) async fn request_read(
+        &self,
+        op: S3Op,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        headers: Vec<(String, String)>,
+    ) -> Result<TransportResponse, ClientError> {
+        let method = match op {
+            S3Op::GetObject => Method::GET,
+            S3Op::HeadObject => Method::HEAD,
+            _ => return Err(ClientError::CapabilityDenied(op)),
+        };
+        self.0
+            .request(
+                op,
+                method,
+                Some(bucket),
+                Some(key),
+                "",
+                headers,
+                Bytes::new(),
+            )
+            .await
+    }
+    pub(crate) fn cached_client(
+        &self,
+        path: std::path::PathBuf,
+        scope: String,
+    ) -> crate::cache::CachedClient {
+        crate::cache::CachedClient::new(self.0.clone(), path, scope)
+    }
+    pub async fn list_buckets(&self) -> Result<Bytes, ClientError> {
+        self.0.list_buckets().await
+    }
+    pub async fn list_objects_v2(
+        &self,
+        bucket: &BucketName,
+        prefix: &str,
+    ) -> Result<Bytes, ClientError> {
+        self.0.list_objects_v2(bucket, prefix).await
+    }
+    pub async fn list_objects_v2_page(
+        &self,
+        bucket: &BucketName,
+        input: &ListObjectsV2Input,
+    ) -> Result<soko_s3_core::xml::ListObjectsV2Result, ClientError> {
+        self.0.list_objects_v2_page(bucket, input).await
+    }
+    pub fn presign_head(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        expires: u64,
+    ) -> Result<String, ClientError> {
+        self.0.presign_url(Method::HEAD, bucket, key, expires)
+    }
+    pub async fn run_bench_read(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        config: &crate::bench::BenchConfig,
+    ) -> Result<crate::bench::BenchReport, ClientError> {
+        crate::bench::run_bench_read(&self.0, bucket, key, config).await
     }
     pub fn presign_get(
         &self,

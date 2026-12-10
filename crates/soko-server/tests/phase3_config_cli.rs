@@ -4,7 +4,7 @@ use soko_server::config::{ServerConfig, parse_io_engine, parse_read_hint};
 use soko_storage::{IoEngineMode, ReadHintPolicy};
 
 fn soko() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_soko"))
+    Command::new(env!("CARGO_BIN_EXE_soko-server"))
 }
 
 #[test]

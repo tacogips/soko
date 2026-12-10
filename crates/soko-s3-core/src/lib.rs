@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod conditional;
+pub mod graphql;
 pub mod protocol;
 pub mod range;
 pub mod range_plan;

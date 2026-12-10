@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    Command::new(env!("CARGO_BIN_EXE_soko"))
         .env_remove("SOKO_ENDPOINT")
         .env_remove("AWS_ENDPOINT_URL")
         .args(["--endpoint", "http://localhost:9000"])
@@ -38,7 +38,7 @@ fn presigned_expiry_limits_are_usage_errors() {
 
 #[test]
 fn valid_presign_includes_requested_expiry() {
-    let output = Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    let output = Command::new(env!("CARGO_BIN_EXE_soko"))
         .env("SOKO_ACCESS_KEY_ID", "test-key")
         .env("SOKO_SECRET_ACCESS_KEY", "test-secret")
         .env_remove("AWS_SESSION_TOKEN")
@@ -84,7 +84,7 @@ fn head_status_maps_to_documented_exit_codes() {
             )
             .unwrap();
         });
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soko-client"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soko"));
         cmd.args([
             "--endpoint",
             &format!("http://{address}"),
@@ -164,7 +164,7 @@ fn run_with_mock(args: &[&str], expected_requests: usize) -> (std::process::Outp
         }
         requests
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    let output = Command::new(env!("CARGO_BIN_EXE_soko"))
         .env_remove("SOKO_ACCESS_KEY_ID")
         .env_remove("SOKO_SECRET_ACCESS_KEY")
         .env_remove("AWS_ACCESS_KEY_ID")

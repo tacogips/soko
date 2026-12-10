@@ -4,7 +4,7 @@ pub mod local_dir;
 pub mod mock_sftp;
 pub mod sftp;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -288,7 +288,7 @@ pub struct MountedBucket {
 /// Thread-safe in-memory registry of active storage adapter mounts.
 #[derive(Clone, Default)]
 pub struct MountRegistry {
-    inner: Arc<RwLock<HashMap<String, MountedBucket>>>,
+    inner: Arc<RwLock<BTreeMap<String, MountedBucket>>>,
 }
 
 impl MountRegistry {
@@ -316,9 +316,27 @@ impl MountRegistry {
     #[must_use]
     pub fn list(&self) -> Vec<MountedBucket> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut items: Vec<MountedBucket> = guard.values().cloned().collect();
-        items.sort_by(|a, b| a.bucket.cmp(&b.bucket));
-        items
+        guard.values().cloned().collect()
+    }
+
+    /// Returns matching mounts in name order, or `None` if the limit is exceeded.
+    #[must_use]
+    pub fn list_bounded<F>(&self, max_items: usize, mut predicate: F) -> Option<Vec<MountedBucket>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items = Vec::new();
+        for (name, mount) in guard.iter() {
+            if !predicate(name) {
+                continue;
+            }
+            if items.len() == max_items {
+                return None;
+            }
+            items.push(mount.clone());
+        }
+        Some(items)
     }
 
     #[must_use]
@@ -504,5 +522,39 @@ pub fn apply_list_v2_pagination(
         common_prefixes,
         is_truncated,
         next_continuation_token,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_bounded_respects_limit_filter_and_order() {
+        let registry = MountRegistry::new();
+        let config = LocalDirMountConfig {
+            root_path: PathBuf::from("."),
+            read_only: true,
+        };
+        let adapter = Arc::new(LocalDirAdapter::new(config.clone()).unwrap());
+        for name in ["charlie", "alpha", "bravo"] {
+            registry.upsert(MountedBucket {
+                bucket: name.to_owned(),
+                public_read: false,
+                config: MountBackendConfig::LocalDir(config.clone()),
+                adapter: adapter.clone(),
+            });
+        }
+        assert!(registry.list_bounded(2, |_| true).is_none());
+        assert!(registry.list_bounded(0, |_| true).is_none());
+        assert!(registry.list_bounded(0, |_| false).unwrap().is_empty());
+        let names: Vec<_> = registry
+            .list_bounded(2, |name| name != "bravo")
+            .unwrap()
+            .into_iter()
+            .map(|mount| mount.bucket)
+            .collect();
+        assert_eq!(names, ["alpha", "charlie"]);
+        assert_eq!(registry.list_bounded(3, |_| true).unwrap().len(), 3);
     }
 }

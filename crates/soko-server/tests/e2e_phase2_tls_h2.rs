@@ -293,7 +293,7 @@ fn run_soko_client_cli(
     ca_cert_env: Option<&Path>,
     args: &[&str],
 ) -> Output {
-    let binary = Path::new(env!("CARGO_BIN_EXE_soko")).with_file_name("soko-client");
+    let binary = Path::new(env!("CARGO_BIN_EXE_soko-server")).with_file_name("soko-client");
     let mut cmd = Command::new(binary);
     cmd.env("SOKO_ACCESS_KEY_ID", "test-key")
         .env("SOKO_SECRET_ACCESS_KEY", "test-secret")

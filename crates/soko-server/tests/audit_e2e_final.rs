@@ -57,7 +57,8 @@ fn key_entry(id: &str, secret: &str, scope: BucketScope, caps: Capabilities) -> 
 }
 
 fn run_client_cli(endpoint: &str, args: &[&str], input: Option<Vec<u8>>) -> Output {
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_soko")).with_file_name("soko-client");
+    let binary =
+        std::path::Path::new(env!("CARGO_BIN_EXE_soko-server")).with_file_name("soko-client");
     let mut command = Command::new(binary);
     command
         .env("SOKO_ACCESS_KEY_ID", "admin")

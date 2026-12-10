@@ -15,7 +15,7 @@ use soko_storage::{CompactOptions, StorageConfig, StorageEngine, StorageError, S
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 #[derive(Parser)]
-#[command(name = "soko")]
+#[command(name = "soko-server")]
 struct Cli {
     #[arg(long, global = true, env = "SOKO_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -103,6 +103,8 @@ struct ServeArgs {
     fd_cache_size: Option<usize>,
     #[arg(long)]
     inline_read_threshold: Option<u64>,
+    #[arg(long)]
+    graphql_max_object_bytes: Option<u64>,
     #[arg(long)]
     worker_threads: Option<usize>,
     #[arg(long)]
@@ -392,6 +394,9 @@ fn serve(data_dir: Option<PathBuf>, args: ServeArgs) -> CliResult {
     }
     if let Some(value) = args.fd_cache_size {
         config.fd_cache_size = value;
+    }
+    if let Some(value) = args.graphql_max_object_bytes {
+        config.graphql_max_object_bytes = value;
     }
     if let Some(value) = args.inline_read_threshold {
         config.inline_read_threshold = value;

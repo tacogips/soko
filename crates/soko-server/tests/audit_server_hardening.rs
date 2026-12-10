@@ -25,7 +25,7 @@ fn invalid_bucket_arguments_are_rejected_before_storage_is_opened() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("missing-data");
     for command in ["create", "delete"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_soko"))
+        let output = Command::new(env!("CARGO_BIN_EXE_soko-server"))
             .arg("--data-dir")
             .arg(&data)
             .args(["bucket", command, "BAD_NAME"])
@@ -39,7 +39,7 @@ fn invalid_bucket_arguments_are_rejected_before_storage_is_opened() {
         );
         assert!(!data.exists());
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_soko"))
+    let output = Command::new(env!("CARGO_BIN_EXE_soko-server"))
         .args(["key", "generate", "--buckets", "*,photos"])
         .output()
         .unwrap();

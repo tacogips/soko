@@ -1,6 +1,6 @@
 # Client GraphQL SDK & Split CLI (`soko` / `soko-reader`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `graphql-client-sdk-cli`
 **Design Reference**: `design-docs/specs/design-graphql.md#6-client-sdk-graphql-apis-cratessoko-client`, `#7-binary-split-rename-and-migration-plan`, `design-docs/specs/command.md#soko-reader-read-only-client-cli`, `design-docs/specs/design-soko-client.md#layer-2-soko-client-async-sdk`
 **Created**: 2026-12-10
@@ -196,19 +196,19 @@ Delete legacy `crates/soko-client/src/cli.rs` and `crates/soko-client/src/main.r
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Manifest | `crates/soko-client/Cargo.toml` | NOT_STARTED | all client tests |
-| GraphQL error | `crates/soko-client/src/transport.rs` | NOT_STARTED | `graphql_sdk_and_reader_cli.rs` |
-| GraphQL SDK | `crates/soko-client/src/graphql.rs` | NOT_STARTED | `graphql_sdk_and_reader_cli.rs` |
-| Client facade | `crates/soko-client/src/client.rs`, `src/lib.rs` | NOT_STARTED | `graphql_sdk_and_reader_cli.rs` |
-| Split CLI | `crates/soko-client/src/cli/{mod,common,reader,rw,graphql}.rs` | NOT_STARTED | `client_cli.rs`, `graphql_sdk_and_reader_cli.rs` |
-| Binaries | `crates/soko-client/src/bin/{soko,soko_reader}.rs` | NOT_STARTED | `client_cli.rs`, `graphql_sdk_and_reader_cli.rs` |
-| Legacy removal | delete `src/cli.rs`, `src/main.rs` | NOT_STARTED | `cargo check` |
+| Manifest | `crates/soko-client/Cargo.toml` | IMPLEMENTED | all client tests |
+| GraphQL error | `crates/soko-client/src/transport.rs` | IMPLEMENTED | `graphql_sdk_and_reader_cli.rs` |
+| GraphQL SDK | `crates/soko-client/src/graphql.rs` | IMPLEMENTED | `graphql_sdk_and_reader_cli.rs` |
+| Client facade | `crates/soko-client/src/client.rs`, `src/lib.rs` | IMPLEMENTED | `graphql_sdk_and_reader_cli.rs` |
+| Split CLI | `crates/soko-client/src/cli/{mod,common,reader,rw,graphql}.rs` | IMPLEMENTED | `client_cli.rs`, `graphql_sdk_and_reader_cli.rs` |
+| Binaries | `crates/soko-client/src/bin/{soko,soko_reader}.rs` | IMPLEMENTED | `client_cli.rs`, `graphql_sdk_and_reader_cli.rs` |
+| Legacy removal | delete `src/cli.rs`, `src/main.rs` | IMPLEMENTED | `cargo check` |
 
 ## Dependencies
 
 | Plan | Depends On | Status |
 |------|------------|--------|
-| `graphql-client-sdk-cli` | `graphql-core-parser`, `server-rename-and-config` | BLOCKED |
+| `graphql-client-sdk-cli` | `graphql-core-parser`, `server-rename-and-config` | ACCEPTED |
 
 ## Verification & Completion Criteria
 
@@ -218,10 +218,10 @@ Run in foreground:
 3. `wc -l crates/soko-client/src/graphql.rs crates/soko-client/src/cli/*.rs crates/soko-client/src/bin/*.rs crates/soko-client/tests/graphql_sdk_and_reader_cli.rs` (every file `< 1000` lines).
 
 Checklist:
-- [ ] `crates/soko-client` exposes `soko` and `soko-reader` binaries and removes legacy `soko-client` binary
-- [ ] `SokoClient` & `ReadOnlyClient` GraphQL APIs implemented with zero-network read-only guard and at-most-once mutations
-- [ ] `soko-reader` strictly forbids all write subcommands, `PUT`/`DELETE` presign, and raw GraphQL mutations
-- [ ] All `soko-client` tests and clippy pass with `--locked`; progress log updated
+- [x] `crates/soko-client` exposes `soko` and `soko-reader` binaries and removes legacy `soko-client` binary
+- [x] `SokoClient` & `ReadOnlyClient` GraphQL APIs implemented with zero-network read-only guard and at-most-once mutations
+- [x] `soko-reader` strictly forbids all write subcommands, `PUT`/`DELETE` presign, and raw GraphQL mutations
+- [x] All `soko-client` tests and clippy pass with `--locked`; progress log updated
 
 ## Progress Log
 
@@ -229,6 +229,16 @@ Checklist:
 **Tasks Completed**: Plan authored.
 **Tasks In Progress**: Waiting on Wave 1 (`graphql-core-parser`, `server-rename-and-config`).
 **Blockers**: None.
+
+### Session: 2026-12-10 — implementation
+**Tasks Completed**: Implemented GraphQL SDK, signed transport, query guardrails and mutation retry restrictions; split client binaries and strict reader command grammar; migrated client tests and added GraphQL integration coverage.
+**Verification**: Final-source `cargo test -p soko-client --locked` passed 69 tests (`tmp/graphql-rw-and-cli-split-20261210-1/graphql-client-sdk-cli/postmodify-test-4.log`); `cargo clippy -p soko-client --all-targets --locked -- -D warnings` passed (`postmodify-clippy-2.log`); source and test line counts passed (`postmodify-wc-1.log`, largest file `audit_client_regressions.rs`: 999 lines).
+**Next**: Record final verification and hand off for formal review and downstream integration.
+
+
+### Session: 2026-12-10 — review corrections
+**Tasks Completed**: GQL-CLI-001 maps malformed BASE64 response content to a runtime error; GQL-SDK-002 selects the requested operation for `graphql_execute` while preserving the strict read-only query guard and at-most-once mutation dispatch. Added targeted regressions.
+**Verification**: Both new regressions reproduced the reported failures before correction (`revision-negative-cli.log`, `revision-negative-sdk.log`, exit 101). Final-source full client tests passed 71 tests (`postmodify-test-5.log`), the focused GraphQL suite passed 8 tests (`postmodify-focused-1.log`), clippy passed (`postmodify-clippy-3.log`), and line counts passed (`postmodify-wc-2.log`). Independent review remains pending.
 
 ## Related Plans
 

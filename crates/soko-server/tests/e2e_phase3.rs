@@ -18,7 +18,7 @@ use soko_storage::{
 };
 
 fn soko_client_bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_soko")).with_file_name("soko-client")
+    Path::new(env!("CARGO_BIN_EXE_soko-server")).with_file_name("soko-client")
 }
 
 async fn run_client(endpoint: &str, access_key: &str, secret_key: &str, args: &[&str]) -> Output {
@@ -528,7 +528,7 @@ async fn cross_bucket_provenance_enforced_over_http_before_tail_cache_hit() {
 #[test]
 fn soko_cli_rejects_unsupported_io_uring_with_exit_code_2() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let output = Command::new(env!("CARGO_BIN_EXE_soko"))
+    let output = Command::new(env!("CARGO_BIN_EXE_soko-server"))
         .args([
             "serve",
             "--data-dir",

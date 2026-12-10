@@ -180,7 +180,7 @@ All 9 resolvers (`buckets`, `bucket`, `objects`, `headObject`, `object`, `create
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
 | Bounded storage buckets & objects | `crates/soko-storage/src/operations.rs` | IN_PROGRESS | `list_buckets_bounded`, `list_objects_v2_filtered` unit tests |
-| Bounded mount registry | `crates/soko-adapters/src/lib.rs` | NOT_STARTED | `list_bounded` unit tests |
+| Bounded mount registry | `crates/soko-adapters/src/lib.rs` | IN_PROGRESS | `list_bounded` unit test and bucket resolver integration passed on moving tree |
 | Bounded local-dir listing | `crates/soko-adapters/src/local_dir.rs` | NOT_STARTED | `local_dir` bounded list unit + `local_dir_adapter` tests |
 | Bounded SFTP listing | `crates/soko-adapters/src/sftp.rs` | NOT_STARTED | `sftp_adapter` tests |
 | Startup split | `crates/soko-server/src/server_startup.rs` | IN_PROGRESS | `graphql_api.rs` |
@@ -266,6 +266,21 @@ Checklist:
    - Add bounded mounted-`LocalDirAdapter` `objects` truncation/budget test alongside native `objects` 3-alias cutoff in `crates/soko-server/tests/graphql_security_bounds.rs`.
 
 ## Progress Log
+
+### Session: 2026-12-10 (object budget integration)
+**Tasks Completed**: Capped GraphQL object listing requests to the remaining item budget and reserved list entries before projection.
+**Tasks In Progress**: Bounded local and SFTP traversal, dedicated native and mounted object-budget regressions, SQLite authentication and provenance coverage, and final stable verification remain incomplete.
+**Verification**: The existing GraphQL integration suites passed 19 tests on the moving shared tree; log `tmp/graphql-rw-and-cli-split-20261210-1/graphql-server-endpoint/object-budget-tests-20261210.log`. The new budget behavior still requires its dedicated regression tests.
+
+### Session: 2026-12-10 (streaming inventory and bucket resolver)
+**Tasks Completed**: Streamed native object listings with bounded pagination and visibility filtering; integrated bounded native and mount bucket enumeration and targeted mount metadata lookups into GraphQL.
+**Tasks In Progress**: Bounded local and SFTP object traversal, GraphQL object-list budget integration, required security coverage, and final stable verification remain incomplete.
+**Verification**: On the moving shared tree, storage library tests passed 6 tests, `list_copy_verify` passed 3 tests, and GraphQL integration suites passed 19 tests. Complete logs are in the plan evidence directory. These checks do not replace final-source gates.
+
+### Session: 2026-12-10 (bounded mount registry)
+**Tasks Completed**: Changed the mount registry to ordered storage and added bounded, predicate-filtered enumeration with a focused unit test.
+**Tasks In Progress**: Streaming native and mounted object listings, budget-limited resolver integration, security regression coverage, and final verification remain incomplete.
+**Verification**: `CARGO_TERM_QUIET=true mise exec -- env RUSTC_WRAPPER= cargo test -p soko-adapters --lib --locked` passed one test on the moving shared tree; the complete log is `tmp/graphql-rw-and-cli-split-20261210-1/graphql-server-endpoint/mount-registry-test-20261210.log`. Final-source gates remain pending.
 
 ### Session: 2026-12-10 (bounded inventory continuation)
 **Tasks Completed**: Added `StorageEngine::list_buckets_bounded` and its unit test in `crates/soko-storage/src/operations.rs`.

@@ -7,6 +7,31 @@ use redb::{ReadableDatabase, ReadableTable};
 use std::sync::Arc;
 
 impl StorageEngine {
+    pub fn list_buckets_bounded<F>(
+        &self,
+        max_items: usize,
+        mut predicate: F,
+    ) -> Result<Option<Vec<(String, meta::BucketMeta)>>, StorageError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let txn = self.db.begin_read().map_err(db_error)?;
+        let table = txn.open_table(meta::BUCKETS).map_err(db_error)?;
+        let mut buckets = Vec::new();
+        for row in table.iter().map_err(db_error)? {
+            let (key, value) = row.map_err(db_error)?;
+            let name = key.value();
+            if !predicate(name) {
+                continue;
+            }
+            if buckets.len() == max_items {
+                return Ok(None);
+            }
+            buckets.push((name.to_owned(), meta::decode(value.value())?));
+        }
+        Ok(Some(buckets))
+    }
+
     pub fn delete_bucket(&self, bucket: &str) -> Result<(), StorageError> {
         let _guard = self.publication.lock().map_err(db_error)?;
         let txn = self.db.begin_write().map_err(db_error)?;
@@ -80,6 +105,7 @@ impl StorageEngine {
         Ok(true)
     }
 }
+
 pub(crate) fn dereference_location_in_txn(
     txn: &redb::WriteTransaction,
     location: &meta::ObjectLocation,
@@ -150,7 +176,6 @@ impl StorageEngine {
             &dyn Fn(&str) -> Result<Option<meta::BucketMeta>, StorageError>,
         ) -> Result<bool, StorageError>,
     {
-        use std::collections::BTreeMap;
         let txn = self.db.begin_read().map_err(db_error)?;
         let buckets = txn.open_table(meta::BUCKETS).map_err(db_error)?;
         let lookup = |name: &str| -> Result<Option<meta::BucketMeta>, StorageError> {
@@ -163,53 +188,64 @@ impl StorageEngine {
         if lookup(bucket)?.is_none() {
             return Err(StorageError::NoSuchBucket);
         }
+        let limit = opts.max_keys.unwrap_or(1000).min(1000);
+        let mut page = crate::config::ListObjectsPage::default();
+        if limit == 0 {
+            return Ok(page);
+        }
+        let after = opts
+            .continuation_token
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .or_else(|| opts.start_after.as_deref().filter(|v| !v.is_empty()));
+        let delimiter = opts.delimiter.as_deref().filter(|v| !v.is_empty());
+        let start = if delimiter.is_none() {
+            after.map_or(opts.prefix.as_str(), |marker| {
+                marker.max(opts.prefix.as_str())
+            })
+        } else {
+            opts.prefix.as_str()
+        };
         let table = txn.open_table(meta::OBJECTS).map_err(db_error)?;
-        let mut entries = BTreeMap::new();
-        for row in table
-            .range((bucket, opts.prefix.as_str())..)
-            .map_err(db_error)?
-        {
+        let mut last_common_prefix: Option<String> = None;
+        let mut last = None;
+        let mut count = 0;
+        for row in table.range((bucket, start)..).map_err(db_error)? {
             let (key, value) = row.map_err(db_error)?;
             let (entry_bucket, name) = key.value();
             if entry_bucket != bucket || !name.starts_with(&opts.prefix) {
                 break;
             }
-            let object: ObjectMeta = meta::decode(value.value())?;
-            if !is_visible(&object, &lookup)? {
+            if after.is_some_and(|marker| name <= marker) {
                 continue;
             }
-            if let Some(delimiter) = opts.delimiter.as_deref().filter(|v| !v.is_empty()) {
+            let common_prefix = delimiter.and_then(|delimiter| {
                 let rest = &name[opts.prefix.len()..];
-                if let Some(pos) = rest.find(delimiter) {
-                    let prefix = format!("{}{}{}", opts.prefix, &rest[..pos], delimiter);
-                    entries.entry(prefix).or_insert(None);
-                    continue;
-                }
+                rest.find(delimiter)
+                    .map(|pos| format!("{}{}{}", opts.prefix, &rest[..pos], delimiter))
+            });
+            if common_prefix.as_deref().is_some_and(|prefix| {
+                after.is_some_and(|marker| prefix <= marker)
+                    || last_common_prefix.as_deref() == Some(prefix)
+            }) {
+                continue;
             }
-            entries.insert(name.to_owned(), Some(object));
-        }
-        let after = opts
-            .continuation_token
-            .as_ref()
-            .or(opts.start_after.as_ref());
-        let limit = opts.max_keys.unwrap_or(1000).min(1000);
-        let mut page = crate::config::ListObjectsPage::default();
-        let mut count = 0;
-        let mut last = None;
-        for (name, value) in entries {
-            if after.is_some_and(|marker| name <= *marker) {
+            let object: ObjectMeta = meta::decode(value.value())?;
+            if !is_visible(&object, &lookup)? {
                 continue;
             }
             if count == limit {
                 page.next_continuation_token = last;
                 break;
             }
-            last = Some(name.clone());
             count += 1;
-            if let Some(value) = value {
-                page.objects.push((name, value));
+            if let Some(prefix) = common_prefix {
+                last = Some(prefix.clone());
+                last_common_prefix = Some(prefix.clone());
+                page.common_prefixes.push(prefix);
             } else {
-                page.common_prefixes.push(name);
+                last = Some(name.to_owned());
+                page.objects.push((name.to_owned(), object));
             }
         }
         Ok(page)
@@ -396,5 +432,99 @@ impl StorageEngine {
             user_meta,
             precondition,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StorageConfig;
+
+    #[test]
+    fn list_buckets_bounded_respects_limit_and_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();
+        for name in ["charlie", "alpha", "bravo"] {
+            engine.create_bucket(name, false).unwrap();
+        }
+        let names = |items: Vec<(String, meta::BucketMeta)>| {
+            items.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(engine.list_buckets_bounded(3, |_| true).unwrap().unwrap()),
+            ["alpha", "bravo", "charlie"]
+        );
+        assert!(engine.list_buckets_bounded(2, |_| true).unwrap().is_none());
+        assert_eq!(
+            names(
+                engine
+                    .list_buckets_bounded(2, |name| name != "bravo")
+                    .unwrap()
+                    .unwrap()
+            ),
+            ["alpha", "charlie"]
+        );
+        assert!(engine.list_buckets_bounded(0, |_| true).unwrap().is_none());
+        assert!(
+            engine
+                .list_buckets_bounded(0, |_| false)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn filtered_listing_stops_at_page_boundary_and_hides_prefixes() {
+        use std::{collections::BTreeMap, io::Write};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = StorageEngine::open(StorageConfig::new(dir.path().to_path_buf())).unwrap();
+        engine.create_bucket("bucket", false).unwrap();
+        for (key, data) in [
+            ("p/a/hidden", &b"xx"[..]),
+            ("p/b/one", &b"x"[..]),
+            ("p/b/two", &b"x"[..]),
+            ("p/c/one", &b"x"[..]),
+            ("p/d/one", &b"x"[..]),
+        ] {
+            let mut writer = engine.begin_blob_write(Some(data.len() as u64)).unwrap();
+            writer.write_all(data).unwrap();
+            engine
+                .publish_blob(
+                    "bucket",
+                    key,
+                    writer.finish().unwrap(),
+                    "text/plain".into(),
+                    BTreeMap::new(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        let opts = crate::config::ListObjectsOptions {
+            prefix: "p/".into(),
+            delimiter: Some("/".into()),
+            max_keys: Some(1),
+            ..Default::default()
+        };
+        let mut visited = 0;
+        let page = engine
+            .list_objects_v2_filtered("bucket", &opts, |object, _| {
+                visited += 1;
+                Ok(object.size == 1)
+            })
+            .unwrap();
+        assert_eq!(page.common_prefixes, ["p/b/"]);
+        assert_eq!(page.next_continuation_token.as_deref(), Some("p/b/"));
+        assert_eq!(visited, 3);
+        let next = engine
+            .list_objects_v2(
+                "bucket",
+                &crate::config::ListObjectsOptions {
+                    continuation_token: page.next_continuation_token,
+                    ..opts
+                },
+            )
+            .unwrap();
+        assert_eq!(next.common_prefixes, ["p/c/"]);
     }
 }

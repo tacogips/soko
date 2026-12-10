@@ -474,7 +474,7 @@ async fn sendfile_mid_body_premature_eof_closes_tcp_connection() {
 }
 
 fn run_soko_cli(data_dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_soko"))
+    Command::new(env!("CARGO_BIN_EXE_soko-server"))
         .args(["--data-dir", data_dir.to_str().expect("utf8 path")])
         .args(args)
         .output()

@@ -10,7 +10,7 @@ name = "soko_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "soko"
+name = "soko-server"
 path = "src/main.rs"
 
 [lints]

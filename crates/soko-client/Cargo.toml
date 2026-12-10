@@ -10,8 +10,12 @@ name = "soko_client"
 path = "src/lib.rs"
 
 [[bin]]
-name = "soko-client"
-path = "src/main.rs"
+name = "soko"
+path = "src/bin/soko.rs"
+
+[[bin]]
+name = "soko-reader"
+path = "src/bin/soko_reader.rs"
 
 [lints]
 workspace = true

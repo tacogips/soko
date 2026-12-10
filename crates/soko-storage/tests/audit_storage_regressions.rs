@@ -558,7 +558,7 @@ fn filtered_prefix_listing_isolated_and_paginates_after_grouping() {
             Ok(object.size == 1)
         })
         .unwrap();
-    assert_eq!(seen, 4);
+    assert_eq!(seen, 3);
     assert_eq!(first.common_prefixes, vec!["p/b-group/"]);
     assert_eq!(first.next_continuation_token.as_deref(), Some("p/b-group/"));
     let second = engine

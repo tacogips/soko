@@ -557,7 +557,7 @@ async fn sftp_mount_over_s3_protocol() {
 fn cli_user_subcommands() {
     let dir = tempdir().expect("tempdir");
     let auth_db = dir.path().join("auth.db");
-    let bin = env!("CARGO_BIN_EXE_soko");
+    let bin = env!("CARGO_BIN_EXE_soko-server");
 
     let out = Command::new(bin)
         .args([

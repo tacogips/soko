@@ -13,7 +13,8 @@ use soko_server::{config::ServerConfig, server::start_server};
 use soko_storage::{StorageConfig, StorageEngine};
 
 fn client(endpoint: &str, args: &[&str], input: Option<&[u8]>, bad_key: bool) -> Output {
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_soko")).with_file_name("soko-client");
+    let binary =
+        std::path::Path::new(env!("CARGO_BIN_EXE_soko-server")).with_file_name("soko-client");
     let mut command = Command::new(binary);
     command
         .env(
@@ -230,7 +231,7 @@ async fn cli_live_lifecycle() {
     server.shutdown().await.expect("shutdown");
     drop(engine);
     for action in ["verify", "gc"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_soko"))
+        let output = Command::new(env!("CARGO_BIN_EXE_soko-server"))
             .args([
                 "--data-dir",
                 dir.path().to_str().expect("data path"),

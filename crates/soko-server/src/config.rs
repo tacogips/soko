@@ -13,6 +13,13 @@ use soko_adapters::{
 use soko_s3_core::types::{BucketName, BucketScope, Capabilities, KeyEntry};
 use soko_storage::{IoEngineMode, ReadHintPolicy, SyncMode};
 
+/// Default decoded GraphQL object payload limit (4 MiB).
+pub const DEFAULT_GRAPHQL_MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum decoded GraphQL object payload limit (16 MiB).
+pub const MAX_GRAPHQL_MAX_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum GraphQL HTTP request body limit (24 MiB).
+pub const MAX_GRAPHQL_HTTP_BODY_CAP_BYTES: usize = 24 * 1024 * 1024;
+
 /// Static storage adapter mount configured via TOML or CLI flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntryConfig {
@@ -131,6 +138,7 @@ pub struct ServerConfig {
     pub public_read: bool,
     pub allow_unsigned_payload: bool,
     pub sync_mode: SyncMode,
+    pub graphql_max_object_bytes: u64,
     pub inline_read_threshold: u64,
     pub cold_write_threshold: u64,
     pub packed_threshold: u64,
@@ -166,6 +174,7 @@ impl Default for ServerConfig {
             public_read: false,
             allow_unsigned_payload: false,
             sync_mode: SyncMode::Strict,
+            graphql_max_object_bytes: DEFAULT_GRAPHQL_MAX_OBJECT_BYTES,
             inline_read_threshold: 262_144,
             cold_write_threshold: 0,
             packed_threshold: 1_048_576,
@@ -202,6 +211,7 @@ struct FileConfig {
     public_read: Option<bool>,
     allow_unsigned_payload: Option<bool>,
     sync_mode: Option<String>,
+    graphql_max_object_bytes: Option<u64>,
     inline_read_threshold: Option<u64>,
     cold_write_threshold: Option<u64>,
     packed_threshold: Option<u64>,
@@ -274,6 +284,25 @@ pub fn parse_capabilities(names: &[String]) -> anyhow::Result<Capabilities> {
 }
 
 impl ServerConfig {
+    /// Returns the derived bounded GraphQL HTTP request body limit.
+    #[must_use]
+    pub fn graphql_max_http_body_bytes(&self) -> usize {
+        self.graphql_max_object_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(512 * 1024)
+            .clamp(1024 * 1024, MAX_GRAPHQL_HTTP_BODY_CAP_BYTES as u64) as usize
+    }
+
+    /// Returns the derived bounded GraphQL encoded response limit.
+    #[must_use]
+    pub fn graphql_max_response_bytes(&self) -> usize {
+        self.graphql_max_object_bytes
+            .saturating_mul(2)
+            .saturating_add(1024 * 1024)
+            .clamp(2 * 1024 * 1024, 33 * 1024 * 1024) as usize
+    }
+
     /// Parses a TOML configuration, without accessing the process environment.
     pub fn from_toml(input: &str) -> anyhow::Result<Self> {
         let file: FileConfig =
@@ -296,6 +325,9 @@ impl ServerConfig {
         }
         if let Some(value) = file.allow_unsigned_payload {
             config.allow_unsigned_payload = value;
+        }
+        if let Some(value) = file.graphql_max_object_bytes {
+            config.graphql_max_object_bytes = value;
         }
         if let Some(value) = file.inline_read_threshold {
             config.inline_read_threshold = value;
@@ -413,6 +445,11 @@ impl ServerConfig {
 
     /// Checks phase-specific values before opening storage or a listener.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=MAX_GRAPHQL_MAX_OBJECT_BYTES).contains(&self.graphql_max_object_bytes) {
+            anyhow::bail!(
+                "graphql_max_object_bytes must be between 1 and {MAX_GRAPHQL_MAX_OBJECT_BYTES}"
+            );
+        }
         if self.segment_max_bytes == 0 {
             anyhow::bail!("segment_max_bytes must be positive");
         }
@@ -542,6 +579,32 @@ fn parse_file_mount(mount: FileMount) -> anyhow::Result<MountEntryConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphql_limits_defaults_bounds_and_derived_budgets() {
+        let default = ServerConfig::default();
+        assert_eq!(default.graphql_max_object_bytes, 4_194_304);
+        assert_eq!(default.graphql_max_http_body_bytes(), 6_116_696);
+        assert_eq!(default.graphql_max_response_bytes(), 9_437_184);
+        for value in [1, 16_777_216] {
+            let config = ServerConfig::from_toml(&format!("graphql_max_object_bytes = {value}"))
+                .expect("parse");
+            assert_eq!(config.graphql_max_object_bytes, value);
+            assert!(config.validate().is_ok());
+            if value == 16_777_216 {
+                assert_eq!(config.graphql_max_http_body_bytes(), 22_893_912);
+                assert_eq!(config.graphql_max_response_bytes(), 34_603_008);
+            } else {
+                assert_eq!(config.graphql_max_http_body_bytes(), 1_048_576);
+                assert_eq!(config.graphql_max_response_bytes(), 2_097_152);
+            }
+        }
+        for value in [0, 16_777_217] {
+            let config = ServerConfig::from_toml(&format!("graphql_max_object_bytes = {value}"))
+                .expect("parse");
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn parses_key_scope_and_capabilities() {

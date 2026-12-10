@@ -745,7 +745,7 @@ fn cli_with_wire_response(
         socket.write_all(response.as_bytes()).unwrap();
         String::from_utf8(request).unwrap()
     });
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_soko-client"));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_soko"));
     cmd.env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
         .env_remove("SOKO_ACCESS_KEY_ID")
@@ -933,7 +933,7 @@ fn cli_lists_all_pages_for_default_bucket() {
         }
         requests
     });
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_soko"))
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
         .env_remove("SOKO_ACCESS_KEY_ID")
@@ -992,7 +992,7 @@ fn cli_put_stdin_accepts_socketpair() {
         let start = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4; while data.len() - start < 14 { let mut b=[0;4096]; let n=socket.read(&mut b).unwrap(); assert!(n>0); data.extend_from_slice(&b[..n]); }
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(); data[start..].to_vec()
     });
-    let fd: OwnedFd = reader.into(); let output = std::process::Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    let fd: OwnedFd = reader.into(); let output = std::process::Command::new(env!("CARGO_BIN_EXE_soko"))
         .env_remove("AWS_ACCESS_KEY_ID").env_remove("AWS_SECRET_ACCESS_KEY").env_remove("SOKO_ACCESS_KEY_ID").env_remove("SOKO_SECRET_ACCESS_KEY")
         .stdin(std::process::Stdio::from(fd)).args(["--endpoint", &format!("http://{address}"), "--max-retries", "0", "put", "-", "s3://bucket/key"]).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr)); assert_eq!(server.join().unwrap(), b"socket payload");

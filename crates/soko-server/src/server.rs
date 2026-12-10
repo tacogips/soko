@@ -15,14 +15,14 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use soko_adapters::{MountBackendConfig, MountRegistry, MountedBucket, build_adapter};
+use soko_adapters::MountRegistry;
 use soko_auth::AuthStore;
 use soko_s3_core::{
     auth::{AuthDecision, ResolvedRoute, authorize_server, resolve_route},
     sigv4::{VerifiedAuth, verify_request},
     types::{HttpRequestHead, KeyEntry, S3Error, S3Op, Timestamp},
 };
-use soko_storage::{BucketReadSnapshot, CompactOptions, StorageEngine, StorageError};
+use soko_storage::{BucketReadSnapshot, StorageEngine, StorageError};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, oneshot, watch},
@@ -35,6 +35,7 @@ use crate::{
     ops_adapter::AdapterCopyRequest,
     ops_object::ProvenanceAuth,
     response::{ResponseBody, error_response},
+    server_startup::{initialize_auth_and_mounts, spawn_compaction_timer},
 };
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -271,97 +272,6 @@ pub async fn start_server_with_state(
     })
 }
 
-fn initialize_auth_and_mounts(
-    config: &ServerConfig,
-) -> anyhow::Result<(Option<Arc<AuthStore>>, MountRegistry)> {
-    let auth_store = if let Some(path) = &config.auth_db {
-        let store = Arc::new(AuthStore::open(path)?);
-        if let Some((username, password)) = &config.admin_bootstrap {
-            store.bootstrap_admin_if_empty(username, password)?;
-        }
-        Some(store)
-    } else {
-        None
-    };
-
-    let mounts = MountRegistry::new();
-    for entry in &config.mounts {
-        let adapter = build_adapter(&entry.config)?;
-        mounts.upsert(MountedBucket {
-            bucket: entry.bucket.clone(),
-            public_read: entry.public_read,
-            config: entry.config.clone(),
-            adapter,
-        });
-    }
-    if let Some(store) = &auth_store {
-        for rec in store.list_mounts()? {
-            if !rec.enabled || mounts.contains(&rec.bucket) {
-                continue;
-            }
-            let backend_cfg: MountBackendConfig = serde_json::from_str(&rec.config_json)?;
-            let adapter = build_adapter(&backend_cfg)?;
-            mounts.upsert(MountedBucket {
-                bucket: rec.bucket,
-                public_read: rec.public_read,
-                config: backend_cfg,
-                adapter,
-            });
-        }
-    }
-    Ok((auth_store, mounts))
-}
-
-fn spawn_compaction_timer(
-    engine: Arc<StorageEngine>,
-    interval_secs: u64,
-    min_dead_ratio: f64,
-    mut shutdown: oneshot::Receiver<()>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Skip the immediate initial tick at startup.
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => break,
-                _ = interval.tick() => {
-                    let permit = tokio::select! {
-                        _ = &mut shutdown => break,
-                        acquired = engine
-                            .write_maintenance_pool()
-                            .acquire_batch(2, engine.fd_wait_timeout()) => match acquired {
-                                Ok(permit) => permit,
-                                Err(err) => {
-                                    tracing::warn!(?err, "background compaction skipped: permit unavailable");
-                                    continue;
-                                }
-                            },
-                    };
-                    let engine_clone = Arc::clone(&engine);
-                    let result = tokio::task::spawn_blocking(move || {
-                        engine_clone.run_compaction(
-                            &CompactOptions {
-                                min_dead_ratio,
-                                force: false,
-                                seal_active: false,
-                            },
-                            Some(permit),
-                        )
-                    })
-                    .await;
-                    match result {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => tracing::warn!(?err, "background compaction failed"),
-                        Err(err) => tracing::warn!(?err, "background compaction task failed"),
-                    }
-                }
-            }
-        }
-    })
-}
-
 pub(crate) fn s3_error(status: u16, code: &str) -> S3Error {
     S3Error {
         status,
@@ -539,6 +449,20 @@ async fn process_request(
         request.uri(),
         &mut head.headers,
     )?;
+    if request.method() == http::Method::POST
+        && request.uri().path() == "/graphql"
+        && request.uri().query().is_none()
+    {
+        let ctx = ServerContext {
+            config,
+            engine,
+            clock,
+            derivatives,
+            auth_store,
+            mounts,
+        };
+        return Ok(crate::graphql::handle_graphql(request, head, ctx, is_tls).await);
+    }
     let effective_allow_unsigned = is_tls || config.allow_unsigned_payload;
     let route = resolve_route(&head, &config.virtual_host_domains)?;
     let has_body = matches!(

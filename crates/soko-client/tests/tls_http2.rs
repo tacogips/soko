@@ -221,7 +221,7 @@ async fn cli_accepts_ca_flag_and_environment() {
     std::fs::write(&cert, pem).unwrap();
     let output = tokio::task::spawn_blocking(move || {
         for use_env in [false, true] {
-            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_soko-client"));
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_soko"));
             cmd.env_remove("SOKO_CA_CERT")
                 .args(["--endpoint", &endpoint, "--max-retries", "0"]);
             if use_env {
@@ -237,7 +237,7 @@ async fn cli_accepts_ca_flag_and_environment() {
                     .success()
             );
         }
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_soko-client"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_soko"))
             .args([
                 "--endpoint",
                 &endpoint,

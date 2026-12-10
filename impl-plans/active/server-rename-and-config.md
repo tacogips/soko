@@ -1,6 +1,6 @@
 # Server Binary Rename & GraphQL Config Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `server-rename-and-config`
 **Design Reference**: `design-docs/specs/design-graphql.md#2-http-endpoint-routing-and-bounds-soko-server`, `design-docs/specs/design-graphql.md#7-binary-split-rename-and-migration-plan`, `design-docs/specs/command.md#soko-server-server-cli`
 **Created**: 2026-12-10
@@ -115,11 +115,11 @@ Update ONLY `env!("CARGO_BIN_EXE_soko")` -> `env!("CARGO_BIN_EXE_soko-server")` 
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Server manifest | `crates/soko-server/Cargo.toml` | NOT_STARTED | `server_cli.rs` |
-| Server config | `crates/soko-server/src/config.rs` | NOT_STARTED | unit tests |
-| Server CLI | `crates/soko-server/src/cli.rs` | NOT_STARTED | `server_cli.rs`, `phase3_config_cli.rs` |
-| Mise task | `mise.toml` | NOT_STARTED | manual check |
-| Server test bin refs | `crates/soko-server/tests/*.rs` (9 files) | NOT_STARTED | `cargo check --all-targets` |
+| Server manifest | `crates/soko-server/Cargo.toml` | IMPLEMENTED | `server_cli.rs` |
+| Server config | `crates/soko-server/src/config.rs` | IMPLEMENTED | unit tests |
+| Server CLI | `crates/soko-server/src/cli.rs` | IMPLEMENTED | `server_cli.rs`, `phase3_config_cli.rs` |
+| Mise task | `mise.toml` | IMPLEMENTED | manual check |
+| Server test bin refs | `crates/soko-server/tests/*.rs` (9 files) | IMPLEMENTED | `cargo check --all-targets` |
 
 ## Dependencies
 
@@ -136,16 +136,16 @@ Run in foreground:
 4. `rg -n 'CARGO_BIN_EXE_soko\"' crates/soko-server/tests` (exit 1 — zero stale `CARGO_BIN_EXE_soko` references remain).
 
 Checklist:
-- [ ] `crates/soko-server` binary renamed to `soko-server` in `Cargo.toml`, `cli.rs`, and `mise.toml`
-- [ ] `graphql_max_object_bytes` config, CLI flag, derived byte helpers, and bounds validation implemented
-- [ ] All 9 `crates/soko-server/tests/*.rs` files updated to `CARGO_BIN_EXE_soko-server`
-- [ ] Verification commands pass and progress log updated
+- [x] `crates/soko-server` binary renamed to `soko-server` in `Cargo.toml`, `cli.rs`, and `mise.toml`
+- [x] `graphql_max_object_bytes` config, CLI flag, derived byte helpers, and bounds validation implemented
+- [x] All 9 `crates/soko-server/tests/*.rs` files updated to `CARGO_BIN_EXE_soko-server`
+- [x] Verification commands pass and progress log updated
 
 ## Progress Log
 
 ### Session: 2026-12-10
 **Tasks Completed**: Plan authored.
-**Tasks In Progress**: Awaiting Wave 1 execution.
+**Tasks In Progress**: Wave 1 implementation and verification.
 **Blockers**: None.
 
 ## Related Plans
@@ -153,3 +153,9 @@ Checklist:
 - **Parallel (Wave 1)**: `impl-plans/active/graphql-core-parser.md`
 - **Next (Wave 2)**: `impl-plans/active/graphql-server-endpoint.md`, `impl-plans/active/graphql-client-sdk-cli.md`
 - **Final (Wave 3)**: `impl-plans/active/graphql-e2e-and-migration.md`
+
+### Session: 2026-12-10 (implementation)
+**Tasks Completed**: Server binary rename, GraphQL configuration and CLI bounds, and server test reference updates. The all-targets Cargo check passed.
+**Tasks In Progress**: Formal review and finalization follow in later workflow steps.
+**Verification**: All-targets check passed; 4 configuration tests and 13 CLI tests passed; stale server binary references absent. Evidence is under `tmp/graphql-rw-and-cli-split-20261210-1/server-rename-and-config/`.
+**Blockers**: None identified.

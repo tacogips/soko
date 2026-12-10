@@ -1,56 +1,60 @@
-//! Command-line interface for the async client.
+//! Shared client CLI implementation.
+use super::graphql;
+
 use crate::{
     client::SokoClientBuilder, download::DownloadOptions, transport::ClientError,
     upload::UploadOptions,
 };
-use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use soko_s3_core::{
     range::{RangeHeaderParse, RangeSpec, parse_range_header},
     types::{AddressingMode, BucketName, Credentials, EndpointConfig, ObjectKey},
 };
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "soko-client")]
-struct Args {
+#[command(name = "soko")]
+pub(super) struct Args {
     #[arg(long, global = true, env = "SOKO_ENDPOINT")]
-    endpoint: Option<String>,
+    pub(super) endpoint: Option<String>,
     #[arg(long, global = true, env = "SOKO_CA_CERT")]
-    ca_cert: Option<PathBuf>,
+    pub(super) ca_cert: Option<PathBuf>,
     #[arg(long, global = true)]
-    bucket: Option<String>,
+    pub(super) bucket: Option<String>,
     #[arg(long, global = true, env = "AWS_REGION", default_value = "us-east-1")]
-    region: String,
+    pub(super) region: String,
     #[arg(long, global = true, default_value = "path", value_parser = ["path", "vhost"])]
-    addressing: String,
+    pub(super) addressing: String,
     #[arg(long, global = true)]
-    range: Option<String>,
+    pub(super) range: Option<String>,
     #[arg(long, global = true, default_value_t = 8, value_parser = clap::value_parser!(usize))]
-    concurrency: usize,
+    pub(super) concurrency: usize,
     #[arg(long, global = true, default_value_t = 4_194_304)]
-    chunk_size: u64,
+    pub(super) chunk_size: u64,
     #[arg(long, global = true, default_value_t = 8_388_608)]
-    parallel_threshold: u64,
+    pub(super) parallel_threshold: u64,
     #[arg(long, global = true, default_value_t = 3)]
-    max_retries: u32,
+    pub(super) max_retries: u32,
     #[arg(long, global = true)]
-    if_none_match: Option<String>,
+    pub(super) if_none_match: Option<String>,
     #[arg(long, global = true)]
-    fail_on_304: bool,
+    pub(super) fail_on_304: bool,
     #[arg(long, global = true)]
-    cache_dir: Option<PathBuf>,
+    pub(super) cache_dir: Option<PathBuf>,
     #[arg(long, global = true)]
-    json: bool,
+    pub(super) json: bool,
+    #[arg(skip)]
+    pub(super) reader: bool,
     #[command(subcommand)]
-    command: Command,
+    pub(super) command: Command,
 }
 #[derive(Subcommand)]
-enum Command {
+pub(super) enum Command {
+    #[command(alias = "graphql")]
+    Gql {
+        #[command(subcommand)]
+        command: graphql::GqlRwCommand,
+    },
     Get {
         uri: String,
         dest: Option<PathBuf>,
@@ -95,7 +99,7 @@ enum Command {
     },
 }
 
-fn parse_object(
+pub(super) fn parse_object(
     uri: &str,
     default_bucket: Option<&str>,
 ) -> Result<(BucketName, ObjectKey), String> {
@@ -132,7 +136,7 @@ fn parse_range(value: Option<&str>) -> Result<Option<RangeSpec>, String> {
         })
         .transpose()
 }
-fn status_code(error: &ClientError, fail_on_304: bool) -> u8 {
+pub(super) fn status_code(error: &ClientError, fail_on_304: bool) -> u8 {
     match error {
         ClientError::NotModified304 => {
             if fail_on_304 {
@@ -149,41 +153,21 @@ fn status_code(error: &ClientError, fail_on_304: bool) -> u8 {
             304 => 0,
             _ => 1,
         },
+        ClientError::GraphQl { errors, .. } => {
+            match errors.first().and_then(crate::GraphQlError::code) {
+                Some("FORBIDDEN" | "UNAUTHENTICATED") => 3,
+                Some("NOT_FOUND") => 4,
+                Some("RANGE_NOT_SATISFIABLE" | "PRECONDITION_FAILED") => 5,
+                Some("BAD_USER_INPUT" | "SYNTAX_ERROR" | "VALIDATION_ERROR") => 2,
+                _ => 1,
+            }
+        }
         ClientError::InvalidUri(_) | ClientError::InvalidInput(_) => 2,
         _ => 1,
     }
 }
 
-/// Parse arguments, perform one command, and return its process exit code.
-pub async fn run_cli<I, T>(args: I) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    let args = match Args::try_parse_from(args) {
-        Ok(args) => args,
-        Err(error) => {
-            let code = error.exit_code();
-            let _ = error.print();
-            return ExitCode::from(if code == 0 { 0 } else { 2 });
-        }
-    };
-    match execute(&args).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::Invalid(message)) => {
-            eprintln!("{message}");
-            ExitCode::from(2)
-        }
-        Err(CliError::Client(error)) => {
-            let code = status_code(&error, args.fail_on_304);
-            if code != 0 {
-                eprintln!("{error}");
-            }
-            ExitCode::from(code)
-        }
-    }
-}
-enum CliError {
+pub(super) enum CliError {
     Invalid(String),
     Client(ClientError),
 }
@@ -197,7 +181,7 @@ impl From<std::io::Error> for CliError {
         Self::Client(ClientError::Io(error))
     }
 }
-async fn execute(args: &Args) -> Result<(), CliError> {
+pub(super) async fn execute(args: &Args) -> Result<(), CliError> {
     let range = parse_range(args.range.as_deref()).map_err(CliError::Invalid)?;
     if !(1..=64).contains(&args.concurrency) {
         return Err(CliError::Invalid("concurrency must be in 1..=64".into()));
@@ -257,6 +241,9 @@ async fn execute(args: &Args) -> Result<(), CliError> {
     let mut builder = SokoClientBuilder::new(config)
         .concurrency(args.concurrency)
         .max_retries(args.max_retries);
+    if args.reader {
+        builder = builder.read_and_list();
+    }
     if let Some(path) = &args.ca_cert {
         builder = builder
             .ca_cert_path(path)
@@ -286,12 +273,23 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             CliError::Client(error)
         }
     })?;
+    let reader_client = crate::ReadOnlyClient::new(client.clone());
     let cache = args
         .cache_dir
         .as_ref()
-        .map(|dir| crate::cache::CachedClient::new(client.clone(), dir.clone(), auth_scope));
+        .map(|dir| reader_client.cached_client(dir.clone(), auth_scope));
     let object = |uri: &str| parse_object(uri, args.bucket.as_deref()).map_err(CliError::Invalid);
     match &args.command {
+        Command::Gql { command } => {
+            graphql::execute(
+                &reader_client,
+                &client,
+                command,
+                args.bucket.as_deref(),
+                args.json,
+            )
+            .await?
+        }
         Command::Get { uri, dest } => {
             let (bucket, key) = object(uri)?;
             let dest = match dest {
@@ -301,7 +299,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             if let Some(cache) = &cache
                 && args.if_none_match.is_none()
             {
-                let selected = cache_range(&client, &bucket, &key, range).await?;
+                let selected = cache_range(&reader_client, &bucket, &key, range).await?;
                 let data = cache.get_object(&bucket, &key, selected).await?;
                 atomic_write(&dest, &data)?;
                 return Ok(());
@@ -316,7 +314,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                 max_retries: args.max_retries,
             };
             if matches!(
-                client
+                reader_client
                     .download_file(&bucket, &key, Path::new(&dest), &opts)
                     .await?,
                 crate::download::DownloadOutcome::NotModified
@@ -331,7 +329,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             if let Some(cache) = &cache
                 && args.if_none_match.is_none()
             {
-                let selected = cache_range(&client, &bucket, &key, range).await?;
+                let selected = cache_range(&reader_client, &bucket, &key, range).await?;
                 let data = cache.get_object(&bucket, &key, selected).await?;
                 std::io::stdout().write_all(&data)?;
                 return Ok(());
@@ -343,16 +341,8 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             if let Some(value) = &args.if_none_match {
                 headers.push(("if-none-match".into(), value.clone()));
             }
-            let mut response = client
-                .request(
-                    soko_s3_core::types::S3Op::GetObject,
-                    http::Method::GET,
-                    Some(&bucket),
-                    Some(&key),
-                    "",
-                    headers,
-                    Bytes::new(),
-                )
+            let mut response = reader_client
+                .request_read(soko_s3_core::types::S3Op::GetObject, &bucket, &key, headers)
                 .await?;
             let mut interval_start = 0_u64;
             let mut expected_length = None;
@@ -487,15 +477,12 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             if let Some(value) = &args.if_none_match {
                 headers.push(("if-none-match".into(), value.clone()));
             }
-            let response = client
-                .request(
+            let response = reader_client
+                .request_read(
                     soko_s3_core::types::S3Op::HeadObject,
-                    http::Method::HEAD,
-                    Some(&bucket),
-                    Some(&key),
-                    "",
+                    &bucket,
+                    &key,
                     headers,
-                    Bytes::new(),
                 )
                 .await?;
             let get = |name: &str| {
@@ -566,7 +553,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                 };
                 let mut contents = Vec::new();
                 loop {
-                    let page = client.list_objects_v2_page(&bucket, &input).await?;
+                    let page = reader_client.list_objects_v2_page(&bucket, &input).await?;
                     contents.extend(page.contents);
                     if !page.is_truncated {
                         break;
@@ -592,7 +579,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                     }
                 }
             } else {
-                let bytes = client.list_buckets().await?;
+                let bytes = reader_client.list_buckets().await?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|e| ClientError::Transport(e.to_string()))?;
                 let buckets =
@@ -623,7 +610,12 @@ async fn execute(args: &Args) -> Result<(), CliError> {
             let method = method
                 .parse()
                 .map_err(|_| CliError::Invalid("invalid method".into()))?;
-            println!("{}", client.presign_url(method, &bucket, &key, *expires)?);
+            let url = match method {
+                http::Method::GET => reader_client.presign_get(&bucket, &key, *expires)?,
+                http::Method::HEAD => reader_client.presign_head(&bucket, &key, *expires)?,
+                _ => client.presign_url(method, &bucket, &key, *expires)?,
+            };
+            println!("{url}");
         }
         Command::BenchRead {
             uri,
@@ -646,7 +638,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
                 concurrency: args.concurrency,
                 tail_bytes: *tail_bytes,
             };
-            let report = crate::bench::run_bench_read(&client, &bucket, &key, &cfg).await?;
+            let report = reader_client.run_bench_read(&bucket, &key, &cfg).await?;
             if args.json {
                 let json =
                     serde_json::to_string(&report).map_err(|e| CliError::Invalid(e.to_string()))?;
@@ -660,7 +652,7 @@ async fn execute(args: &Args) -> Result<(), CliError> {
 }
 
 async fn cache_range(
-    client: &crate::SokoClient,
+    client: &crate::ReadOnlyClient,
     bucket: &BucketName,
     key: &ObjectKey,
     range: Option<RangeSpec>,

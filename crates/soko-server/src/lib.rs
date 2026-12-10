@@ -4,6 +4,7 @@ mod admin_api;
 mod admin_api_admin;
 mod admin_server;
 pub mod config;
+mod graphql;
 mod ops_adapter;
 mod ops_bucket;
 mod ops_multipart;
@@ -13,6 +14,7 @@ mod ops_object_write;
 pub mod payload;
 pub mod response;
 pub mod server;
+mod server_startup;
 
 pub mod cli;
 

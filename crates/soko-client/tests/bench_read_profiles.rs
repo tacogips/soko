@@ -8,7 +8,7 @@ use std::{
 };
 
 fn run_cli_no_server(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    Command::new(env!("CARGO_BIN_EXE_soko"))
         .env_remove("SOKO_ENDPOINT")
         .env_remove("AWS_ENDPOINT_URL")
         .env_remove("SOKO_ACCESS_KEY_ID")
@@ -103,7 +103,7 @@ fn run_with_object_server(
         requests
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_soko-client"))
+    let output = Command::new(env!("CARGO_BIN_EXE_soko"))
         .env_remove("SOKO_ACCESS_KEY_ID")
         .env_remove("SOKO_SECRET_ACCESS_KEY")
         .env_remove("AWS_ACCESS_KEY_ID")

@@ -1,6 +1,6 @@
 # GraphQL Core Parser & Read-Only Guard Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `graphql-core-parser`
 **Design Reference**: `design-docs/specs/design-graphql.md#5-shared-sans-io-graphql-parser--read-only-guard-soko-s3-coregraphql`
 **Created**: 2026-12-10
@@ -251,11 +251,11 @@ Dedicated integration test suite covering lexer, parser, complexity limits, stru
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Public facade | `crates/soko-s3-core/src/graphql/mod.rs` | NOT_STARTED | `graphql_parser.rs` |
-| Lexer | `crates/soko-s3-core/src/graphql/lexer.rs` | NOT_STARTED | `graphql_parser.rs` |
-| AST & Parser | `crates/soko-s3-core/src/graphql/parser.rs` | NOT_STARTED | `graphql_parser.rs` |
-| Validator & Guards | `crates/soko-s3-core/src/graphql/validate.rs` | NOT_STARTED | `graphql_parser.rs` |
-| Crate export | `crates/soko-s3-core/src/lib.rs` | NOT_STARTED | `graphql_parser.rs` |
+| Public facade | `crates/soko-s3-core/src/graphql/mod.rs` | IMPLEMENTED | `graphql_parser.rs` |
+| Lexer | `crates/soko-s3-core/src/graphql/lexer.rs` | IMPLEMENTED | `graphql_parser.rs` |
+| AST & Parser | `crates/soko-s3-core/src/graphql/parser.rs` | IMPLEMENTED | `graphql_parser.rs` |
+| Validator & Guards | `crates/soko-s3-core/src/graphql/validate.rs` | IMPLEMENTED | `graphql_parser.rs` |
+| Crate export | `crates/soko-s3-core/src/lib.rs` | IMPLEMENTED | `graphql_parser.rs` |
 
 ## Dependencies
 
@@ -272,16 +272,22 @@ Run in foreground:
 4. `wc -l crates/soko-s3-core/src/graphql/*.rs crates/soko-s3-core/tests/graphql_parser.rs` (every file `< 1000` lines).
 
 Checklist:
-- [ ] All modules under `crates/soko-s3-core/src/graphql/` implemented with `#![forbid(unsafe_code)]` and zero new dependencies
-- [ ] All unit/integration tests in `crates/soko-s3-core/tests/graphql_parser.rs` passing
-- [ ] `cargo check`, `cargo test`, and `cargo clippy -- -D warnings` pass with `--locked`
-- [ ] Progress log updated
+- [x] All modules under `crates/soko-s3-core/src/graphql/` implemented with `#![forbid(unsafe_code)]` and zero new dependencies
+- [x] All unit/integration tests in `crates/soko-s3-core/tests/graphql_parser.rs` passing
+- [x] `cargo check`, `cargo test`, and `cargo clippy -- -D warnings` pass with `--locked`
+- [x] Progress log updated
 
 ## Progress Log
 
 ### Session: 2026-12-10
 **Tasks Completed**: Plan authored.
 **Tasks In Progress**: Awaiting Wave 1 execution.
+**Blockers**: None.
+
+### Session: 2026-12-10 — implementation
+**Tasks Completed**: Shared GraphQL lexer, parser, structural validation, operation guards, UInt64 and object-key validation, and integration tests.
+**Verification**: Assigned locked check, integration test (7 passed), clippy, and file-size checks passed; complete logs are in `tmp/graphql-rw-and-cli-split-20261210-1/graphql-core-parser/`.
+**Tasks In Progress**: Formal review and downstream integration remain assigned to later workflow steps.
 **Blockers**: None.
 
 ## Related Plans

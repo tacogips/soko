@@ -153,6 +153,11 @@ impl Service<http::Uri> for HttpOrHttpsConnector {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error("GraphQL error (status {status}): {}", errors.first().map(|e| e.message.as_str()).unwrap_or("unknown"))]
+    GraphQl {
+        status: u16,
+        errors: Vec<crate::graphql::GraphQlError>,
+    },
     #[error("{0}")]
     Core(#[from] CoreError),
     #[error("S3 error {0:?}")]
