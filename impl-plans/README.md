@@ -39,14 +39,11 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
-| [phase3-foundation.md](./active/phase3-foundation.md) | Ready | `design-docs/specs/architecture.md`, `design-docs/specs/design-storage-engine.md`, `design-docs/specs/command.md` | 2026-12-03 |
-| [phase3-storage-tail-cache.md](./active/phase3-storage-tail-cache.md) | Ready | `design-docs/specs/design-storage-engine.md#1-opt-in-bounded-l1-tailfooter-slice-cache-tail_cachers` | 2026-12-03 |
-| [phase3-storage-read-backend.md](./active/phase3-storage-read-backend.md) | Ready | `design-docs/specs/design-storage-engine.md#3-readbackend-abstraction--feature-runtime-gated-linux-io_uring-read_backendrs` | 2026-12-03 |
-| [phase3-server-config.md](./active/phase3-server-config.md) | Ready | `design-docs/specs/command.md#soko-serve-flags-and-options`, `design-docs/specs/design-storage-engine.md` | 2026-12-03 |
-| [phase3-client-bench.md](./active/phase3-client-bench.md) | Ready | `design-docs/specs/command.md#soko-client-bench-read-profiles--output-schema`, `design-docs/specs/notes.md` | 2026-12-03 |
-| [phase3-storage-engine-wiring.md](./active/phase3-storage-engine-wiring.md) | Ready | `design-docs/specs/design-storage-engine.md#phase-3-extreme-nvme-read-scaling` | 2026-12-03 |
-| [phase3-server-read-wiring.md](./active/phase3-server-read-wiring.md) | Ready | `design-docs/specs/design-storage-engine.md`, `design-docs/specs/architecture.md` | 2026-12-03 |
-| [phase3-e2e-verification.md](./active/phase3-e2e-verification.md) | Ready | `design-docs/specs/architecture.md`, `design-docs/specs/design-storage-engine.md`, `design-docs/specs/command.md` | 2026-12-03 |
+| [graphql-core-parser.md](./active/graphql-core-parser.md) | Ready | `design-docs/specs/design-graphql.md#5-shared-sans-io-graphql-parser--read-only-guard-soko-s3-coregraphql` | 2026-12-10 |
+| [server-rename-and-config.md](./active/server-rename-and-config.md) | Ready | `design-docs/specs/design-graphql.md#2-http-endpoint-routing-and-bounds-soko-server`, `design-docs/specs/command.md` | 2026-12-10 |
+| [graphql-server-endpoint.md](./active/graphql-server-endpoint.md) | Ready | `design-docs/specs/design-graphql.md#2-http-endpoint-routing-and-bounds-soko-server`, `#3`, `#4` | 2026-12-10 |
+| [graphql-client-sdk-cli.md](./active/graphql-client-sdk-cli.md) | Ready | `design-docs/specs/design-graphql.md#6-client-sdk-graphql-apis-cratessoko-client`, `design-docs/specs/command.md` | 2026-12-10 |
+| [graphql-e2e-and-migration.md](./active/graphql-e2e-and-migration.md) | Ready | `design-docs/specs/design-graphql.md#7-binary-split-rename-and-migration-plan`, `#8-verification-strategy` | 2026-12-10 |
 
 ## Completed Plans
 

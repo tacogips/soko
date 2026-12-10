@@ -1,29 +1,33 @@
 # Command Design
 
-This document defines the CLI command interfaces for both binaries in this repository:
-- `soko`: self-hosted, read-optimized S3-compatible object storage server and maintenance CLI.
-- `soko-client`: read-optimized S3-compatible client CLI built on `soko-s3-core` and `soko-client`.
+This document defines the CLI command interfaces for the binaries in this repository:
+- `soko-server`: self-hosted, read-optimized S3-compatible and GraphQL object storage server and maintenance CLI (`crates/soko-server`).
+- `soko-reader`: strictly read-only S3 + GraphQL client CLI (`crates/soko-client`), built for containers where writes must not be permitted.
+- `soko`: full read+write S3 + GraphQL client CLI (`crates/soko-client`), replacing the legacy `soko-client` binary name.
+
+For GraphQL endpoint, schema, authentication, and read-only validation details, see [design-graphql.md](./design-graphql.md).
 
 ---
 
-## `soko` (Server CLI)
+## `soko-server` (Server CLI)
 
 ### Subcommands
 
 | Command | Description |
 |---------|-------------|
-| `soko serve` | Start the S3-compatible HTTP server |
-| `soko bucket create <name>` | Create a bucket against the data directory (validates `BucketName` before opening storage; exits `2` on invalid name) |
-| `soko bucket list` | List buckets in `metadata.db` |
-| `soko bucket delete <name>` | Delete an empty bucket (validates `BucketName` before opening storage; exits `2` on invalid name) |
-| `soko key generate [--caps <list>] [--buckets <list>]` | Generate a new access key / secret key pair with coarse capabilities (`read,write,delete,list,admin`) and optional bucket allowlist (either `"*"` alone or comma-separated valid bucket names; mixing `"*"` with other names exits `2`), printing a `[[keys]]` TOML snippet |
-| `soko compact [--min-dead-ratio <ratio>] [--force]` | Run offline packed-segment compaction against `--data-dir` (`--min-dead-ratio` defaults to `0.5`, valid `(0.0, 1.0]`; `--force` compacts any segment with dead bytes > 0) |
-| `soko gc` | Reclaim unreferenced blobs, retired segments, orphan blobs outside `tmp/`, and expired multipart parts |
-| `soko verify` | Non-mutating offline verification of `metadata.db` against on-disk objects and packed segments (uses `redb::ReadOnlyDatabase`'s writer-excluding shared lock without a separate exclusive lock, startup recovery, tail truncation, or in-place DB repair; exits `1` on writer lock conflict, exits `1` with an explicit repair-required diagnostic if `metadata.db` is unclean (`RepairAborted`), and when readable fails on missing, short, or trailing-byte segments and invalid packed headers/CRC32C while preserving all on-disk files untouched) |
+| `soko-server serve` | Start the S3-compatible and GraphQL (`POST /graphql`) HTTP server |
+| `soko-server bucket create <name>` | Create a bucket against the data directory (validates `BucketName` before opening storage; exits `2` on invalid name) |
+| `soko-server bucket list` | List buckets in `metadata.db` |
+| `soko-server bucket delete <name>` | Delete an empty bucket (validates `BucketName` before opening storage; exits `2` on invalid name) |
+| `soko-server key generate [--caps <list>] [--buckets <list>]` | Generate a new access key / secret key pair with coarse capabilities (`read,write,delete,list,admin`) and optional bucket allowlist (either `"*"` alone or comma-separated valid bucket names; mixing `"*"` with other names exits `2`), printing a `[[keys]]` TOML snippet |
+| `soko-server user <create\|list\|passwd\|delete>` | Manage SQLite Web GUI / admin user accounts in `--auth-db` (see [design-gui-auth-adapters.md](./design-gui-auth-adapters.md)) |
+| `soko-server compact [--min-dead-ratio <ratio>] [--force]` | Run offline packed-segment compaction against `--data-dir` (`--min-dead-ratio` defaults to `0.5`, valid `(0.0, 1.0]`; `--force` compacts any segment with dead bytes > 0) |
+| `soko-server gc` | Reclaim unreferenced blobs, retired segments, orphan blobs outside `tmp/`, and expired multipart parts |
+| `soko-server verify` | Non-mutating offline verification of `metadata.db` against on-disk objects and packed segments (uses `redb::ReadOnlyDatabase`'s writer-excluding shared lock without a separate exclusive lock, startup recovery, tail truncation, or in-place DB repair; exits `1` on writer lock conflict, exits `1` with an explicit repair-required diagnostic if `metadata.db` is unclean (`RepairAborted`), and when readable fails on missing, short, or trailing-byte segments and invalid packed headers/CRC32C while preserving all on-disk files untouched) |
 
-Note: `soko bucket ...`, `soko compact`, and `soko gc` open `metadata.db` with `redb`'s exclusive database lock, and `soko verify` opens `metadata.db` with `redb::ReadOnlyDatabase`'s writer-excluding shared lock; all four report a clear lock error (exit code `1`) if a writer such as `soko serve` is running against the same `--data-dir`.
+Note: `soko-server bucket ...`, `soko-server compact`, and `soko-server gc` open `metadata.db` with `redb`'s exclusive database lock, and `soko-server verify` opens `metadata.db` with `redb::ReadOnlyDatabase`'s writer-excluding shared lock; all four report a clear lock error (exit code `1`) if a writer such as `soko-server serve` is running against the same `--data-dir`.
 
-### `soko serve` Flags and Options
+### `soko-server serve` Flags and Options
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
@@ -56,6 +60,7 @@ Note: `soko bucket ...`, `soko compact`, and `soko gc` open `metadata.db` with `
 | `--derivatives-prefix <prefix>` | `String` | `_soko_derived/` | Reserved key prefix in source bucket used when `--derivatives-bucket` is unset (must be non-empty; inherits exact source bucket read permissions and preserves any pre-existing ordinary objects at colliding keys) |
 | `--thumbnail-sizes <csv>` | `String` | `256,512,1024` | Comma-separated max-dimension pixel sizes (`1..=4096`, up to 8 sizes) for WebP image thumbnails |
 | `--qpdf-bin <path>` | `PathBuf` | `qpdf` | Path to `qpdf` executable for optional PDF linearization (gracefully skips with warning if absent) |
+| `--graphql-max-object-bytes <bytes>` | `u64` | `4194304` (4 MiB) | Maximum inline object byte payload allowed on `POST /graphql` `object` reads and `putObject` writes (valid `1..=16777216`, exits `2` outside bounds) |
 | `--log-level <level>` | `str` | `info` | Initializes `tracing-subscriber` log filter (`error`, `warn`, `info`, `debug`, `trace`; `RUST_LOG` overrides if explicitly set when `--log-level` is omitted; `--log-level` overrides `RUST_LOG` per CLI > env precedence) |
 
 ### Server TOML Configuration (`--config`) & Key Loading
@@ -76,6 +81,7 @@ tail_cache_bytes = 0
 tail_cache_max_slice = 262144
 read_hint = "auto"
 io_engine = "auto"
+graphql_max_object_bytes = 4194304
 # tls_cert = "/path/to/cert.pem"
 # tls_key = "/path/to/key.pem"
 virtual_host_domains = ["s3.local"]
@@ -100,30 +106,65 @@ buckets = ["photos", "parquet"]
 ```
 
 - **Environment bootstrap key**: When `SOKO_ACCESS_KEY_ID` + `SOKO_SECRET_ACCESS_KEY` (falling back to `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`) are set, that key is registered with full capabilities (`read,write,delete,list,admin`) and `BucketScope::All`.
-- **Fail-closed default**: Starting `soko serve` with zero configured keys denies all non-public operations with `403 AccessDenied` (and permits only `GET`/`HEAD`/`HeadBucket` if `--public-read` is enabled).
+- **Fail-closed default**: Starting `soko-server serve` with zero configured keys denies all non-public operations (both S3 and `/graphql`) with `403 AccessDenied` / GraphQL `FORBIDDEN` (and permits only `GET`/`HEAD`/`HeadBucket` and public-bucket GraphQL `bucket`/`headObject`/`object` reads if `--public-read` is enabled).
 
 ---
 
-## `soko-client` (Client CLI)
+## `soko-reader` (Read-Only Client CLI)
 
-### Subcommands
+`soko-reader` is a dedicated strictly read-only client binary built for restricted containers and read-only workloads. Write subcommands (`put`, `rm`, `mb`, `rb`, `gql create-bucket`, `gql delete-bucket`, `gql put`, `gql delete`, `gql mutate`) and write presign methods (`PUT`, `DELETE`) are **not present in its CLI grammar** (exiting `2` at parse time). Internally, `soko-reader` always configures read+list-only SDK capabilities (`ReadOnlyClient`) and parses raw GraphQL documents with `soko-s3-core::graphql::validate_read_only_document`, rejecting any document containing a `mutation` or `subscription` operation with exit code `2` before sending any network request.
+
+### S3 Read Subcommands
 
 | Command | Description |
 |---------|-------------|
-| `soko-client get <s3-uri> [dest]` | Download an object via atomic staging file (auto-selects streaming or parallel ranged download). If `[dest]` is omitted, writes to the basename of `<key>` in the current directory (rejecting path traversal). Existing `[dest]` is untouched on `304` or error. |
-| `soko-client cat <s3-uri>` | Stream an object (or `--range`) directly to `stdout`. When `--range` is supplied, validates `206 Partial Content` and `Content-Range` before emitting bytes (never silently dumping a `200` full object). All progress, warnings, and errors are written strictly to `stderr`. If a stream or `stdout` write fails mid-transfer after emitting bytes, exits non-zero (`1`) and logs the object key and exact failed object byte interval on `stderr`. |
-| `soko-client head <s3-uri>` | Print object metadata (`Content-Length`, `ETag`, `Content-Type`, `Last-Modified`) |
-| `soko-client put <src> <s3-uri>` | Upload a file or stdin (`-`). Known-size files auto-select single PUT (`<= multipart_threshold`, default `8 MiB`) or multipart upload scaling `part_size = max(configured_part_size, 5 MiB, ceil(file_size / 10_000))`. Unknown-length stdin (`-`) validates options upfront (`stream_part_size = max(configured_part_size, 5 MiB) <= 5 GiB`, `concurrency >= 1`, and `multipart_threshold <= stream_part_size`, exiting `2` if invalid before reading) and uses fixed `stream_part_size` (default `8 MiB`): issues single PUT if EOF occurs at `<= multipart_threshold` (`8 MiB` default single-PUT threshold, buffering at most `multipart_threshold + 1` bytes), otherwise streams multipart parts `1..=10_000` with peak RAM bounded to `concurrency * stream_part_size + 1` bytes and a deterministic default multipart stream ceiling of `83,886,080,000` bytes (`78.125 GiB` = `10_000 * 8 MiB`); after full part `10_000`, probes for 1 additional byte and completes only on exact EOF, otherwise aborts the multipart upload without issuing part `10_001` and exits `1` (never silently truncating); mid-stream read errors also abort and exit `1`. |
-| `soko-client rm <s3-uri>` | Delete an object |
-| `soko-client ls [s3-uri]` | List buckets (when neither `[s3-uri]` nor `--bucket` is given) or paginate across all `ListObjectsV2` pages by bucket/prefix (using `--bucket <name>` when `[s3-uri]` is omitted or bare) |
-| `soko-client mb <bucket>` | Create a bucket |
-| `soko-client rb <bucket>` | Remove an empty bucket |
-| `soko-client presign <s3-uri> [--method <GET\|PUT\|HEAD\|DELETE>] [--expires <sec>]` | Generate a SigV4 presigned URL signing `X-Amz-Date` and `X-Amz-Expires` (defaults: `--method GET`, `--expires 3600`; valid `--expires` range `1..=604800` seconds, exiting with code `2` outside bounds) |
-| `soko-client bench-read <s3-uri> [--iterations <n>] [--profile <sequential\|range\|tail>] [--tail-bytes <n>]` | Benchmark read workloads reporting throughput (MB/s), ops/s, and p50/p95/p99 latency in text or `--json` format (supports `--range`, `--concurrency`, `--chunk-size`, `--json`) |
+| `soko-reader get <s3-uri> [dest]` | Download an object via atomic staging file (auto-selects streaming or parallel ranged download). If `[dest]` is omitted, writes to the basename of `<key>` in the current directory (rejecting path traversal). Existing `[dest]` is untouched on `304` or error. |
+| `soko-reader cat <s3-uri>` | Stream an object (or `--range`) directly to `stdout`. When `--range` is supplied, validates `206 Partial Content` and `Content-Range` before emitting bytes (never silently dumping a `200` full object). All progress, warnings, and errors are written strictly to `stderr`. If a stream or `stdout` write fails mid-transfer after emitting bytes, exits non-zero (`1`) and logs the object key and exact failed object byte interval on `stderr`. |
+| `soko-reader head <s3-uri>` | Print object metadata (`Content-Length`, `ETag`, `Content-Type`, `Last-Modified`) |
+| `soko-reader ls [s3-uri]` | List buckets (when neither `[s3-uri]` nor `--bucket` is given) or paginate across all `ListObjectsV2` pages by bucket/prefix (using `--bucket <name>` when `[s3-uri]` is omitted or bare) |
+| `soko-reader presign <s3-uri> [--method <GET\|HEAD>] [--expires <sec>]` | Generate a read-only SigV4 presigned URL (`--method` strictly restricted to `GET` or `HEAD`, default `GET`; `--expires` default `3600`, valid `1..=604800`, exiting `2` outside bounds or for `PUT`/`DELETE`) |
+| `soko-reader bench-read <s3-uri> [--iterations <n>] [--profile <sequential\|range\|tail>] [--tail-bytes <n>]` | Benchmark read workloads reporting throughput (MB/s), ops/s, and p50/p95/p99 latency in text or `--json` format (supports `--range`, `--concurrency`, `--chunk-size`, `--json`) |
+
+### GraphQL Read Subcommands (`gql`, alias `graphql`)
+
+| Command | Description |
+|---------|-------------|
+| `soko-reader gql buckets` | List accessible buckets via GraphQL `buckets` query |
+| `soko-reader gql bucket <name>` | Inspect a bucket via GraphQL `bucket(name)` query (exits `4` if absent) |
+| `soko-reader gql ls <s3-uri\|bucket> [--prefix <p>] [--delimiter <d>] [--max-keys <n>] [--continuation-token <t>] [--start-after <k>]` | List objects in a bucket via GraphQL `objects` query |
+| `soko-reader gql head <s3-uri>` | Fetch object metadata via GraphQL `headObject` query (exits `4` if absent) |
+| `soko-reader gql get <s3-uri> [--encoding <utf8\|base64>] [--offset <n>] [--length <n>] [--output <path>]` | Fetch object metadata and inline content slice via GraphQL `object` query (default `--encoding utf8`; writes decoded bytes to `--output` or `stdout`, or structured JSON when `--json` is set; exits `4` if absent) |
+| `soko-reader gql query <document-or-@file> [--variables <json-or-@file>] [--operation-name <name>]` | Execute a raw GraphQL **query** document (`@path` reads from file, `-` reads from `stdin`; `--variables` accepts JSON object or `@path`). Parses the document client-side and rejects any `mutation` or `subscription` operation with exit code `2` before sending any HTTP request. |
+
+---
+
+## `soko` (Read+Write Client CLI)
+
+`soko` is the primary full-capability client CLI (replacing the legacy `soko-client` binary target). It exposes **all `soko-reader` subcommands** above (with `soko presign` additionally allowing `--method PUT` and `--method DELETE`, and `soko gql query` still enforcing read-only query validation), plus the write and mutation subcommands below.
+
+### Additional S3 Write Subcommands
+
+| Command | Description |
+|---------|-------------|
+| `soko put <src> <s3-uri>` | Upload a file or stdin (`-`). Known-size files auto-select single PUT (`<= multipart_threshold`, default `8 MiB`) or multipart upload scaling `part_size = max(configured_part_size, 5 MiB, ceil(file_size / 10_000))`. Unknown-length stdin (`-`) validates options upfront (`stream_part_size = max(configured_part_size, 5 MiB) <= 5 GiB`, `concurrency >= 1`, and `multipart_threshold <= stream_part_size`, exiting `2` if invalid before reading) and uses fixed `stream_part_size` (default `8 MiB`): issues single PUT if EOF occurs at `<= multipart_threshold` (`8 MiB` default single-PUT threshold, buffering at most `multipart_threshold + 1` bytes), otherwise streams multipart parts `1..=10_000` with peak RAM bounded to `concurrency * stream_part_size + 1` bytes and a deterministic default multipart stream ceiling of `83,886,080,000` bytes (`78.125 GiB` = `10_000 * 8 MiB`); after full part `10_000`, probes for 1 additional byte and completes only on exact EOF, otherwise aborts the multipart upload without issuing part `10_001` and exits `1` (never silently truncating); mid-stream read errors also abort and exit `1`. |
+| `soko rm <s3-uri>` | Delete an object |
+| `soko mb <bucket>` | Create a bucket |
+| `soko rb <bucket>` | Remove an empty bucket |
+| `soko presign <s3-uri> [--method <GET\|PUT\|HEAD\|DELETE>] [--expires <sec>]` | Generate a SigV4 presigned URL signing `X-Amz-Date` and `X-Amz-Expires` (defaults: `--method GET`, `--expires 3600`; valid `--expires` range `1..=604800` seconds, exiting with code `2` outside bounds) |
+
+### Additional GraphQL Write Subcommands (`gql`, alias `graphql`)
+
+| Command | Description |
+|---------|-------------|
+| `soko gql create-bucket <name> [--public-read]` | Create a bucket via GraphQL `createBucket` mutation |
+| `soko gql delete-bucket <name>` | Delete an empty bucket via GraphQL `deleteBucket` mutation |
+| `soko gql put <s3-uri> (--data <text> \| --file <path>) [--encoding <utf8\|base64>] [--content-type <mime>] [--meta <key=value>]...` | Upload an object via GraphQL `putObject` mutation (`--file -` reads stdin). `--encoding` selects the GraphQL wire `ContentEncoding` (`utf8` or `base64`): when omitted, `--data` defaults to `utf8` and `--file` defaults to `base64` (lossless for binary or escape-heavy UTF-8 up to `graphql_max_object_bytes`); when explicitly specified, the CLI honors that exact wire encoding (`--data ... --encoding base64` base64-encodes the UTF-8 text bytes losslessly so escape-heavy text fits within the server's HTTP POST body cap; `--file ... --encoding utf8` validates UTF-8 upfront and sends wire `UTF8`, which may return HTTP `413` if JSON escaping exceeds the server's HTTP POST body cap). |
+| `soko gql delete <s3-uri>` | Delete an object via GraphQL `deleteObject` mutation |
+| `soko gql mutate <document-or-@file> [--variables <json-or-@file>] [--operation-name <name>]` | Execute a raw GraphQL **mutation** document (`@path` reads from file, `-` reads from `stdin`; `--variables` accepts JSON object or `@path`; validates client-side that the selected operation is a `mutation`) |
 
 URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied.
 
-### `soko-client` Global & Read-Optimization Flags
+### Client (`soko` & `soko-reader`) Global & Read-Optimization Flags
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
@@ -140,9 +181,9 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 | `--if-none-match <etag>` | `String` | (none) | Conditional GET (`304 Not Modified` exits `0` by default) |
 | `--fail-on-304` | `bool` | `false` | Exit with code `6` when server returns `304 Not Modified` |
 | `--cache-dir <path>` | `PathBuf` | (none) | Enable local ETag-validated read cache (scoped by endpoint + auth + bucket + key + range) |
-| `--json` | `bool` | `false` | Emit structured JSON output for `head`, `ls`, `bench-read` |
+| `--json` | `bool` | `false` | Emit structured JSON output for `head`, `ls`, `bench-read`, and `gql` commands |
 
-### `soko-client bench-read` Profiles & Output Schema
+### `bench-read` Profiles & Output Schema
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
@@ -172,15 +213,15 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 
 | Variable | Applies To | Required | Default | Description |
 |----------|------------|----------|---------|-------------|
-| `SOKO_LISTEN` | `soko` | No | `127.0.0.1:9000` | Server bind address |
-| `SOKO_DATA_DIR` | `soko` | No | `./data` | Server storage root |
-| `SOKO_ACCESS_KEY_ID` | `soko`, `soko-client` | No | (none) | Static access key (falls back to `AWS_ACCESS_KEY_ID`) |
-| `SOKO_SECRET_ACCESS_KEY` | `soko`, `soko-client` | No | (none) | Static secret key (falls back to `AWS_SECRET_ACCESS_KEY`) |
-| `AWS_SESSION_TOKEN` | `soko-client` | No | (none) | Temporary session token (`X-Amz-Security-Token`) for AWS/STS endpoints (empty value `""` is treated as unset) |
-| `SOKO_ENDPOINT` | `soko-client` | No | (none) | S3 endpoint URL (falls back to `AWS_ENDPOINT_URL`) |
-| `SOKO_CA_CERT` | `soko-client` | No | (none) | Custom PEM CA certificate path for self-hosted HTTPS endpoints |
-| `AWS_REGION` | `soko-client` | No | `us-east-1` | SigV4 region |
-| `RUST_LOG` | Both | No | `info` | Initializes `tracing-subscriber` logging filter (emitted to `stderr` so `stdout` remains clean for `cat`/`--json`/`key generate`) |
+| `SOKO_LISTEN` | `soko-server` | No | `127.0.0.1:9000` | Server bind address |
+| `SOKO_DATA_DIR` | `soko-server` | No | `./data` | Server storage root |
+| `SOKO_ACCESS_KEY_ID` | `soko-server`, `soko`, `soko-reader` | No | (none) | Static access key (falls back to `AWS_ACCESS_KEY_ID`) |
+| `SOKO_SECRET_ACCESS_KEY` | `soko-server`, `soko`, `soko-reader` | No | (none) | Static secret key (falls back to `AWS_SECRET_ACCESS_KEY`) |
+| `AWS_SESSION_TOKEN` | `soko`, `soko-reader` | No | (none) | Temporary session token (`X-Amz-Security-Token`) for AWS/STS endpoints (empty value `""` is treated as unset) |
+| `SOKO_ENDPOINT` | `soko`, `soko-reader` | No | (none) | S3/GraphQL endpoint URL (falls back to `AWS_ENDPOINT_URL`) |
+| `SOKO_CA_CERT` | `soko`, `soko-reader` | No | (none) | Custom PEM CA certificate path for self-hosted HTTPS endpoints |
+| `AWS_REGION` | `soko`, `soko-reader` | No | `us-east-1` | SigV4 region |
+| `RUST_LOG` | All | No | `info` | Initializes `tracing-subscriber` logging filter (emitted to `stderr` so `stdout` remains clean for `cat`/`--json`/`gql`/`key generate`) |
 
 ---
 
@@ -189,9 +230,9 @@ URI format: `s3://<bucket>/<key>`, or `<key>` when `--bucket <name>` is supplied
 | Code | Meaning |
 |------|---------|
 | `0` | Success (including `304 Not Modified` unless `--fail-on-304` is set) |
-| `1` | General runtime, network, malformed server XML/ETag/protocol response, or partial-stream I/O error |
-| `2` | Invalid CLI arguments, TOML configuration, unsupported explicit `--io-engine io_uring`, URI, or byte-range syntax (never used for malformed server responses) |
-| `3` | Authentication / SigV4 failure (`403`) |
-| `4` | Resource not found (`404 NoSuchBucket` / `NoSuchKey`) |
-| `5` | Precondition or range failure (`412 Precondition Failed` / `416 Range Not Satisfiable`) |
+| `1` | General runtime, network, malformed server XML/JSON/ETag/protocol response, GraphQL `CONFLICT`/`PAYLOAD_TOO_LARGE`/`INTERNAL_ERROR`, or partial-stream I/O error |
+| `2` | Invalid CLI arguments, TOML configuration, unsupported explicit `--io-engine io_uring`, URI, byte-range syntax, disallowed write/mutation command in `soko-reader`, invalid GraphQL syntax/read-only violation, or GraphQL `BAD_USER_INPUT`/`SYNTAX_ERROR`/`VALIDATION_ERROR` (never used for malformed server responses) |
+| `3` | Authentication / SigV4 failure (`403`) or GraphQL `FORBIDDEN`/`UNAUTHENTICATED` |
+| `4` | Resource not found (`404 NoSuchBucket` / `NoSuchKey`) or GraphQL `NOT_FOUND` / `null` on `gql bucket`/`gql head`/`gql get` |
+| `5` | Precondition or range failure (`412 Precondition Failed` / `416 Range Not Satisfiable`) or GraphQL `RANGE_NOT_SATISFIABLE` |
 | `6` | `304 Not Modified` when `--fail-on-304` is enabled |

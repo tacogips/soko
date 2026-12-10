@@ -21,8 +21,8 @@ crates/
 ├── soko-storage/      # Unchanged native storage engine
 ├── soko-auth/         # NEW: SQLite auth, users, sessions, S3 access keys, adapter mounts
 ├── soko-adapters/     # NEW: BucketAdapter trait, MountRegistry, LocalDirAdapter, SftpAdapter
-├── soko-server/       # Wired with AuthStore, MountRegistry, embedded Web GUI, and `soko user` CLI
-└── soko-client/       # Existing async SDK + CLI (works seamlessly against native & adapter buckets)
+├── soko-server/       # Wired with AuthStore, MountRegistry, GraphQL endpoint, and `soko-server user` CLI (bin: soko-server)
+└── soko-client/       # Async SDK + split CLIs `soko` (R/W) and `soko-reader` (RO) (works against native & adapter buckets)
 ```
 
 ---
@@ -141,7 +141,7 @@ pub trait BucketAdapter: Send + Sync {
 
 ## 6. CLI & Configuration Additions
 
-- `soko serve` flags:
+- `soko-server serve` flags:
   - `--auth-db <path>` (default `<data-dir>/auth.db`)
   - `--gui <bool>` / `--no-gui` (default `true`)
   - `--admin-user <username>` (`SOKO_ADMIN_USER`) + `--admin-password <password>` (`SOKO_ADMIN_PASSWORD`) for optional idempotent first-run admin bootstrap
@@ -149,8 +149,8 @@ pub trait BucketAdapter: Send + Sync {
 - `soko.toml` additions:
   - `auth_db`, `gui_enabled`
   - `[[mounts]]` entries (`bucket`, `kind = "local_dir" | "sftp"`, `public_read`, `read_only`, `root_path` or SFTP connection fields)
-- `soko user` CLI subcommands:
-  - `soko user create <username> --password <pw> [--role admin|user] [--auth-db <path>]`
-  - `soko user list [--auth-db <path>]`
-  - `soko user passwd <username> --password <pw> [--auth-db <path>]`
-  - `soko user delete <username> [--auth-db <path>]`
+- `soko-server user` CLI subcommands:
+  - `soko-server user create <username> --password <pw> [--role admin|user] [--auth-db <path>]`
+  - `soko-server user list [--auth-db <path>]`
+  - `soko-server user passwd <username> --password <pw> [--auth-db <path>]`
+  - `soko-server user delete <username> [--auth-db <path>]`

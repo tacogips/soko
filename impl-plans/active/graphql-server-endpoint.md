@@ -1,0 +1,220 @@
+# Server GraphQL Endpoint (`POST /graphql`) Implementation Plan
+
+**Status**: Ready
+**Plan ID**: `graphql-server-endpoint`
+**Design Reference**: `design-docs/specs/design-graphql.md#2-http-endpoint-routing-and-bounds-soko-server`, `#3-authentication-and-authorization-model-graphql`, `#4-graphql-schema-definition`, `#8-verification-strategy`
+**Created**: 2026-12-10
+**Last Updated**: 2026-12-10
+
+---
+
+## Design Document Reference
+
+**Source**: `design-docs/specs/design-graphql.md` (Sections 2, 3, 4, 8) and `design-docs/specs/architecture.md` (Item 7).
+
+### Intent & Context
+
+Expose `POST /graphql` on `soko-server`'s primary `--listen` HTTP/HTTPS listener (exact path `/graphql`, no query string, intercepted after `validate_and_normalize_request_host` and before S3 `resolve_route`) supporting Query (`buckets`, `bucket`, `objects`, `headObject`, `object`) and Mutation (`createBucket`, `deleteBucket`, `putObject`, `deleteObject`) operations over both native `StorageEngine` and mounted `MountRegistry` buckets, with SigV4 + anonymous public-read auth, operation-level mutation gating, per-resolver `authorize_server`, cross-bucket derivative provenance enforcement, `scalar UInt64`, pre-publication S3/HTTP metadata validation, and irreversible/pre-allocation `ExecutionBudget` enforcement. Also keep `crates/soko-server/src/server.rs` strictly under `1000` lines by extracting startup helpers into `server_startup.rs`.
+
+### Non-Goals
+
+- Do NOT accept Web GUI `soko_session` cookies on `POST /graphql`.
+- Do NOT implement `__schema`/`__type` introspection or GraphQL subscriptions (only `__typename`).
+- Do NOT touch `fast_read.rs`, `ops_bucket.rs`, `ops_object*.rs`, `ops_adapter.rs`, or `crates/soko-client/`.
+
+---
+
+## Target Files & Contract Signatures
+
+### 1. `crates/soko-server/src/lib.rs`
+
+Declare `mod graphql;` and `mod server_startup;`.
+
+### 2. `crates/soko-server/src/server_startup.rs` & `crates/soko-server/src/server.rs`
+
+- Move `initialize_auth_and_mounts` and `spawn_compaction_timer` from `server.rs` (currently 996 lines) into `server_startup.rs` so `server.rs` stays well below `1000` lines.
+- In `server.rs::process_request`, immediately AFTER `crate::tls::validate_and_normalize_request_host(...)` and BEFORE `resolve_route(...)`:
+  - If `request.method() == http::Method::POST && request.uri().path() == "/graphql" && request.uri().query().is_none()`, dispatch directly to `crate::graphql::handle_graphql(request, head, ctx, is_tls).await` returning `Ok(response)` (so `handle_request` stamps `x-amz-request-id` and never wraps JSON errors as S3 XML).
+
+### 3. `crates/soko-server/src/graphql/mod.rs`
+
+HTTP entry point, request/response envelope, Content-Type check, upfront `http_body_util::Limited` body cap (`config.graphql_max_http_body_bytes()`), SigV4 authentication + `PayloadVerifier` body digest verification, and anonymous public-read principal resolution:
+
+```rust
+pub(crate) async fn handle_graphql(
+    request: http::Request<hyper::body::Incoming>,
+    head: soko_s3_core::types::HttpRequestHead,
+    ctx: crate::server::ServerContext,
+    is_tls: bool,
+) -> http::Response<crate::response::ResponseBody>;
+
+#[derive(Clone)]
+pub(crate) struct GraphQlPrincipal {
+    pub sig_valid: bool,
+    pub key: Option<soko_s3_core::types::KeyEntry>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct GraphQlErrorItem {
+    pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<serde_json::Value>,
+    pub extensions: serde_json::Value, // { "code": "..." }
+}
+```
+
+### 4. `crates/soko-server/src/graphql/budget.rs`
+
+Operation-wide execution and response budget + zero-allocation UTF-8 JSON-escaped byte counter:
+
+```rust
+pub(crate) const MAX_GRAPHQL_ROOT_FIELDS: usize = 32;
+pub(crate) const MAX_GRAPHQL_COLLECTED_FIELDS: usize = 1_024;
+pub(crate) const MAX_GRAPHQL_LIST_ITEMS: usize = 2_000;
+pub(crate) const ENVELOPE_AND_ERROR_HEADROOM_BYTES: usize = 65_536;
+
+pub(crate) struct ExecutionBudget {
+    max_object_bytes: u64,
+    remaining_content_bytes: u64,
+    remaining_list_items: usize,
+    remaining_response_bytes: usize,
+    remaining_error_headroom: usize,
+    halted: bool,
+}
+
+impl ExecutionBudget {
+    pub(crate) fn new(max_object_bytes: u64, max_response_bytes: usize) -> Self;
+    /// Validates slice_len <= max_object_bytes, slice_len <= remaining_content_bytes, and
+    /// min_encoded_len + field_overhead <= remaining_response_bytes; when admitted, IRREVERSIBLY
+    /// debits remaining_content_bytes -= slice_len (never refunded).
+    pub(crate) fn admit_raw_read(&mut self, slice_len: u64, min_encoded_len: usize, field_overhead: usize) -> Result<(), &'static str>;
+    pub(crate) fn charge_response_bytes(&mut self, bytes: usize) -> Result<(), &'static str>;
+    pub(crate) fn charge_list_item(&mut self, serialized_bytes: usize) -> Result<(), &'static str>;
+    pub(crate) fn charge_error(&mut self, serialized_bytes: usize) -> bool;
+}
+
+/// Zero-allocation O(N) exact JSON string byte length (including surrounding quotes).
+pub(crate) fn json_escaped_str_len(text: &str) -> usize;
+```
+
+### 5. `crates/soko-server/src/graphql/validate.rs`
+
+Pre-publication S3 identifier, HTTP header metadata, and `UInt64` scalar validation:
+
+```rust
+pub(crate) const MAX_CONTENT_TYPE_BYTES: usize = 256;
+pub(crate) const MAX_USER_META_ENTRIES: usize = 64;
+pub(crate) const MAX_USER_META_BYTES: usize = 2_048;
+
+pub(crate) fn coerce_uint64_value(
+    value: &soko_s3_core::graphql::Value,
+    variables: &serde_json::Map<String, serde_json::Value>,
+    var_defs: &[soko_s3_core::graphql::VariableDefinition],
+) -> Result<Option<u64>, GraphQlErrorItem>;
+pub(crate) fn validate_content_type(raw: Option<&str>) -> Result<String, GraphQlErrorItem>;
+pub(crate) fn validate_user_meta(entries: &[(String, String)]) -> Result<std::collections::BTreeMap<String, String>, GraphQlErrorItem>;
+```
+
+### 6. `crates/soko-server/src/graphql/executor.rs`
+
+Field collection (alias resolution, fragment/inline-fragment expansion, `@skip`/`@include` directive evaluation, `MAX_GRAPHQL_ROOT_FIELDS` & `MAX_GRAPHQL_COLLECTED_FIELDS` pre-execution checks, variable type compatibility including strict `UInt64` vs `Int` per GraphQL §5.8.5), operation-level mutation gate, sequential root field dispatch, and selection projection (`__typename` on all 8 object types + `Query`/`Mutation`).
+
+### 7. `crates/soko-server/src/graphql/resolvers.rs`
+
+All 9 resolvers (`buckets`, `bucket`, `objects`, `headObject`, `object`, `createBucket`, `deleteBucket`, `putObject`, `deleteObject`) over both `StorageEngine` and `MountRegistry` + `AuthStore`.
+
+### 8. Integration Test Suites
+
+- `crates/soko-server/tests/graphql_api.rs` — Queries, Mutations, variables, fragments, aliases, `@skip`/`@include`, `__typename`, mounted adapters, `UInt64` `> 2 GiB` sparse-file slice, S3 bucket named `graphql` non-collision, and GraphQL-write-to-S3 `HEAD`/`GET` round-trip.
+- `crates/soko-server/tests/graphql_security_bounds.rs` — Auth/capability/bucket-scope (static + SQLite `soko-auth` keys), anti-oracle auth before `null`/`NOT_FOUND`, cross-bucket derivative provenance, structural vs runtime `ExecutionBudget` tests, non-refundable raw debit on `4 MiB` `U+0000` `UTF8`, `256`-byte `contentType` & `userMeta` validation, and `3 MiB` `\n` `UTF8` (`413`) vs `BASE64` (success) boundary tests.
+
+---
+
+## Repository Conventions to Imitate
+
+- `crates/soko-server/src/server.rs:verify_and_lookup_key` and `crates/soko-server/src/payload.rs:PayloadVerifier`: SigV4 + body SHA-256 verification.
+- `crates/soko-server/src/ops_object.rs:check_provenance` and `crates/soko-server/src/derivatives_codec.rs:authorize_cross_bucket_provenance`: cross-bucket derivative protection.
+- `crates/soko-server/src/ops_bucket.rs:list_buckets` and `list`: native + mounted bucket merging and `list_objects_v2_filtered`.
+- `crates/soko-server/src/ops_object_write.rs:put`: packed vs blob routing, `derived_source = None`, and `derivatives.enqueue_if_eligible`.
+
+---
+
+## Key Pitfalls & What NOT To Do
+
+1. **Auth before existence disclosure (anti-oracle)**: For `bucket`, `headObject`, `object`, resolve the live `BucketReadSnapshot` (or mount) first to read `bucket_public` (`false` if missing), then run `authorize_server(...)` BEFORE revealing `null` / `NOT_FOUND`. Never return `404`/`null` to an unauthorized principal.
+2. **Invalid `Authorization` header MUST fail closed (`403`)**: Never silently fall back to anonymous when an `Authorization` header (or SigV4 query param) is present and invalid/expired/body-tampered.
+3. **Operation-level mutation gate**: Reject ANY `Mutation` operation for anonymous callers or keys where `!can_write && !can_delete && !can_admin` with HTTP `403 FORBIDDEN` before executing any mutation field.
+4. **Irreversible raw debit & pre-allocation UTF-8 count**: Debit `remaining_content_bytes` on read admission and NEVER refund on UTF-8/response error. Run `json_escaped_str_len` BEFORE calling `serde_json::Value::String` or `serde_json::to_string` so `4 MiB` of `U+0000` never allocates `24+ MiB`.
+5. **Pre-publication validation boundary**: Validate `BucketName::new`, `validate_s3_object_key_literal` (dot-segment rejection), `contentType` (`1..=256` bytes, `HeaderValue::from_str`, `!bytes.any(|b| b < 0x20 || b == 0x7f)`, XML 1.0), and `userMeta` (`<= 64` entries, `<= 2_048` bytes, valid `x-amz-meta-<lower>` header name, no duplicate keys, same header-value check) AFTER `authorize_server` and BEFORE staging/publishing any bytes or SQLite metadata.
+6. **Selection-aware `object(...)`**: If the selection set of `object(...)` does NOT select `content` (nor via fragments), do NOT open or read payload bytes from disk (still compute `byteLength` from validated slice bounds!).
+7. **Sparse-file `> 2 GiB` test**: For the `$offset: UInt64 = 2147483648` slice test, create a sparse file in a temporary `LocalDirAdapter` mounted bucket (`set_len(2_147_483_648 + 16)` + seek + write 16 bytes) so the test uses ~4 KiB of real disk blocks and finishes in milliseconds.
+8. **Keep `server.rs` and every `graphql/*.rs` file strictly `< 1000` lines**.
+
+---
+
+## Test Cases
+
+- `graphql_api.rs`:
+  - `createBucket` -> `buckets` -> `bucket(name)` -> `putObject` (`UTF8` & `BASE64` with `contentType` & `userMeta`) -> `headObject` -> `object` (full, sliced `offset`/`length`, metadata-only without selecting `content`) -> `objects` (prefix/delimiter/maxKeys/pagination) -> `deleteObject` (`true` then `false`) -> `deleteBucket` (`true`).
+  - Variables, aliases, named fragments, inline fragments, `@skip`/`@include`, `__typename`.
+  - Mounted `LocalDirAdapter` bucket (read-write and read-only mount rejection `FORBIDDEN`).
+  - Sparse file `> 2 GiB` with `$offset: UInt64 = 2147483648` and `$length: UInt64 = 16` -> exact `size`, `byteLength: 16`, and bytes; `offset = u64::MAX, length = 1` -> `RANGE_NOT_SATISFIABLE`; negative `-1`, fractional `1.5`, string `"123"`, and `$offset: Int` variable -> `BAD_USER_INPUT` / `VALIDATION_ERROR`.
+  - S3 bucket literally named `graphql` works via S3 `PUT /graphql`, `GET /graphql`, `POST /graphql?delete` alongside `POST /graphql`.
+  - GraphQL `putObject` with exact 256-byte `contentType` + valid `userMeta` round-trips through S3 `HEAD` and `GET` (both `--zero-copy off` Hyper and `--zero-copy auto` `sendfile` paths).
+- `graphql_security_bounds.rs`:
+  - Anonymous caller on public-read bucket can run `bucket`/`headObject`/`object`, denied (`FORBIDDEN`) on `buckets`, `objects`, and HTTP `403` on any mutation; invalid `Authorization` header fails `403` even on public bucket.
+  - Static and `soko-auth` SQLite read-only key (`read,list`): queries succeed, mutations return HTTP `403 FORBIDDEN`.
+  - Bucket-scoped key (`buckets = ["alpha"]`): `alpha` allowed, `beta` returns `FORBIDDEN` on both queries and mutations before revealing absence; `buckets` filters out `beta`.
+  - Cross-bucket derivative provenance enforced on `headObject`, `object`, and `objects`.
+  - 256 root aliases -> HTTP `400 VALIDATION_ERROR` before resolution.
+  - Two 3 MiB slices (`<= 32` root fields) -> first succeeds, second fails pre-read with `PAYLOAD_TOO_LARGE`.
+  - `4 MiB` `U+0000` `UTF8` slice + second alias -> first permanently spends `4 MiB` raw allowance and fails pre-allocation with `PAYLOAD_TOO_LARGE`; second fails pre-read with `PAYLOAD_TOO_LARGE`; full `4 MiB` `BASE64` of `U+0000` succeeds.
+  - 3 aliases of `objects(maxKeys: 1000)` -> cuts off at `2_000` items with `PAYLOAD_TOO_LARGE`.
+  - `createBucket(name: "Photos")`, `putObject` key `"a/../b"`, newline in `contentType`/`userMeta`, and `contentType` of `257` bytes / `1 MiB` -> `BAD_USER_INPUT` with zero storage/SQLite mutation.
+  - `3 MiB` of `\n` uploaded as `UTF8` -> HTTP `413 PAYLOAD_TOO_LARGE`; same `3 MiB` of `\n` uploaded as `BASE64` -> succeeds with exact `3,145,728` bytes; `4 MiB + 1` byte `BASE64` -> `PAYLOAD_TOO_LARGE` / `413`.
+
+---
+
+## Module Status
+
+| Module | File Path | Status | Tests |
+|--------|-----------|--------|-------|
+| Startup split | `crates/soko-server/src/server_startup.rs` | NOT_STARTED | `graphql_api.rs` |
+| Server dispatch | `crates/soko-server/src/server.rs` | NOT_STARTED | `graphql_api.rs` |
+| HTTP & auth entry | `crates/soko-server/src/graphql/mod.rs` | NOT_STARTED | `graphql_security_bounds.rs` |
+| ExecutionBudget | `crates/soko-server/src/graphql/budget.rs` | NOT_STARTED | `graphql_security_bounds.rs` |
+| Validation & UInt64 | `crates/soko-server/src/graphql/validate.rs` | NOT_STARTED | `graphql_api.rs`, `graphql_security_bounds.rs` |
+| Executor | `crates/soko-server/src/graphql/executor.rs` | NOT_STARTED | `graphql_api.rs` |
+| Resolvers | `crates/soko-server/src/graphql/resolvers.rs` | NOT_STARTED | `graphql_api.rs`, `graphql_security_bounds.rs` |
+
+## Dependencies
+
+| Plan | Depends On | Status |
+|------|------------|--------|
+| `graphql-server-endpoint` | `graphql-core-parser`, `server-rename-and-config` | BLOCKED |
+
+## Verification & Completion Criteria
+
+Run in foreground:
+1. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked` (exit 0, all tests pass).
+2. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --tests --locked -- -D warnings` (exit 0).
+3. `wc -l crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs` (every file `< 1000` lines).
+
+Checklist:
+- [ ] `POST /graphql` wired without S3 collision or `fast_read` regression
+- [ ] All Query & Mutation resolvers, auth, provenance, `UInt64`, metadata validation, and `ExecutionBudget` rules implemented
+- [ ] `graphql_api.rs` and `graphql_security_bounds.rs` passing
+- [ ] Every touched file `< 1000` lines and progress log updated
+
+## Progress Log
+
+### Session: 2026-12-10
+**Tasks Completed**: Plan authored.
+**Tasks In Progress**: Waiting on Wave 1 (`graphql-core-parser`, `server-rename-and-config`).
+**Blockers**: None.
+
+## Related Plans
+
+- **Depends On (Wave 1)**: `impl-plans/active/graphql-core-parser.md`, `impl-plans/active/server-rename-and-config.md`
+- **Parallel (Wave 2)**: `impl-plans/active/graphql-client-sdk-cli.md`
+- **Next (Wave 3)**: `impl-plans/active/graphql-e2e-and-migration.md`

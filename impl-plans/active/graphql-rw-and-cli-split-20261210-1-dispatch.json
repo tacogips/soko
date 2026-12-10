@@ -1,0 +1,315 @@
+{
+  "taskId": "graphql-rw-and-cli-split-20261210-1",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "main",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "df585a6e45252195c3e2620a0749664ecd6370d4",
+  "designDocPaths": [
+    "design-docs/specs/design-graphql.md",
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/design-soko-client.md",
+    "design-docs/specs/design-gui-auth-adapters.md",
+    "design-docs/specs/design-storage-engine.md",
+    "design-docs/specs/notes.md"
+  ],
+  "evidenceRoot": "tmp/graphql-rw-and-cli-split-20261210-1",
+  "reviewContext": {
+    "issueReference": "workflow-input:graphql-rw-and-cli-split",
+    "userProblem": "Add GraphQL read and write functionality to soko-server and the client SDK/CLI, split the client CLI into two binaries (soko-reader for strict read-only container use and soko for full read+write), and rename the server binary in crates/soko-server from soko to soko-server.",
+    "requiredOutcomes": [
+      "Rename crates/soko-server binary target from soko to soko-server and update mise.toml, documentation, console snippets, and tests accordingly.",
+      "Split crates/soko-client CLI into two binaries: soko-reader (strictly read-only) and soko (read+write), retiring the legacy soko-client binary while keeping the soko-client library crate (soko_client).",
+      "In soko-reader, expose ONLY read-only S3 operations (get, cat, head, ls, presign restricted to GET/HEAD, bench-read) and GraphQL read operations (typed bucket/object reads and raw query), and reject all write/mutation subcommands and raw GraphQL mutation/subscription documents before any network I/O.",
+      "In soko, expose all soko-reader capabilities plus S3 write operations (put, rm, mb, rb, presign with PUT/DELETE), typed GraphQL write operations, and raw GraphQL mutation execution.",
+      "Expose POST /graphql on soko-server supporting Query (buckets, bucket, objects, headObject, object) and Mutation (createBucket, deleteBucket, putObject, deleteObject) over native and mounted buckets, integrated with SigV4/anonymous auth, capability/bucket-scope authorization, cross-bucket provenance checks, UInt64 scalar, and bounded resource/response budgets.",
+      "Add GraphQL client support in crates/soko-client library for typed bucket/object reads/writes and raw query/mutation execution with variables, enforcing compile-time read-only separation on ReadOnlyClient.",
+      "Keep all Git commits local only (gitPush: false) and pass full workspace unit, integration, E2E, and clippy verification with --locked."
+    ],
+    "nonGoals": [
+      "Adding external GraphQL framework crate dependencies (such as async-graphql) or modifying Cargo.lock.",
+      "Accepting Web GUI soko_session cookies on POST /graphql.",
+      "Implementing full __schema/__type introspection or GraphQL subscriptions execution.",
+      "Modifying fast_read.rs S3 zero-copy GET/HEAD paths or regressing S3 bucket named graphql compatibility.",
+      "Pushing commits to any remote repository (gitPush: false)."
+    ],
+    "constraints": [
+      "Zero new external dependencies; preserve soko-s3-core #![forbid(unsafe_code)] and zero-async-runtime Sans I/O boundary; run Cargo with --locked and CARGO_TERM_QUIET=true via mise exec.",
+      "Every touched or created Rust source and test file must remain strictly under 1000 lines (extract server_startup.rs from server.rs, split client cli.rs into cli/*, and keep audit_client_regressions.rs under 1000 lines).",
+      "Keep all Git commits local only (gitPush: false), obey AGENTS.md Git Email Privacy Gate, and omit AI tool attribution or Co-Authored-By trailers.",
+      "Keep evidenceRoot (tmp/graphql-rw-and-cli-split-20261210-1) untracked and store only data (logs, JSON, digests) there."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Shared zero-dependency Sans I/O GraphQL October 2021 lexer, AST parser, complexity validator, and strict read-only guard in soko-s3-core::graphql.",
+        "rationale": "Eliminates client/server parser-differential bypasses between soko-reader and soko-server while preserving soko-s3-core's minimal-dependency Sans I/O boundary and keeping Cargo.lock untouched."
+      },
+      {
+        "decision": "Intercept POST /graphql (exact path, no query string) on soko-server's primary --listen HTTP/HTTPS listener after validate_and_normalize_request_host and before S3 resolve_route.",
+        "rationale": "Reuses HTTP/1.1 + rustls TLS/HTTP/2 and SigV4 auth with zero regression on plaintext sendfile fast_read.rs and zero collision with an S3 bucket literally named graphql."
+      },
+      {
+        "decision": "Two-layer GraphQL authorization (operation-level mutation gate + per-resolver authorize_server before existence disclosure + cross-bucket derivative provenance) and operation-wide ExecutionBudget with irreversible raw-read debit and zero-allocation UTF-8 JSON-escaped byte length check.",
+        "rationale": "Prevents unauthorized mutations, missing-bucket/key existence oracles, alias/fragment amplification, and oversized UTF-8 JSON escape allocations."
+      },
+      {
+        "decision": "Expose scalar UInt64 for all unsigned 64-bit byte counts and offsets and enforce pre-publication S3 identifier and HTTP header metadata validation (contentType 1..=256 bytes, userMeta <= 64 entries / <= 2048 bytes, no CTL/CR/LF, XML 1.0 valid).",
+        "rationale": "Supports objects and slices > 2 GiB losslessly without i32 truncation and guarantees GraphQL-written objects round-trip cleanly through S3 HEAD/GET Hyper and sendfile paths."
+      },
+      {
+        "decision": "Three-wave DAG: Wave 1 (graphql-core-parser, server-rename-and-config) -> Wave 2 (graphql-server-endpoint, graphql-client-sdk-cli) -> Wave 3 (graphql-e2e-and-migration), with explicit Wave 1 -> Wave 3 sharedPaths on the 4 cross-binary server E2E test files.",
+        "rationale": "Renaming soko-server in Wave 1 prevents binary name collision when Wave 2 introduces the soko client binary; Wave 3 migrates cross-binary client lookups after Wave 2 publishes both soko and soko-reader."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Escape-heavy UTF-8 payloads near graphql_max_object_bytes can exceed the derived HTTP body cap (max_http_body_bytes) and return 413 PAYLOAD_TOO_LARGE; callers are directed to use encoding: BASE64 for guaranteed lossless full-limit transfers.",
+      "SokoClientBuilder::read_only() keeps its existing can_read-only bitmask for backward compatibility; SokoClientBuilder::read_and_list() is added for soko-reader.",
+      "Mounted BucketAdapter::get_object expects an inclusive start..=end range and rejects size == 0 or start > end; graphql-server-endpoint object resolver short-circuits slice_len == 0 after head_object without calling adapter.get_object."
+    ],
+    "supportedEdgeCases": [
+      "Adversarial read-only bypass attempts (comment-prefixed mutations, BOM/whitespace/comma obfuscation, multi-operation query+mutation with operationName pointing to query, subscriptions) rejected before network I/O.",
+      "Legitimate queries containing the literal word \"mutation\" in string values or comments accepted.",
+      "Objects and slices > 2 GiB (e.g., offset = 2147483648 via sparse LocalDirAdapter file) and checked u64 overflow (offset = u64::MAX, length = 1 -> RANGE_NOT_SATISFIABLE).",
+      "Escape-heavy 4 MiB U+0000 UTF8 slice permanently debits raw allowance and fails pre-allocation without allocating 24+ MiB, while 4 MiB U+0000 BASE64 succeeds.",
+      "S3 bucket literally named graphql coexisting cleanly with POST /graphql.",
+      "Selection-aware object(...) skipping disk payload reads when content is not selected."
+    ],
+    "outOfScopeEdgeCases": [
+      "GraphQL __schema/__type introspection queries and GraphQL subscription execution.",
+      "Web GUI soko_session cookie authentication on POST /graphql.",
+      "Streaming arbitrarily large (> graphql_max_object_bytes) inline payloads through GraphQL (handled via sliced object(offset, length) or standard S3 streaming GET/PUT)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-graphql.md",
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/design-soko-client.md",
+      "design-docs/specs/design-gui-auth-adapters.md",
+      "design-docs/specs/design-storage-engine.md",
+      "design-docs/specs/notes.md",
+      "impl-plans/README.md",
+      "impl-plans/active/graphql-core-parser.md",
+      "impl-plans/active/server-rename-and-config.md",
+      "impl-plans/active/graphql-server-endpoint.md",
+      "impl-plans/active/graphql-client-sdk-cli.md",
+      "impl-plans/active/graphql-e2e-and-migration.md"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "graphql-core-parser",
+      "planPath": "impl-plans/active/graphql-core-parser.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/soko-s3-core/src/lib.rs",
+        "crates/soko-s3-core/src/graphql/mod.rs",
+        "crates/soko-s3-core/src/graphql/lexer.rs",
+        "crates/soko-s3-core/src/graphql/parser.rs",
+        "crates/soko-s3-core/src/graphql/validate.rs",
+        "crates/soko-s3-core/tests/graphql_parser.rs",
+        "impl-plans/active/graphql-core-parser.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Zero-dependency, #![forbid(unsafe_code)], Sans I/O GraphQL October 2021 lexer, AST parser, structural/complexity validator, UInt64 literal parser, S3 object-key dot-segment validator, and strict read-only/mutation guards implemented in crates/soko-s3-core/src/graphql/ and exported from lib.rs.",
+        "validate_read_only_document rejects any document containing a Mutation or Subscription operation even when operationName selects a Query, while accepting legitimate queries containing \"mutation\" in strings or comments.",
+        "Complexity limits (256 KiB doc, 16,384 tokens, depth 32, 1,024 selections), fragment cycle detection, surrogate-pair/block-string unescaping, and raw Int lexeme preservation for UInt64 implemented and tested.",
+        "cargo check, cargo test --test graphql_parser, and cargo clippy -- -D warnings pass with --locked and every file is strictly under 1000 lines."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo check -p soko-s3-core --all-targets --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-s3-core --test graphql_parser --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-s3-core --all-targets --locked -- -D warnings",
+        "wc -l crates/soko-s3-core/src/graphql/*.rs crates/soko-s3-core/tests/graphql_parser.rs"
+      ]
+    },
+    {
+      "planId": "server-rename-and-config",
+      "planPath": "impl-plans/active/server-rename-and-config.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/soko-server/Cargo.toml",
+        "crates/soko-server/src/config.rs",
+        "crates/soko-server/src/cli.rs",
+        "mise.toml",
+        "crates/soko-server/tests/audit_server_hardening.rs",
+        "crates/soko-server/tests/e2e_adapters_and_auth.rs",
+        "crates/soko-server/tests/e2e_phase2_sendfile_packed.rs",
+        "crates/soko-server/tests/phase3_config_cli.rs",
+        "crates/soko-server/tests/server_cli.rs",
+        "impl-plans/active/server-rename-and-config.md"
+      ],
+      "sharedPaths": [
+        "crates/soko-server/tests/audit_e2e_final.rs",
+        "crates/soko-server/tests/e2e_cli.rs",
+        "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
+        "crates/soko-server/tests/e2e_phase3.rs"
+      ],
+      "sharedPathNotes": [
+        {
+          "path": "crates/soko-server/tests/audit_e2e_final.rs",
+          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
+        },
+        {
+          "path": "crates/soko-server/tests/e2e_cli.rs",
+          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
+        },
+        {
+          "path": "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
+          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
+        },
+        {
+          "path": "crates/soko-server/tests/e2e_phase3.rs",
+          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
+        }
+      ],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "crates/soko-server binary target renamed from soko to soko-server in Cargo.toml, cli.rs, and mise.toml.",
+        "graphql_max_object_bytes (default 4,194,304, valid 1..=16,777,216), --graphql-max-object-bytes CLI flag, derived graphql_max_http_body_bytes() / graphql_max_response_bytes() helpers, and exit code 2 bounds validation implemented and tested.",
+        "All 9 crates/soko-server/tests/*.rs files updated from CARGO_BIN_EXE_soko to CARGO_BIN_EXE_soko-server while preserving .with_file_name(\"soko-client\") for Wave 3.",
+        "cargo check -p soko-server --all-targets --locked and config/CLI tests pass with zero stale CARGO_BIN_EXE_soko references."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo check -p soko-server --all-targets --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --lib config::tests --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test server_cli --test phase3_config_cli --locked",
+        "! rg -n 'CARGO_BIN_EXE_soko\"' crates/soko-server/tests"
+      ]
+    },
+    {
+      "planId": "graphql-server-endpoint",
+      "planPath": "impl-plans/active/graphql-server-endpoint.md",
+      "dependsOn": [
+        "graphql-core-parser",
+        "server-rename-and-config"
+      ],
+      "writePaths": [
+        "crates/soko-server/src/lib.rs",
+        "crates/soko-server/src/server.rs",
+        "crates/soko-server/src/server_startup.rs",
+        "crates/soko-server/src/graphql/mod.rs",
+        "crates/soko-server/src/graphql/budget.rs",
+        "crates/soko-server/src/graphql/validate.rs",
+        "crates/soko-server/src/graphql/executor.rs",
+        "crates/soko-server/src/graphql/resolvers.rs",
+        "crates/soko-server/tests/graphql_api.rs",
+        "crates/soko-server/tests/graphql_security_bounds.rs",
+        "impl-plans/active/graphql-server-endpoint.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Startup helpers extracted into server_startup.rs so server.rs stays strictly under 1000 lines, and POST /graphql (exact path, no query string) intercepted after validate_and_normalize_request_host and before resolve_route without S3 collision or fast_read regression.",
+        "All 9 Query/Mutation resolvers implemented over both StorageEngine and MountRegistry + AuthStore (short-circuiting slice_len == 0 after head_object on mounted BucketAdapter buckets).",
+        "SigV4 + anonymous public-read auth, fail-closed invalid Authorization, operation-level mutation gate, anti-oracle per-resolver authorize_server, cross-bucket provenance, UInt64 scalar, pre-publication S3/HTTP metadata validation, and irreversible/pre-allocation ExecutionBudget implemented.",
+        "graphql_api and graphql_security_bounds integration tests and clippy pass with --locked and every touched file is strictly under 1000 lines."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --tests --locked -- -D warnings",
+        "wc -l crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs"
+      ]
+    },
+    {
+      "planId": "graphql-client-sdk-cli",
+      "planPath": "impl-plans/active/graphql-client-sdk-cli.md",
+      "dependsOn": [
+        "graphql-core-parser",
+        "server-rename-and-config"
+      ],
+      "writePaths": [
+        "crates/soko-client/Cargo.toml",
+        "crates/soko-client/src/lib.rs",
+        "crates/soko-client/src/transport.rs",
+        "crates/soko-client/src/graphql.rs",
+        "crates/soko-client/src/client.rs",
+        "crates/soko-client/src/cli.rs",
+        "crates/soko-client/src/main.rs",
+        "crates/soko-client/src/cli/mod.rs",
+        "crates/soko-client/src/cli/common.rs",
+        "crates/soko-client/src/cli/graphql.rs",
+        "crates/soko-client/src/cli/reader.rs",
+        "crates/soko-client/src/cli/rw.rs",
+        "crates/soko-client/src/bin/soko.rs",
+        "crates/soko-client/src/bin/soko_reader.rs",
+        "crates/soko-client/tests/audit_client_regressions.rs",
+        "crates/soko-client/tests/bench_read_profiles.rs",
+        "crates/soko-client/tests/client_cli.rs",
+        "crates/soko-client/tests/tls_http2.rs",
+        "crates/soko-client/tests/graphql_sdk_and_reader_cli.rs",
+        "impl-plans/active/graphql-client-sdk-cli.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "crates/soko-client exposes soko and soko-reader binaries and removes legacy soko-client binary target while preserving soko_client library crate.",
+        "SokoClient and ReadOnlyClient GraphQL SDK APIs implemented with SigV4 POST /graphql signing, UInt64 typing, at-most-once mutation execution, and zero-network client-side read-only document validation.",
+        "soko-reader strictly forbids all write subcommands, presign PUT/DELETE, and raw GraphQL mutations/subscriptions with exit code 2 and zero HTTP requests.",
+        "All soko-client tests (including graphql_sdk_and_reader_cli) and clippy pass with --locked, and every touched/created file (including audit_client_regressions.rs) stays strictly under 1000 lines."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-client --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-client --all-targets --locked -- -D warnings",
+        "wc -l crates/soko-client/src/graphql.rs crates/soko-client/src/cli/*.rs crates/soko-client/src/bin/*.rs crates/soko-client/tests/graphql_sdk_and_reader_cli.rs"
+      ]
+    },
+    {
+      "planId": "graphql-e2e-and-migration",
+      "planPath": "impl-plans/active/graphql-e2e-and-migration.md",
+      "dependsOn": [
+        "server-rename-and-config",
+        "graphql-server-endpoint",
+        "graphql-client-sdk-cli"
+      ],
+      "writePaths": [
+        "crates/soko-server/tests/e2e_graphql_and_cli_split.rs",
+        "README.md",
+        "console/src/components/AccessKeys.tsx",
+        "impl-plans/active/graphql-e2e-and-migration.md"
+      ],
+      "sharedPaths": [
+        "crates/soko-server/tests/audit_e2e_final.rs",
+        "crates/soko-server/tests/e2e_cli.rs",
+        "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
+        "crates/soko-server/tests/e2e_phase3.rs"
+      ],
+      "sharedPathNotes": [
+        {
+          "path": "crates/soko-server/tests/audit_e2e_final.rs",
+          "intendedEdit": "Wave 3 updates .with_file_name(\"soko-client\") to .with_file_name(\"soko\") after Wave 2 introduces the split soko and soko-reader binaries."
+        },
+        {
+          "path": "crates/soko-server/tests/e2e_cli.rs",
+          "intendedEdit": "Wave 3 updates .with_file_name(\"soko-client\") to .with_file_name(\"soko\") after Wave 2 introduces the split soko and soko-reader binaries."
+        },
+        {
+          "path": "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
+          "intendedEdit": "Wave 3 updates .with_file_name(\"soko-client\") to .with_file_name(\"soko\") after Wave 2 introduces the split soko and soko-reader binaries."
+        },
+        {
+          "path": "crates/soko-server/tests/e2e_phase3.rs",
+          "intendedEdit": "Wave 3 updates .with_file_name(\"soko-client\") to .with_file_name(\"soko\") after Wave 2 introduces the split soko and soko-reader binaries."
+        }
+      ],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "All 4 cross-binary server E2E test files migrated from .with_file_name(\"soko-client\") to .with_file_name(\"soko\") and passing.",
+        "e2e_graphql_and_cli_split.rs exercises live soko-server + soko + soko-reader over HTTP and HTTPS with static and SQLite soko-auth keys, confirming strict soko-reader read-only enforcement and server-side defense in depth.",
+        "README.md and console/src/components/AccessKeys.tsx updated to document soko-server, soko, soko-reader, and /graphql.",
+        "cargo metadata confirms exact workspace binaries [\"soko\", \"soko-reader\", \"soko-server\"], full workspace cargo test and cargo clippy -- -D warnings pass with --locked, and zero stale soko-client/server-soko references remain."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); bins=sorted(t[\"name\"] for p in d[\"packages\"] for t in p[\"targets\"] if \"bin\" in t[\"kind\"]); print(bins); assert bins == [\"soko\", \"soko-reader\", \"soko-server\"]'",
+        "CARGO_TERM_QUIET=true mise exec -- cargo build --workspace --bins --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test audit_e2e_final --test e2e_cli --test e2e_phase2_tls_h2 --test e2e_phase3 --test e2e_graphql_and_cli_split --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test --workspace --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "! rg -n 'CARGO_BIN_EXE_soko\"' crates/soko-server/",
+        "! rg -n 'CARGO_BIN_EXE_soko-client|with_file_name\\(\"soko-client\"\\)|--bin soko-client|soko-client --endpoint|--bin soko -- (serve|bucket|key|user|compact|gc|verify)|--bin soko\"' crates/ mise.toml README.md console/"
+      ]
+    }
+  ]
+}

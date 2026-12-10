@@ -1,19 +1,19 @@
 # soko-client Design
 
-Detailed design of `soko-s3-core` (Sans I/O protocol core) and `soko-client` (async Rust SDK and CLI binary), inspired by `shiguredo/s3-rs` and extended with first-class async read orchestration.
+Detailed design of `soko-s3-core` (Sans I/O protocol core) and `soko-client` (async Rust SDK plus `soko` read+write and `soko-reader` strictly read-only CLI binaries), inspired by `shiguredo/s3-rs` and extended with first-class async read orchestration and GraphQL support.
 
 ## Overview
 
-`shiguredo/s3-rs` provides a clean Sans I/O S3 protocol design with minimal dependencies, AWS Signature V4, presigning, path-style addressing, multipart upload, and a Tokio CLI example without forcing an async runtime in its core crate. `soko-client` adopts that Sans I/O boundary in `soko-s3-core` and differentiates itself by providing a supported, production async SDK (`soko-client`) and CLI focused on high-throughput, version-safe file reads, plus a shared protocol core with the `soko` server.
+`shiguredo/s3-rs` provides a clean Sans I/O S3 protocol design with minimal dependencies, AWS Signature V4, presigning, path-style addressing, multipart upload, and a Tokio CLI example without forcing an async runtime in its core crate. `soko-client` adopts that Sans I/O boundary in `soko-s3-core` and differentiates itself by providing a supported, production async SDK (`soko-client`) and split CLI binaries (`soko` and `soko-reader`) focused on high-throughput, version-safe file reads and GraphQL object/bucket operations, plus a shared protocol core with `soko-server`.
 
 ### Comparison with `shiguredo/s3-rs`
 
 | Aspect | `shiguredo/s3-rs` | `soko-s3-core` + `soko-client` |
 |--------|-------------------|--------------------------------|
-| Protocol Core | Sans I/O, minimal deps, SigV4, presigning, path-style, multipart | Same (`soko-s3-core`), shared with `soko-server` |
-| Async SDK | Bring-your-own transport (Tokio example in repo) | First-class supported Tokio + Hyper SDK (`soko-client`) with pluggable `AsyncTransport` |
+| Protocol Core | Sans I/O, minimal deps, SigV4, presigning, path-style, multipart | Same (`soko-s3-core`), shared with `soko-server`, plus Sans I/O GraphQL parser & read-only validator |
+| Async SDK | Bring-your-own transport (Tokio example in repo) | First-class supported Tokio + Hyper SDK (`soko-client`) with pluggable `AsyncTransport` and typed/raw GraphQL APIs |
 | Read Orchestration | Caller-managed `GetObject` / `Range` | ETag-pinned parallel ranged downloads, bounded range coalescing, session-pinned tail prefetch, atomic staged file writes |
-| CLI | Example binary | Supported `soko-client` operational & read-benchmark CLI |
+| CLI | Example binary | Supported `soko` (read+write) and `soko-reader` (strictly read-only) operational & read-benchmark CLIs |
 
 ---
 
@@ -28,6 +28,7 @@ Detailed design of `soko-s3-core` (Sans I/O protocol core) and `soko-client` (as
   - Server-side pure protocol logic: path-style/virtual-host routing (IPv6-safe `Host` parsing, no percent-decoding of vhost bucket labels, post-decode `.`/`..` rejection on paths and `x-amz-copy-source`, strict rejection of unsupported/conflicting subresources and `UploadPartCopy`, duplicate control query param rejection, unsigned decimal integer validation without leading `+`), RFC 9110 `Range` parsing & resolution (overflowing `first` -> `416`, overflowing `last`/`suffix` clamping to `u64::MAX` / EOF per RFC 9110 §14.1.2 and `ByteRange.lean`), RFC 9110 conditional header parsers (`parse_etag_list`, `parse_if_range`) and evaluation (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`), and coarse capability authorization (`authorize_server` aligned with `AuthCapability.lean` including `ListBuckets`, `authorize_copy`, `check_client_guardrail`).
   - Runtime-neutral `HttpRequestHead { method, uri, headers }` and `HttpResponseHead { status, headers }` builders/parsers (`S3Protocol::parse_get_head` rejecting duplicate `content-length`/`etag`/`last-modified`), strict XML 1.0 S3 codecs backed by `quick-xml >= 0.41` (enforcing `MAX_XML_DEPTH = 64`, `MAX_XML_NODES = 65_536`, strict XML 1.0 §2.3 whitespace `S` outside root, rejecting nested child elements / duplicate scalar children in leaf nodes, enforcing `DeleteObjects` `1..=1000` keys and `CompleteMultipartUpload` `1..=10000` non-empty parts, supporting optional `<Prefix>`, sibling `<Prefix>` under `<CommonPrefixes>`, and `<EncodingType>url</EncodingType>` URL-decoding in `ListObjectsV2`, plus embedded `<Error>` parsing on HTTP `200` `CompleteMultipartUpload` responses), bodyless `HEAD` error classification strictly from HTTP status and response headers (`x-amz-request-id`, `404` -> `NotFound`/`NoSuchKey`/`NoSuchBucket`, `403` -> `AccessDenied`, `412` -> `PreconditionFailed`, `304` -> `NotModified`, never expecting an XML body on `HEAD`), and `RetryClass` classification. Unused dependencies (`bytes`, `base64`) are removed from `soko-s3-core/Cargo.toml`.
   - Pure read planning: `plan_range_chunks`, `plan_coalesced_ranges` (`CoalesceConfig::default()` = `64 KiB` / `8 MiB` / `256 KiB`; always merging fully contained intervals `last <= span.last` since they add zero span growth or overfetch), `validate_range_chunk` (case-insensitive `"bytes "` unit and OWS trim while preserving strict `206`, exact bounds/total, strong `ETag`, and duplicate-header rejection).
+  - Pure GraphQL document lexer, AST parser, complexity limiter, and strict read-only validator (`soko_s3_core::graphql`): zero new external crate dependencies; shared by `soko-server` (execution) and `soko-client`/`soko-reader` (client-side read-only document rejection before network I/O; see [design-graphql.md](./design-graphql.md)).
 - **Async SDK (`soko-client`) owns**:
   - Streaming bodies, replayable body sources for retries, connection pooling, concurrency scheduling, cancellation, configurable connect/TLS-handshake/request timeouts, backoff budgets, and disk staging.
 
@@ -71,10 +72,10 @@ impl S3Protocol {
 - Pluggable `AsyncTransport` trait for custom proxies, alternative async runtimes, TLS transports, or deterministic mock tests.
 - Connection pool sized to match read concurrency (`max_idle_per_host >= concurrency`).
 - **SDK Builder Capability Guardrails**:
-  - `SokoClientBuilder` accepts a coarse `Capabilities` bitmask (`READ | WRITE | DELETE | LIST | ADMIN`, plus convenience `.read_only()`).
-  - Any operation outside the configured capabilities fails immediately in `soko-s3-core` before signing or issuing any network or local disk I/O (including upfront checks in `upload_file` and `CachedClient::get_object`).
-  - A thin `ReadOnlyClient` wrapper exposes only read/head/range/streaming methods at compile time for read-only consumer services.
-  - Note: SDK capability restrictions are an application-side guardrail against accidental misuse; actual security enforcement is performed on the server via per-key capability bitmasks verified after SigV4 authentication.
+  - `SokoClientBuilder` accepts a coarse `Capabilities` bitmask (`READ | WRITE | DELETE | LIST | ADMIN`, plus convenience `.read_only()` for `can_read` and `.read_and_list()` for `can_read | can_list`).
+  - Any operation outside the configured capabilities fails immediately in `soko-s3-core` before signing or issuing any network or local disk I/O (including upfront checks in `upload_file`, `CachedClient::get_object`, and GraphQL mutation APIs).
+  - A thin `ReadOnlyClient` wrapper exposes only read/head/list/range/streaming/bench/read-only-GraphQL methods at compile time for read-only consumer services and the `soko-reader` CLI binary.
+  - Note: SDK capability restrictions and `soko-reader` CLI restrictions are client-side guardrails; actual security enforcement is performed on `soko-server` via per-key capability bitmasks and bucket allowlists verified after SigV4 authentication.
 
 ### Read-Optimized APIs
 
@@ -113,12 +114,12 @@ impl S3Protocol {
    - Sends `If-None-Match: <etag>`; on `304 Not Modified`, serves from local cache with zero payload transfer.
 
 5. **Listing, Write & Multipart Upload Support**
-   - `list_objects_v2_page` (taking `ListObjectsV2Input { prefix, delimiter, max_keys, continuation_token, start_after }` and returning parsed `ListObjectsV2Result`, alongside backwards-compatible `list_objects_v2`) enables multi-page pagination in both SDK and `soko-client ls`.
+   - `list_objects_v2_page` (taking `ListObjectsV2Input { prefix, delimiter, max_keys, continuation_token, start_after }` and returning parsed `ListObjectsV2Result`, alongside backwards-compatible `list_objects_v2`) enables multi-page pagination in both SDK and `soko` / `soko-reader` `ls`.
    - `put_object` for single-shot uploads.
-   - `upload_file` (known-size files) vs `upload_reader` (unknown-length streams, used by `soko-client put -`):
+   - `upload_file` (known-size files) vs `upload_reader` (unknown-length streams, used by `soko put -`):
      - Both check `PutObject`/`MultipartUpload` capability guardrails upfront before disk or network I/O.
      - **Known-size file scaling (`upload_file`)**: reads file metadata size upfront; if `file_size <= multipart_threshold` (default `8 MiB`), issues a single `PutObject`; otherwise starts from default `8 MiB` part size and **automatically scales up** `part_size = max(configured_part_size, 5 MiB, ceil(file_size / 10_000))` to stay within S3's `10,000`-part ceiling, running bounded concurrent `UploadPart` calls (`O(concurrency * part_size)` peak memory) with replayable file slices on retry.
-     - **Bounded unknown-length streaming contract (`upload_reader` / `soko-client put -`)**: because final length is unavailable once early parts are committed on a non-seekable stream, `upload_reader` does **not** apply retroactive `ceil(file_size / 10_000)` scaling. Instead, it uses a fixed stream part size `stream_part_size = max(configured_part_size, 5 MiB)` (default `8 MiB`, configurable via `UploadOptions::part_size`) and enforces strict upfront option validation **before** reading any byte from the stream:
+     - **Bounded unknown-length streaming contract (`upload_reader` / `soko put -`)**: because final length is unavailable once early parts are committed on a non-seekable stream, `upload_reader` does **not** apply retroactive `ceil(file_size / 10_000)` scaling. Instead, it uses a fixed stream part size `stream_part_size = max(configured_part_size, 5 MiB)` (default `8 MiB`, configurable via `UploadOptions::part_size`) and enforces strict upfront option validation **before** reading any byte from the stream:
        - **Upfront Option Validation & Exact Bounded Memory Contract**: Before reading from the stream, `upload_reader` validates `stream_part_size <= 5 GiB` (S3 maximum part size), `concurrency >= 1`, and **`options.multipart_threshold <= stream_part_size`** (rejecting configurations such as `multipart_threshold = 1 GiB` with `part_size = 8 MiB` immediately with `ClientError::InvalidInput` / CLI exit code `2` before allocating or reading). Under this validated contract, pre-multipart threshold detection buffers at most `multipart_threshold + 1 <= stream_part_size + 1` bytes (including 1-byte lookahead) and multipart streaming holds at most `concurrency * stream_part_size + 1` bytes (including 1-byte exact-cap lookahead), bounding peak RAM across both phases strictly to `<= concurrency * stream_part_size + 1` bytes.
        - **Single-PUT Threshold vs Multipart Stream Ceiling**: Single-PUT mode applies strictly to streams ending at `<= multipart_threshold` (default `8 MiB` = `8,388,608` bytes). Multipart streaming supports up to `MAX_MULTIPART_PARTS * stream_part_size` bytes: at the default `8 MiB` part size, `10_000 * 8 MiB` = **`83,886,080,000` bytes (`78.125 GiB`)** (scaling proportionally when a larger valid `part_size` up to `5 GiB` is explicitly configured).
        1. Reads incrementally up to `multipart_threshold + 1` bytes: if EOF occurs at `<= multipart_threshold`, issues a single `PutObject`.
@@ -127,6 +128,11 @@ impl S3Protocol {
        4. On any mid-stream read error after initiating multipart upload, cancels/drains in-flight uploads, issues `AbortMultipartUpload`, and returns an error (CLI exit code `1`).
      - **Multipart Completion & Regression Coverage**: Parses `CompleteMultipartUpload` XML even on HTTP `200` to detect S3's embedded `<Error>` responses, retrying retryable embedded errors (per `classify_retry`) within `max_retries` before issuing `AbortMultipartUpload` (draining its response) on unrecoverable failure. Deterministic regression tests (using a reduced injectable `max_parts` cap for `upload_reader` alongside independent `upload_file` scaling tests) MUST cover: nondefault-threshold validation & bounding (rejecting `multipart_threshold > stream_part_size` such as `1 GiB` threshold with `8 MiB` part size before reading any bytes, plus a valid smaller nondefault `multipart_threshold < stream_part_size` confirming pre-multipart buffering stays within `multipart_threshold + 1` bytes), threshold boundary (`<= threshold` single PUT vs `> threshold` multipart), final short part, exact-cap EOF success with byte-for-byte verification, 1-excess-byte overflow (verifying zero illegal part `N+1` requests, `AbortMultipartUpload` execution, and no truncated object), and mid-stream read-failure abort.
    - `run_bench_read`: enforces `If-Match: <etag>` and length/ETag validation on `0`-byte sequential benchmarks, and rejects combining `BenchProfile::Tail` with `range.is_some()` in the SDK as well as the CLI.
+
+6. **GraphQL Client APIs (`graphql.rs`) & Split CLI Binaries (`soko` / `soko-reader`)**
+   - `SokoClient` exposes raw GraphQL execution (`graphql_query`, `graphql_mutate`, `graphql_execute` with optional JSON `variables` and `operation_name`) and typed bucket/object GraphQL operations (`graphql_list_buckets`, `graphql_bucket`, `graphql_list_objects`, `graphql_head_object`, `graphql_get_object`, `graphql_create_bucket`, `graphql_delete_bucket`, `graphql_put_object`, `graphql_delete_object`) signed via SigV4 (`ExactSha256`) over `AsyncTransport` (`POST <endpoint>/graphql`).
+   - `ReadOnlyClient` exposes only read-only GraphQL methods (`graphql_query` + typed read queries) and never exposes mutations at compile time. `graphql_query` unconditionally runs `soko_s3_core::graphql::validate_read_only_document` before sending any HTTP request.
+   - `crates/soko-client` builds two binaries (`soko` read+write and `soko-reader` strictly read-only, replacing the legacy `soko-client` binary target), backed by split `src/cli/` submodules (`mod.rs`, `common.rs`, `reader.rs`, `rw.rs`, `graphql.rs`). See [design-graphql.md](./design-graphql.md) and [command.md](./command.md).
 
 ---
 

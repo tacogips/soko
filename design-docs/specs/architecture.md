@@ -1,6 +1,6 @@
 # Architecture Design
 
-This document defines the system architecture for `soko`, a self-hosted, single-node, S3-compatible object/file storage server optimized for file reads, and `soko-client`, its companion Sans I/O + async S3 client SDK and CLI.
+This document defines the system architecture for `soko`, a self-hosted, single-node, S3-compatible and GraphQL-enabled object/file storage server (`soko-server`) optimized for file reads, and `soko-client`, its companion Sans I/O + async client SDK and CLI binaries (`soko` read+write and `soko-reader` strictly read-only).
 
 ## Overview
 
@@ -12,7 +12,7 @@ This document defines the system architecture for `soko`, a self-hosted, single-
 
 | Category | Scope |
 |----------|-------|
-| **Goals** | Self-hosted single-node S3-compatible server; fast `GET` / `HEAD` / `Range GET`; low-copy or zero-copy read paths; RAM-resident metadata index backed by `redb`; immutable object storage with optional packed storage for small objects; HTTP caching (`ETag`, `If-None-Match`, `If-Match`, `Keep-Alive`); optional non-mutating derivative generation (thumbnails, linearized PDFs); Sans I/O + async `soko-client` SDK and CLI |
+| **Goals** | Self-hosted single-node S3-compatible and GraphQL (`POST /graphql`) server (`soko-server`); fast `GET` / `HEAD` / `Range GET`; low-copy or zero-copy read paths; RAM-resident metadata index backed by `redb`; immutable object storage with optional packed storage for small objects; HTTP caching (`ETag`, `If-None-Match`, `If-Match`, `Keep-Alive`); optional non-mutating derivative generation (thumbnails, linearized PDFs); Sans I/O + async `soko-client` SDK with `soko` (read+write) and `soko-reader` (strictly read-only) CLI binaries |
 | **Non-Goals** | Full-text, tag, or secondary-index search optimization; distributed replication, sharding, or Raft/Paxos consensus; erasure coding; IAM policy engine beyond static SigV4 access keys and bucket-level policies; transparent mutation of uploaded objects |
 
 ---
@@ -26,31 +26,33 @@ soko/
 ├── Cargo.toml                  # Virtual workspace root (members = ["crates/*"])
 ├── mise.toml                   # Workspace tasks (build/test/clippy/fmt/verify:lean)
 ├── crates/
-│   ├── soko-s3-core/           # Sans I/O S3 protocol, SigV4, Range parser, XML codecs
+│   ├── soko-s3-core/           # Sans I/O S3 protocol, SigV4, Range parser, XML codecs, GraphQL lexer/parser/read-only validator
 │   ├── soko-storage/           # Metadata engine (redb + DashMap), immutable & packed storage, FD seam
-│   ├── soko-server/            # Hyper/Tokio S3 HTTP server, soko binary (bin: soko)
-│   └── soko-client/            # Async S3 SDK (lib: soko_client) + CLI binary (bin: soko-client)
+│   ├── soko-auth/              # SQLite auth, users, sessions, dynamic S3 access keys, adapter mounts
+│   ├── soko-adapters/          # Pluggable LocalDir and SFTP storage adapters
+│   ├── soko-server/            # Hyper/Tokio S3 + GraphQL HTTP server (bin: soko-server)
+│   └── soko-client/            # Async S3 + GraphQL SDK (lib: soko_client) + CLI binaries (bin: soko, bin: soko-reader)
 ├── design-docs/                # Architecture, CLI, notes, references, user-qa
 ├── impl-plans/                 # Implementation plans
 └── verification/               # Lean 4 formal specifications and proofs
 ```
 
-Using a virtual workspace avoids binary-name collisions on `soko`, ensures root Cargo commands (`cargo build`, `cargo nextest run`, `cargo clippy --all-targets`, `cargo fmt`) cover all four crates by default, and aligns `mise.toml` (`[tasks.run]` targets `cargo run --bin soko`). Sharing `soko-s3-core` guarantees identical SigV4 canonicalization, RFC 9110 `Range` semantics, ETag formatting, and bucket/key validation across both server and client.
+Using a virtual workspace ensures root Cargo commands (`cargo build`, `cargo nextest run`, `cargo clippy --all-targets`, `cargo fmt`) cover all workspace crates by default, avoids binary-name collisions across `soko-server`, `soko`, and `soko-reader`, and aligns `mise.toml` (`[tasks.run]` targets `cargo run --bin soko-server`). Sharing `soko-s3-core` guarantees identical SigV4 canonicalization, RFC 9110 `Range` semantics, ETag formatting, bucket/key validation, and GraphQL document parsing across both server and client.
 
 ---
 
-## Server Architecture (`soko`)
+## Server Architecture (`soko-server`)
 
 ### High-Level Request Flow
 
 ```text
-Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
+Client (DuckDB / PDF.js / Browser / soko / soko-reader / AWS SDK)
    │  HTTP/1.1 Keep-Alive (or built-in rustls TLS + HTTP/2 / reverse proxy)
    ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ HTTP & S3 Protocol Layer (hyper + tokio + optional rustls)  │
-│  - SigV4 Auth & Presigned URL Verification                  │
-│  - Path-style & Virtual-host-style Routing                  │
+│ HTTP, S3 & GraphQL Protocol Layer (hyper + tokio + rustls)  │
+│  - SigV4 Auth (static + soko-auth SQLite) & Presigned URLs  │
+│  - Path-style & Virtual-host-style Routing + POST /graphql  │
 │  - Range Header & Conditional Request (ETag/IMS) Evaluation │
 │  - HTTP/2 :authority -> Host Normalization (TLS ALPN h2)    │
 └──────────────────────────┬──────────────────────────────────┘
@@ -89,7 +91,7 @@ Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
 
 2. **HTTP, S3 API, TLS/HTTP/2, and Coarse Capability Auth Layer (`soko-server` + `soko-s3-core`)**
    - Built on `hyper` + `tokio` with HTTP/1.1 Keep-Alive enabled by default and bounded concurrent connection/maintenance admission tied to the server's `RLIMIT_NOFILE` reserve budget (acquiring a `ConnectionPermit` before accepting each socket, holding it through TLS handshake, keep-alive/HTTP/2 multiplexing, blocking `fast_read`/`sendfile` transfers, and socket drop so `TcpStream` always drops strictly before `ConnectionPermit` releases — including on shutdown abort — pausing `accept()` under saturation, and acquiring multi-open storage/maintenance permits atomically all-or-nothing outside the publication lock; see [design-storage-engine.md](./design-storage-engine.md#reader-pinning--reclamation-safety)).
-   - **Listener & Handshake Resilience**: Transient `TcpListener::accept()` OS errors (e.g., `ECONNABORTED`, `ECONNRESET`, `EMFILE`/`ENFILE`) MUST be logged (with brief backoff on FD exhaustion) and retried rather than killing the accept loop; fatal listener exit propagates to `soko serve` shutdown instead of leaving the process hung. TLS handshakes (`tokio-rustls` `acceptor.accept`) MUST enforce a bounded timeout (default `10s`) so stalled peers cannot pin `ConnectionPermit` slots indefinitely.
+   - **Listener & Handshake Resilience**: Transient `TcpListener::accept()` OS errors (e.g., `ECONNABORTED`, `ECONNRESET`, `EMFILE`/`ENFILE`) MUST be logged (with brief backoff on FD exhaustion) and retried rather than killing the accept loop; fatal listener exit propagates to `soko-server serve` shutdown instead of leaving the process hung. TLS handshakes (`tokio-rustls` `acceptor.accept`) MUST enforce a bounded timeout (default `10s`) so stalled peers cannot pin `ConnectionPermit` slots indefinitely.
    - **Built-in TLS & HTTP/2 (Phase 2)**: Optional `--tls-cert` + `--tls-key` (PEM certificate chain and private key, required as a pair; half-specified fails with exit code `2`) enables `rustls` TLS termination via `tokio-rustls` advertising ALPN `["h2", "http/1.1"]` and serving both HTTP/2 and HTTP/1.1 through Hyper (`hyper-util` auto builder) over `pread` streaming. PEM parsing uses `rustls-pki-types` (`PemObject`) directly rather than the unmaintained `rustls-pemfile` crate.
    - **Unified TLS Unsigned-Payload Policy & Streaming Bounds**: Negotiated TLS transport state (`is_tls`, derived strictly from the server's TLS acceptor and never from untrusted request headers) combines with the explicit `--allow-unsigned-payload` opt-in into one effective decision `effective_allow_unsigned_body = is_tls || config.allow_unsigned_payload`. That single decision MUST be propagated consistently through **both** SigV4 header verification (`verify_request`) **and** request body verification (`PayloadVerifier::new`) for all four body-carrying operations (`PutObject`, `UploadPart`, `CompleteMultipartUpload`, and `DeleteObjects`) over both HTTP/1.1 and HTTP/2. Plaintext HTTP/1.1 retains its fail-closed default (`allow_unsigned_payload = false`, requiring explicit opt-in), and all `Content-MD5` checks, `ExactSha256` digest checks, `StreamingSigV4` chunk signature verification, and coarse capability authorization checks remain strictly enforced. `StreamingSigV4Verifier` enforces a hard per-chunk memory cap (`MAX_STREAMING_CHUNK_BYTES = 16 MiB`), `verified_xml` rejects `StreamingSigV4` requests whose declared `x-amz-decoded-content-length > MAX_XML_BODY` (`4 MiB`) upfront before buffering wire bytes, and `PutObject` uses the decoded length (`x-amz-decoded-content-length` under `StreamingSigV4`, `Content-Length` otherwise) for packed-vs-blob routing, preallocation, and `cold_write_threshold`.
    - **Soko-Owned HTTP-Version-Aware `Host` Validation & HTTP/2 `:authority` Normalization**: Because pinned `hyper 1.13.0`'s HTTP/1 parser does not reject origin-form HTTP/1.1 requests lacking a `Host` header, `soko-server` MUST enforce HTTP-version-aware validation of the original request's `Host` field inside `process_request` **before** `:authority` normalization (`normalize_request_host`) or S3 routing:
@@ -134,14 +136,14 @@ Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
 
 5. **Hybrid Storage Engine**
    - **Immutable Blobs (`size >= packed_threshold_bytes`, or `packed_threshold_bytes == 0`)**: Stored under `storage/objects/<h0>/<object-id>` (1-level 256-shard fanout `00..ff` with permanently pinned directory FDs for `*at` syscalls, 32-char lowercase hex safe on case-insensitive APFS), written to `storage/tmp/` (with best-effort preallocation when length is known), synced via `PlatformIo`, atomically renamed via `renameat`, and published under a serialized `redb` -> `DashMap` lock. Readers acquire a `LocationLease` pin at lookup time (before opening an FD); superseded blobs are unlinked and evicted from the FD cache only once unreferenced and all reader leases drop.
-   - **Packed Object Storage (`size < packed_threshold_bytes`, default `1 MiB` in `soko serve`, `0` disables)**: Small objects are appended with a self-describing CRC32C record header and synced to segment files (`storage/segments/seg-00000001.dat`, with `segments_dir_fd` synced on segment creation) before metadata commit. Metadata stores `(segment_id, offset, length)` with `offset` pointing to the raw payload start. Startup first runs a non-destructive preflight validating every committed `ObjectLocation::Packed` reference against `SEGMENTS` and on-disk segment files (failing fast and preserving all files untouched on missing/retired/out-of-bounds/short segment references), and only then truncates valid trailing uncommitted bytes and unlinks genuinely unreferenced retired/orphan segments. Online background compaction and offline `soko compact` read sealed/eligible segments with `F_NOCACHE`/`DONTNEED`, write and sync replacement segments, relocate unmodified `(generation, location)` entries in a single `redb` batch + `DashMap` update, and retire old segments only after reader leases drain. `soko verify` validates both blobs and packed segment bounds/headers/CRC32C checksums without mutating disk state.
+   - **Packed Object Storage (`size < packed_threshold_bytes`, default `1 MiB` in `soko-server serve`, `0` disables)**: Small objects are appended with a self-describing CRC32C record header and synced to segment files (`storage/segments/seg-00000001.dat`, with `segments_dir_fd` synced on segment creation) before metadata commit. Metadata stores `(segment_id, offset, length)` with `offset` pointing to the raw payload start. Startup first runs a non-destructive preflight validating every committed `ObjectLocation::Packed` reference against `SEGMENTS` and on-disk segment files (failing fast and preserving all files untouched on missing/retired/out-of-bounds/short segment references), and only then truncates valid trailing uncommitted bytes and unlinks genuinely unreferenced retired/orphan segments. Online background compaction and offline `soko-server compact` read sealed/eligible segments with `F_NOCACHE`/`DONTNEED`, write and sync replacement segments, relocate unmodified `(generation, location)` entries in a single `redb` batch + `DashMap` update, and retire old segments only after reader leases drain. `soko-server verify` validates both blobs and packed segment bounds/headers/CRC32C checksums without mutating disk state.
    - Detailed design: see [design-storage-engine.md](./design-storage-engine.md).
 
 6. **Derivative / Preview Pipeline (Optional, Non-Mutating, Phase 2)**
    - **Opt-in & Strictly Non-Mutating**: Disabled by default (`--derivatives-enabled` / `[derivatives] enabled = true`). Uploaded originals are never modified in place (preserving strict S3 ETag, size, and byte-for-byte immutability).
    - **Target Namespace, Trusted Ownership, and Atomic Collision Guard**:
      - Generated artifacts are published asynchronously into either a configured dedicated derived bucket (`--derivatives-bucket <bucket>`, key `<src_bucket>/<src_key>/<artifact>`) or a same-bucket reserved prefix (`--derivatives-prefix`, default `_soko_derived/`, key `<prefix><src_key>/<artifact>`).
-     - Worker ownership is recorded in an **internal, storage-trusted metadata field** on `ObjectMeta` (`derived_source: Option<DerivedSource { src_bucket, src_bucket_id, src_key, src_generation }>`, defaulted to `None` for CBOR compatibility), where `src_bucket_id: [u8; 16]` binds provenance to the **exact source bucket instance** created by `create_bucket` (each bucket creation allocates a fresh non-zero random 128-bit `BucketMeta.bucket_id`, with `[0u8; 16]` serde default for legacy Phase 1 records so recreating a deleted bucket under the same name always produces a distinct `bucket_id` without blocking ordinary bucket recreation). **One-Time Durable Upgrade Assignment for Existing Phase 1 Buckets**: During normal writable startup (`StorageEngine::open`, never during read-only `soko verify`) AND defensively via a serialized writable `ensure_bucket_id(src_bucket)` transaction before any cross-bucket derivative job binds provenance, any existing bucket row whose decoded `bucket_id == [0u8; 16]` is assigned a single durable non-zero random 128-bit `bucket_id` once (preserving `created_at`, `public_read`, and all existing bucket objects untouched; established non-zero IDs are never reassigned). If assignment fails or the source bucket is missing, the derivative job fails closed and skips publication (never binding a zero ID). S3 HTTP write APIs (`PutObject`, `CopyObject`, `CompleteMultipartUpload`) ALWAYS persist `derived_source = None`; client-supplied `x-amz-meta-*` headers (including any `x-amz-meta-soko-derived` header) are **never** trusted as proof of worker ownership.
+     - Worker ownership is recorded in an **internal, storage-trusted metadata field** on `ObjectMeta` (`derived_source: Option<DerivedSource { src_bucket, src_bucket_id, src_key, src_generation }>`, defaulted to `None` for CBOR compatibility), where `src_bucket_id: [u8; 16]` binds provenance to the **exact source bucket instance** created by `create_bucket` (each bucket creation allocates a fresh non-zero random 128-bit `BucketMeta.bucket_id`, with `[0u8; 16]` serde default for legacy Phase 1 records so recreating a deleted bucket under the same name always produces a distinct `bucket_id` without blocking ordinary bucket recreation). **One-Time Durable Upgrade Assignment for Existing Phase 1 Buckets**: During normal writable startup (`StorageEngine::open`, never during read-only `soko-server verify`) AND defensively via a serialized writable `ensure_bucket_id(src_bucket)` transaction before any cross-bucket derivative job binds provenance, any existing bucket row whose decoded `bucket_id == [0u8; 16]` is assigned a single durable non-zero random 128-bit `bucket_id` once (preserving `created_at`, `public_read`, and all existing bucket objects untouched; established non-zero IDs are never reassigned). If assignment fails or the source bucket is missing, the derivative job fails closed and skips publication (never binding a zero ID). S3 HTTP write APIs (`PutObject`, `CopyObject`, `CompleteMultipartUpload`) and GraphQL `putObject` ALWAYS persist `derived_source = None`; client-supplied `x-amz-meta-*` headers (including any `x-amz-meta-soko-derived` header) are **never** trusted as proof of worker ownership.
      - **Atomic Destination & Live-Instance Precondition (Packed and Blob, Including Vacant Keys)**: Under the serialized `publication` lock and inside the same `redb` write transaction, BOTH packed (`put_packed`) and blob (`publish_blob_with_derived`) derivative publication MUST unconditionally validate — **including when publishing to a vacant destination key** — that: (1) `derived_source.src_bucket_id != [0u8; 16]` and `expected_dst_bucket_id != [0u8; 16]`, (2) the live `src_bucket` row still exists with `live_src_bucket.bucket_id == derived_source.src_bucket_id`, AND (3) the live `dst_bucket` row still exists with `live_dst_bucket.bucket_id == expected_dst_bucket_id` (captured when the worker validated same-bucket identity or dedicated-bucket audience containment). Only if those live-instance checks pass may publication proceed when either (a) no object exists at that destination key, or (b) the existing destination object carries trusted `derived_source = Some(prev)` for the same `(src_bucket, src_key)` where either `(prev.src_bucket_id == job.src_bucket_id && prev.src_generation <= job.src_generation)` (in-instance refresh) or `prev.src_bucket_id` is stale (does not match any live `src_bucket` instance, allowing a replacement bucket's new upload to replace an orphaned inaccessible worker artifact without ever touching ordinary objects). If an ordinary object (`derived_source = None`) already exists at the destination key or either bucket instance changed/disappeared, publication is rejected with a warning log and the destination bucket and any existing ordinary object (bytes and `ETag`) remain untouched.
      - **Recursion Guard**: Never enqueue derivative jobs for objects written to `target_bucket`, under the configured `prefix` (when in same-bucket mode), or published with internal `derived_source.is_some()`.
    - **Source-to-Destination Read-Audience Containment (Fail-Closed at Publication AND Serving)**:
@@ -154,16 +156,24 @@ Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
    - **Bounded Non-Blocking Execution & End-to-End TOCTOU-Free Instance Binding**: Enqueued onto a bounded async channel after original commit (`try_send` drops with warning if saturated so `PUT` latency is never blocked). Workers MUST bind the source via `ensure_bucket_id(src_bucket)` + `get_pinned_with_bucket(src_bucket, src_key)` (requiring `BucketReadSnapshot::Present { bucket: src_bucket_meta, object: Some(pinned) }` with non-zero `src_bucket_id` and `pinned.meta.generation == job.generation`, skipping cleanly on `MissingBucket` or absent/stale object), capture the non-zero `expected_dst_bucket_id` (`src_bucket_meta.bucket_id` in same-bucket mode, or the live `dst_bucket_meta.bucket_id` inspected during the dedicated-bucket audience-containment check), and pass both `(derived_source, expected_dst_bucket_id)` to `put_packed` / `publish_blob_with_derived` so the serialized commit transaction re-verifies both live source and live destination `bucket_id`s (even on a vacant destination key) before publishing. Deleting and recreating either `src_bucket` or `dst_bucket` after worker pin or audience validation therefore fails closed on both packed and blob paths.
    - Already-compressed media (JPEG, PNG, WebP, PDF) is stored uncompressed at the storage layer to preserve direct byte-range addressing and avoid wasted CPU.
 
+7. **GraphQL HTTP Endpoint (`POST /graphql`)**
+   - Served on the primary S3 HTTP/HTTPS listener (`--listen`) for exact `POST /graphql` with no query string (bypassing `fast_read` cleanly into Hyper and maintaining zero collision with S3 routes, including a bucket named `graphql`).
+   - Reuses the shared zero-dependency Sans I/O GraphQL lexer/parser from `soko-s3-core::graphql`, SigV4 authentication (`verify_and_lookup_key`, covering static keys and `soko-auth` SQLite dynamic keys, plus body digest verification), operation-level mutation gating, per-resolver `authorize_server` capability/bucket-scope checks, cross-bucket derivative provenance filtering, mounted adapter dispatch, and bounded inline object content (`--graphql-max-object-bytes`, default `4 MiB`, with UTF-8/base64 encoding and `offset`/`length` slicing).
+   - Detailed design: see [design-graphql.md](./design-graphql.md).
+
 ---
 
-## Client Architecture (`soko-client`)
+## Client Architecture (`soko-client`, `soko`, `soko-reader`)
 
-`soko-client` is designed as a standalone S3-compatible client stack useful against both `soko` and any S3-compatible endpoint (AWS S3, MinIO, R2, RustFS).
+`soko-client` is designed as a standalone S3-compatible and GraphQL client stack useful against both `soko-server` and any S3-compatible endpoint (AWS S3, MinIO, R2, RustFS).
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│ soko-client CLI (bin: soko-client)                       │
-│  - get / cat / head / put / rm / ls / presign / bench    │
+│ Client CLIs (bin: soko [R/W], bin: soko-reader [RO])     │
+│  - soko-reader: get/cat/head/ls/presign(GET|HEAD)/bench  │
+│                 + gql read & read-only query             │
+│  - soko: all soko-reader ops + put/rm/mb/rb/presign(RW)  │
+│          + gql write & raw mutation                      │
 └──────────────────────────┬───────────────────────────────┘
                            ▼
 ┌──────────────────────────────────────────────────────────┐
@@ -173,6 +183,7 @@ Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
 │  - Streaming Reader & Prefetching (Parquet/PDF tails)    │
 │  - Conditional ETag Cache (If-None-Match -> 304)         │
 │  - Concurrent Multipart Uploader & Retry/Backoff         │
+│  - Typed & Raw GraphQL Client + ReadOnlyClient Facade    │
 └──────────────────────────┬───────────────────────────────┘
                            ▼
 ┌──────────────────────────────────────────────────────────┐
@@ -181,10 +192,11 @@ Client (DuckDB / PDF.js / Browser / soko-client / AWS SDK)
 │  - AWS SigV4 Signer & Presigned URL Builder              │
 │  - S3 Request Builders & XML Response/Error Parsers      │
 │  - Range Partitioner & Retry Classifier                  │
+│  - GraphQL Lexer, AST Parser & Read-Only Validator       │
 └──────────────────────────────────────────────────────────┘
 ```
 
-Detailed design: see [design-soko-client.md](./design-soko-client.md).
+Detailed design: see [design-soko-client.md](./design-soko-client.md) and [design-graphql.md](./design-graphql.md).
 
 ---
 
@@ -230,8 +242,10 @@ Following the benchmark-first priority order:
 
 ## Related Documents
 
+- [GraphQL API & CLI Split Design](./design-graphql.md)
 - [Storage Engine Design](./design-storage-engine.md)
 - [soko-client Design](./design-soko-client.md)
+- [Web GUI, SQLite Auth & Storage Adapters Design](./design-gui-auth-adapters.md)
 - [CLI Command Design](./command.md)
 - [Design Notes & Research](./notes.md)
 - [External References](../references/README.md)
