@@ -1,6 +1,6 @@
 # Server GraphQL Endpoint (`POST /graphql`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `graphql-server-endpoint`
 **Design Reference**: `design-docs/specs/design-graphql.md#2-http-endpoint-routing-and-bounds-soko-server`, `#3-authentication-and-authorization-model-graphql`, `#4-graphql-schema-definition`, `#8-verification-strategy`
 **Created**: 2026-12-10
@@ -179,34 +179,70 @@ All 9 resolvers (`buckets`, `bucket`, `objects`, `headObject`, `object`, `create
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Startup split | `crates/soko-server/src/server_startup.rs` | NOT_STARTED | `graphql_api.rs` |
-| Server dispatch | `crates/soko-server/src/server.rs` | NOT_STARTED | `graphql_api.rs` |
-| HTTP & auth entry | `crates/soko-server/src/graphql/mod.rs` | NOT_STARTED | `graphql_security_bounds.rs` |
-| ExecutionBudget | `crates/soko-server/src/graphql/budget.rs` | NOT_STARTED | `graphql_security_bounds.rs` |
-| Validation & UInt64 | `crates/soko-server/src/graphql/validate.rs` | NOT_STARTED | `graphql_api.rs`, `graphql_security_bounds.rs` |
-| Executor | `crates/soko-server/src/graphql/executor.rs` | NOT_STARTED | `graphql_api.rs` |
-| Resolvers | `crates/soko-server/src/graphql/resolvers.rs` | NOT_STARTED | `graphql_api.rs`, `graphql_security_bounds.rs` |
+| Bounded storage buckets | `crates/soko-storage/src/operations.rs` | NOT_STARTED | `list_buckets_bounded` unit tests |
+| Bounded mount registry | `crates/soko-adapters/src/lib.rs` | NOT_STARTED | `list_bounded` unit tests |
+| Startup split | `crates/soko-server/src/server_startup.rs` | IN_PROGRESS | `graphql_api.rs` |
+| Server dispatch | `crates/soko-server/src/server.rs` | IN_PROGRESS | `graphql_api.rs` |
+| HTTP & auth entry | `crates/soko-server/src/graphql/mod.rs` | IN_PROGRESS | `graphql_security_bounds.rs` |
+| ExecutionBudget | `crates/soko-server/src/graphql/budget.rs` | IN_PROGRESS | `graphql_security_bounds.rs` |
+| Validation & UInt64 | `crates/soko-server/src/graphql/validate.rs` | IN_PROGRESS | `graphql_api.rs`, `graphql_security_bounds.rs` |
+| Executor | `crates/soko-server/src/graphql/executor.rs` | IN_PROGRESS | `graphql_api.rs` |
+| Resolvers | `crates/soko-server/src/graphql/resolvers.rs` | IN_PROGRESS | `graphql_api.rs`, `graphql_security_bounds.rs` |
 
 ## Dependencies
 
 | Plan | Depends On | Status |
 |------|------------|--------|
-| `graphql-server-endpoint` | `graphql-core-parser`, `server-rename-and-config` | BLOCKED |
+| `graphql-server-endpoint` | `graphql-core-parser`, `server-rename-and-config` | Accepted in dispatch |
 
 ## Verification & Completion Criteria
 
 Run in foreground:
-1. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked` (exit 0, all tests pass).
-2. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --tests --locked -- -D warnings` (exit 0).
-3. `wc -l crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs` (every file `< 1000` lines).
+1. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --lib list_buckets_bounded --locked` (exit 0, bounded native bucket inventory unit tests pass).
+2. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-adapters --lib list_bounded --locked` (exit 0, bounded mount registry unit tests pass).
+3. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked` (exit 0, all tests including bounded `buckets`, SQLite `soko-auth` keys, and cross-bucket derivative provenance pass).
+4. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage -p soko-adapters -p soko-server --tests --locked -- -D warnings` (exit 0).
+5. `wc -l crates/soko-storage/src/operations.rs crates/soko-adapters/src/lib.rs crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs` (every file `< 1000` lines).
 
 Checklist:
+- [ ] `StorageEngine::list_buckets_bounded` and `MountRegistry::list_bounded` implemented and unit-tested without pre-allocating excess inventories
 - [ ] `POST /graphql` wired without S3 collision or `fast_read` regression
-- [ ] All Query & Mutation resolvers, auth, provenance, `UInt64`, metadata validation, and `ExecutionBudget` rules implemented
-- [ ] `graphql_api.rs` and `graphql_security_bounds.rs` passing
+- [ ] All Query & Mutation resolvers (using bounded bucket/mount enumeration and `AuthStore::get_mount`), auth (static + SQLite `soko-auth`), cross-bucket provenance, `UInt64`, metadata validation, and `ExecutionBudget` rules implemented
+- [ ] `graphql_api.rs` and `graphql_security_bounds.rs` (including bounded `buckets`, SQLite credentials, and cross-bucket provenance) passing on final source
 - [ ] Every touched file `< 1000` lines and progress log updated
 
+---
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+
+### Blocker Resolution
+
+- **Blocker**: `resolvers::buckets` (`crates/soko-server/src/graphql/resolvers.rs:79,106`) called unbounded `StorageEngine::list_buckets` (`crates/soko-storage/src/engine.rs:299`) and `MountRegistry::list` (`crates/soko-adapters/src/lib.rs:317`), allocating full native and mounted inventories before enforcing the `2,000`-item `ExecutionBudget` (`design-docs/specs/design-graphql.md:74`). Additionally, `resolvers::buckets` and `resolvers::bucket` called `AuthStore::list_mounts()` instead of targeted `AuthStore::get_mount(bucket)`.
+- **Decision**: Authorize exact additive write scope on `crates/soko-storage/src/operations.rs` (400 lines, keeping `crates/soko-storage/src/engine.rs` untouched at 945 lines) and `crates/soko-adapters/src/lib.rs` (508 lines). No write scope is needed on `crates/soko-auth/src/store.rs` because `AuthStore::get_mount(&self, bucket: &str)` already exists (`crates/soko-auth/src/store.rs:667`).
+
+### Additive Contract Specifications
+
+1. **`crates/soko-storage/src/operations.rs` (`impl StorageEngine`)**:
+   - Add `pub fn list_buckets_bounded<F>(&self, max_items: usize, mut predicate: F) -> Result<Option<Vec<(String, crate::meta::BucketMeta)>>, StorageError> where F: FnMut(&str) -> bool`.
+   - Open one redb read transaction on `meta::BUCKETS` (lexicographically ordered), skip entries where `!predicate(name)`, and immediately return `Ok(None)` upon seeing a matching entry when `buckets.len() == max_items` BEFORE decoding `BucketMeta` or pushing. Do not pre-allocate `Vec::with_capacity(max_items)`. Leave `StorageEngine::list_buckets` unchanged for existing S3 callers.
+   - Add `#[cfg(test)] mod tests` in `crates/soko-storage/src/operations.rs` testing exact limit (`Ok(Some)`), limit + 1 cutoff (`Ok(None)`), and predicate filtering (skipped entries do not count against `max_items`).
+2. **`crates/soko-adapters/src/lib.rs` (`MountRegistry`)**:
+   - Store mounts in `Arc<RwLock<BTreeMap<String, MountedBucket>>>` instead of `HashMap` so iteration is lexicographically ordered without per-call sorting. Keep `MountRegistry::list` returning `Vec<MountedBucket>` in lexicographic order.
+   - Add `#[must_use] pub fn list_bounded<F>(&self, max_items: usize, mut predicate: F) -> Option<Vec<MountedBucket>> where F: FnMut(&str) -> bool`. Skip `!predicate(name)`, return `None` immediately upon seeing a matching mount when `items.len() == max_items` BEFORE cloning remaining mounts, and do not pre-allocate `Vec::with_capacity(max_items)`.
+   - Add `#[cfg(test)] mod tests` in `crates/soko-adapters/src/lib.rs` testing exact limit, limit + 1 cutoff (`None`), predicate filtering, and sorted order.
+3. **`crates/soko-server/src/graphql/{budget.rs,resolvers.rs}` & `tests/graphql_security_bounds.rs`**:
+   - Expose `ExecutionBudget::remaining_list_items(&self) -> usize` in `budget.rs`.
+   - In `resolvers::buckets`: pass `budget.remaining_list_items()` to `engine.list_buckets_bounded(..., allowed)` (`None` -> `PAYLOAD_TOO_LARGE`), then pass `remaining.saturating_sub(native.len())` to `ctx.mounts.list_bounded(..., |name| allowed(name) && !native_names.contains(name))` (`None` -> `PAYLOAD_TOO_LARGE`), then resolve `createdAt` ONLY for those admitted mounts via `AuthStore::get_mount(&mount.bucket)` in one `spawn_blocking` call (and replace `store.list_mounts()` in `resolvers::bucket` with `store.get_mount(name)`).
+   - In `resolvers::objects`: cap listing fetch to `remaining_list_items.saturating_add(1)` (checking `budget.remaining_list_items()` before listing and charging list items + serialized bytes) so `objects` also never accumulates excess items beyond the operation budget.
+   - Add integration coverage in `crates/soko-server/tests/graphql_security_bounds.rs` for: (a) `buckets` exceeding `2,000` items (single or multi-alias `buckets`) returning `PAYLOAD_TOO_LARGE` via bounded APIs, (b) SQLite `soko-auth` read-only and bucket-scoped keys, and (c) cross-bucket derivative provenance enforcement on `headObject`, `object`, and `objects`.
+
 ## Progress Log
+
+### Session: 2026-12-10 (implementation)
+**Tasks Completed**: Startup extraction, endpoint and resolver drafts, and initial integration tests.
+**Tasks In Progress**: Security review and remaining coverage for SQLite credentials and cross-bucket provenance.
+**Verification**: The two integration targets passed 19 tests; clippy passed with `--locked -D warnings`; all touched Rust files are under 1000 lines. Logs are under `tmp/graphql-rw-and-cli-split-20261210-1/graphql-server-endpoint/`.
+**Blockers**: Bounded bucket enumeration requires changes to `crates/soko-storage/src/engine.rs` and `crates/soko-adapters/src/lib.rs`, outside this plan's authorized write paths. Both existing list APIs allocate complete inventories before GraphQL can enforce its item limit. Resume after a scope amendment and bounded APIs.
 
 ### Session: 2026-12-10
 **Tasks Completed**: Plan authored.

@@ -60,6 +60,10 @@
       {
         "decision": "Three-wave DAG: Wave 1 (graphql-core-parser, server-rename-and-config) -> Wave 2 (graphql-server-endpoint, graphql-client-sdk-cli) -> Wave 3 (graphql-e2e-and-migration), with explicit Wave 1 -> Wave 3 sharedPaths on the 4 cross-binary server E2E test files.",
         "rationale": "Renaming soko-server in Wave 1 prevents binary name collision when Wave 2 introduces the soko client binary; Wave 3 migrates cross-binary client lookups after Wave 2 publishes both soko and soko-reader."
+      },
+      {
+        "decision": "Amendment 2026-12-10 round 1: Authorize additive bounded bucket/mount inventory APIs in crates/soko-storage/src/operations.rs and crates/soko-adapters/src/lib.rs for graphql-server-endpoint.",
+        "rationale": "Unblocks graphql-server-endpoint by adding StorageEngine::list_buckets_bounded and BTreeMap-backed MountRegistry::list_bounded, using existing AuthStore::get_mount, bounding resolvers::objects against ExecutionBudget::remaining_list_items, and adding bounded buckets, SQLite soko-auth, and cross-bucket provenance regression tests while keeping engine.rs untouched and every file under 1000 lines."
       }
     ],
     "intentionalTradeoffs": [
@@ -96,89 +100,27 @@
       "impl-plans/active/graphql-e2e-and-migration.md"
     ]
   },
-  "plans": [
+  "acceptedDependencies": [
     {
       "planId": "graphql-core-parser",
       "planPath": "impl-plans/active/graphql-core-parser.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/soko-s3-core/src/lib.rs",
-        "crates/soko-s3-core/src/graphql/mod.rs",
-        "crates/soko-s3-core/src/graphql/lexer.rs",
-        "crates/soko-s3-core/src/graphql/parser.rs",
-        "crates/soko-s3-core/src/graphql/validate.rs",
-        "crates/soko-s3-core/tests/graphql_parser.rs",
-        "impl-plans/active/graphql-core-parser.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "Zero-dependency, #![forbid(unsafe_code)], Sans I/O GraphQL October 2021 lexer, AST parser, structural/complexity validator, UInt64 literal parser, S3 object-key dot-segment validator, and strict read-only/mutation guards implemented in crates/soko-s3-core/src/graphql/ and exported from lib.rs.",
-        "validate_read_only_document rejects any document containing a Mutation or Subscription operation even when operationName selects a Query, while accepting legitimate queries containing \"mutation\" in strings or comments.",
-        "Complexity limits (256 KiB doc, 16,384 tokens, depth 32, 1,024 selections), fragment cycle detection, surrogate-pair/block-string unescaping, and raw Int lexeme preservation for UInt64 implemented and tested.",
-        "cargo check, cargo test --test graphql_parser, and cargo clippy -- -D warnings pass with --locked and every file is strictly under 1000 lines."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p soko-s3-core --all-targets --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-s3-core --test graphql_parser --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-s3-core --all-targets --locked -- -D warnings",
-        "wc -l crates/soko-s3-core/src/graphql/*.rs crates/soko-s3-core/tests/graphql_parser.rs"
-      ]
+      "commit": "78d5b912ef32d1b9b8be9c8de1715a10b73e6c0a",
+      "provides": "Zero-dependency Sans I/O GraphQL October 2021 lexer, AST parser, complexity validator, UInt64 parser, S3 key dot-segment validator, and strict read-only/mutation guards in crates/soko-s3-core/src/graphql/."
     },
     {
       "planId": "server-rename-and-config",
       "planPath": "impl-plans/active/server-rename-and-config.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/soko-server/Cargo.toml",
-        "crates/soko-server/src/config.rs",
-        "crates/soko-server/src/cli.rs",
-        "mise.toml",
-        "crates/soko-server/tests/audit_server_hardening.rs",
-        "crates/soko-server/tests/e2e_adapters_and_auth.rs",
-        "crates/soko-server/tests/e2e_phase2_sendfile_packed.rs",
-        "crates/soko-server/tests/phase3_config_cli.rs",
-        "crates/soko-server/tests/server_cli.rs",
-        "impl-plans/active/server-rename-and-config.md"
-      ],
-      "sharedPaths": [
-        "crates/soko-server/tests/audit_e2e_final.rs",
-        "crates/soko-server/tests/e2e_cli.rs",
-        "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
-        "crates/soko-server/tests/e2e_phase3.rs"
-      ],
-      "sharedPathNotes": [
-        {
-          "path": "crates/soko-server/tests/audit_e2e_final.rs",
-          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
-        },
-        {
-          "path": "crates/soko-server/tests/e2e_cli.rs",
-          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
-        },
-        {
-          "path": "crates/soko-server/tests/e2e_phase2_tls_h2.rs",
-          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
-        },
-        {
-          "path": "crates/soko-server/tests/e2e_phase3.rs",
-          "intendedEdit": "Wave 1 updates env!(\"CARGO_BIN_EXE_soko\") to env!(\"CARGO_BIN_EXE_soko-server\") only, preserving .with_file_name(\"soko-client\") for Wave 3."
-        }
-      ],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "crates/soko-server binary target renamed from soko to soko-server in Cargo.toml, cli.rs, and mise.toml.",
-        "graphql_max_object_bytes (default 4,194,304, valid 1..=16,777,216), --graphql-max-object-bytes CLI flag, derived graphql_max_http_body_bytes() / graphql_max_response_bytes() helpers, and exit code 2 bounds validation implemented and tested.",
-        "All 9 crates/soko-server/tests/*.rs files updated from CARGO_BIN_EXE_soko to CARGO_BIN_EXE_soko-server while preserving .with_file_name(\"soko-client\") for Wave 3.",
-        "cargo check -p soko-server --all-targets --locked and config/CLI tests pass with zero stale CARGO_BIN_EXE_soko references."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true mise exec -- cargo check -p soko-server --all-targets --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --lib config::tests --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test server_cli --test phase3_config_cli --locked",
-        "! rg -n 'CARGO_BIN_EXE_soko\"' crates/soko-server/tests"
-      ]
+      "commit": "78d5b912ef32d1b9b8be9c8de1715a10b73e6c0a",
+      "provides": "Renamed crates/soko-server binary target to soko-server, added graphql_max_object_bytes config/CLI bounds and derived HTTP/response budget helpers, and updated server test CARGO_BIN_EXE_soko-server lookups."
     },
+    {
+      "planId": "graphql-client-sdk-cli",
+      "planPath": "impl-plans/active/graphql-client-sdk-cli.md",
+      "commit": "78d5b912ef32d1b9b8be9c8de1715a10b73e6c0a",
+      "provides": "Split crates/soko-client CLI into soko (read+write) and soko-reader (strict read-only) binaries, removed legacy soko-client binary, and implemented SokoClient/ReadOnlyClient GraphQL SDK with zero-network read-only validation."
+    }
+  ],
+  "plans": [
     {
       "planId": "graphql-server-endpoint",
       "planPath": "impl-plans/active/graphql-server-endpoint.md",
@@ -187,6 +129,8 @@
         "server-rename-and-config"
       ],
       "writePaths": [
+        "crates/soko-storage/src/operations.rs",
+        "crates/soko-adapters/src/lib.rs",
         "crates/soko-server/src/lib.rs",
         "crates/soko-server/src/server.rs",
         "crates/soko-server/src/server_startup.rs",
@@ -202,58 +146,18 @@
       "sharedPaths": [],
       "artifactRoots": [],
       "acceptanceCriteria": [
+        "StorageEngine::list_buckets_bounded in crates/soko-storage/src/operations.rs and BTreeMap-backed MountRegistry::list_bounded in crates/soko-adapters/src/lib.rs implemented and unit-tested without pre-allocating excess inventories, keeping engine.rs untouched.",
         "Startup helpers extracted into server_startup.rs so server.rs stays strictly under 1000 lines, and POST /graphql (exact path, no query string) intercepted after validate_and_normalize_request_host and before resolve_route without S3 collision or fast_read regression.",
-        "All 9 Query/Mutation resolvers implemented over both StorageEngine and MountRegistry + AuthStore (short-circuiting slice_len == 0 after head_object on mounted BucketAdapter buckets).",
-        "SigV4 + anonymous public-read auth, fail-closed invalid Authorization, operation-level mutation gate, anti-oracle per-resolver authorize_server, cross-bucket provenance, UInt64 scalar, pre-publication S3/HTTP metadata validation, and irreversible/pre-allocation ExecutionBudget implemented.",
-        "graphql_api and graphql_security_bounds integration tests and clippy pass with --locked and every touched file is strictly under 1000 lines."
+        "All 9 Query/Mutation resolvers implemented over StorageEngine and MountRegistry + AuthStore using list_buckets_bounded, list_bounded, AuthStore::get_mount, ExecutionBudget::remaining_list_items for objects, and slice_len == 0 short-circuiting on mounted BucketAdapter buckets.",
+        "SigV4 + anonymous public-read auth (static and SQLite soko-auth), fail-closed invalid Authorization, operation-level mutation gate, anti-oracle per-resolver authorize_server, cross-bucket provenance, UInt64 scalar, pre-publication S3/HTTP metadata validation, and irreversible/pre-allocation ExecutionBudget implemented.",
+        "list_buckets_bounded, list_bounded, graphql_api, and graphql_security_bounds tests (including bounded buckets, SQLite soko-auth, and cross-bucket provenance) and clippy pass with --locked and every touched file is strictly under 1000 lines."
       ],
       "verification": [
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --lib list_buckets_bounded --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-adapters --lib list_bounded --locked",
         "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-server --tests --locked -- -D warnings",
-        "wc -l crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs"
-      ]
-    },
-    {
-      "planId": "graphql-client-sdk-cli",
-      "planPath": "impl-plans/active/graphql-client-sdk-cli.md",
-      "dependsOn": [
-        "graphql-core-parser",
-        "server-rename-and-config"
-      ],
-      "writePaths": [
-        "crates/soko-client/Cargo.toml",
-        "crates/soko-client/src/lib.rs",
-        "crates/soko-client/src/transport.rs",
-        "crates/soko-client/src/graphql.rs",
-        "crates/soko-client/src/client.rs",
-        "crates/soko-client/src/cli.rs",
-        "crates/soko-client/src/main.rs",
-        "crates/soko-client/src/cli/mod.rs",
-        "crates/soko-client/src/cli/common.rs",
-        "crates/soko-client/src/cli/graphql.rs",
-        "crates/soko-client/src/cli/reader.rs",
-        "crates/soko-client/src/cli/rw.rs",
-        "crates/soko-client/src/bin/soko.rs",
-        "crates/soko-client/src/bin/soko_reader.rs",
-        "crates/soko-client/tests/audit_client_regressions.rs",
-        "crates/soko-client/tests/bench_read_profiles.rs",
-        "crates/soko-client/tests/client_cli.rs",
-        "crates/soko-client/tests/tls_http2.rs",
-        "crates/soko-client/tests/graphql_sdk_and_reader_cli.rs",
-        "impl-plans/active/graphql-client-sdk-cli.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "crates/soko-client exposes soko and soko-reader binaries and removes legacy soko-client binary target while preserving soko_client library crate.",
-        "SokoClient and ReadOnlyClient GraphQL SDK APIs implemented with SigV4 POST /graphql signing, UInt64 typing, at-most-once mutation execution, and zero-network client-side read-only document validation.",
-        "soko-reader strictly forbids all write subcommands, presign PUT/DELETE, and raw GraphQL mutations/subscriptions with exit code 2 and zero HTTP requests.",
-        "All soko-client tests (including graphql_sdk_and_reader_cli) and clippy pass with --locked, and every touched/created file (including audit_client_regressions.rs) stays strictly under 1000 lines."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-client --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-client --all-targets --locked -- -D warnings",
-        "wc -l crates/soko-client/src/graphql.rs crates/soko-client/src/cli/*.rs crates/soko-client/src/bin/*.rs crates/soko-client/tests/graphql_sdk_and_reader_cli.rs"
+        "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage -p soko-adapters -p soko-server --tests --locked -- -D warnings",
+        "wc -l crates/soko-storage/src/operations.rs crates/soko-adapters/src/lib.rs crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs"
       ]
     },
     {
