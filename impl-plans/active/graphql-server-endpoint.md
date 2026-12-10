@@ -179,8 +179,10 @@ All 9 resolvers (`buckets`, `bucket`, `objects`, `headObject`, `object`, `create
 
 | Module | File Path | Status | Tests |
 |--------|-----------|--------|-------|
-| Bounded storage buckets | `crates/soko-storage/src/operations.rs` | NOT_STARTED | `list_buckets_bounded` unit tests |
+| Bounded storage buckets & objects | `crates/soko-storage/src/operations.rs` | IN_PROGRESS | `list_buckets_bounded`, `list_objects_v2_filtered` unit tests |
 | Bounded mount registry | `crates/soko-adapters/src/lib.rs` | NOT_STARTED | `list_bounded` unit tests |
+| Bounded local-dir listing | `crates/soko-adapters/src/local_dir.rs` | NOT_STARTED | `local_dir` bounded list unit + `local_dir_adapter` tests |
+| Bounded SFTP listing | `crates/soko-adapters/src/sftp.rs` | NOT_STARTED | `sftp_adapter` tests |
 | Startup split | `crates/soko-server/src/server_startup.rs` | IN_PROGRESS | `graphql_api.rs` |
 | Server dispatch | `crates/soko-server/src/server.rs` | IN_PROGRESS | `graphql_api.rs` |
 | HTTP & auth entry | `crates/soko-server/src/graphql/mod.rs` | IN_PROGRESS | `graphql_security_bounds.rs` |
@@ -197,18 +199,18 @@ All 9 resolvers (`buckets`, `bucket`, `objects`, `headObject`, `object`, `create
 
 ## Verification & Completion Criteria
 
-Run in foreground:
-1. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --lib list_buckets_bounded --locked` (exit 0, bounded native bucket inventory unit tests pass).
-2. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-adapters --lib list_bounded --locked` (exit 0, bounded mount registry unit tests pass).
-3. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked` (exit 0, all tests including bounded `buckets`, SQLite `soko-auth` keys, and cross-bucket derivative provenance pass).
+Run in foreground (if the node sandbox denies the `sccache` socket, pass `env RUSTC_WRAPPER= cargo ...` inside `mise exec --`):
+1. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --lib --locked` and `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --test list_copy_verify --locked` (exit 0, bounded native bucket and streaming object listing tests pass).
+2. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-adapters --locked` (exit 0, `list_bounded`, bounded `LocalDirAdapter` unit tests, `local_dir_adapter`, and `sftp_adapter` tests pass).
+3. `CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked` (exit 0, all tests including bounded `buckets`/`objects`, SQLite `soko-auth` keys, and cross-bucket derivative provenance pass).
 4. `CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage -p soko-adapters -p soko-server --tests --locked -- -D warnings` (exit 0).
-5. `wc -l crates/soko-storage/src/operations.rs crates/soko-adapters/src/lib.rs crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs` (every file `< 1000` lines).
+5. `wc -l crates/soko-storage/src/operations.rs crates/soko-adapters/src/lib.rs crates/soko-adapters/src/local_dir.rs crates/soko-adapters/src/sftp.rs crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs` (every file `< 1000` lines).
 
 Checklist:
-- [ ] `StorageEngine::list_buckets_bounded` and `MountRegistry::list_bounded` implemented and unit-tested without pre-allocating excess inventories
+- [ ] `StorageEngine::list_buckets_bounded`, streaming bounded `StorageEngine::list_objects_v2_filtered`, `MountRegistry::list_bounded`, and bounded lexicographic `LocalDirAdapter`/`SftpAdapter::list_objects_v2` implemented and tested without pre-allocating excess inventories
 - [ ] `POST /graphql` wired without S3 collision or `fast_read` regression
-- [ ] All Query & Mutation resolvers (using bounded bucket/mount enumeration and `AuthStore::get_mount`), auth (static + SQLite `soko-auth`), cross-bucket provenance, `UInt64`, metadata validation, and `ExecutionBudget` rules implemented
-- [ ] `graphql_api.rs` and `graphql_security_bounds.rs` (including bounded `buckets`, SQLite credentials, and cross-bucket provenance) passing on final source
+- [ ] All Query & Mutation resolvers (using bounded bucket/mount/object enumeration and `AuthStore::get_mount`), auth (static + SQLite `soko-auth`), cross-bucket provenance, `UInt64`, metadata validation, and `ExecutionBudget` rules implemented
+- [ ] `graphql_api.rs` and `graphql_security_bounds.rs` (including bounded `buckets`/`objects`, SQLite credentials, and cross-bucket provenance) passing on final source
 - [ ] Every touched file `< 1000` lines and progress log updated
 
 ---
@@ -236,7 +238,40 @@ Checklist:
    - In `resolvers::objects`: cap listing fetch to `remaining_list_items.saturating_add(1)` (checking `budget.remaining_list_items()` before listing and charging list items + serialized bytes) so `objects` also never accumulates excess items beyond the operation budget.
    - Add integration coverage in `crates/soko-server/tests/graphql_security_bounds.rs` for: (a) `buckets` exceeding `2,000` items (single or multi-alias `buckets`) returning `PAYLOAD_TOO_LARGE` via bounded APIs, (b) SQLite `soko-auth` read-only and bucket-scoped keys, and (c) cross-bucket derivative provenance enforcement on `headObject`, `object`, and `objects`.
 
+---
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 2)
+
+### Blocker Resolution
+
+- **Blocker**: `StorageEngine::list_objects_v2_filtered` (`crates/soko-storage/src/operations.rs:221`) accumulated all prefix-matching keys in a `BTreeMap` before pagination, and mounted adapters (`crates/soko-adapters/src/local_dir.rs:368-434` and `crates/soko-adapters/src/sftp.rs:372-425`) walked and accumulated full directory trees before calling `apply_list_v2_pagination`. `local_dir.rs` and `sftp.rs` were outside `graphql-server-endpoint`'s authorized `writePaths`.
+- **Decision**: Authorize exact additive write scope on `crates/soko-adapters/src/local_dir.rs` (525 lines) and `crates/soko-adapters/src/sftp.rs` (582 lines), alongside already-authorized `crates/soko-storage/src/operations.rs` and `crates/soko-adapters/src/lib.rs`. Zero overlap with any accepted or pending plan.
+
+### Additive Bounded Object-Listing Contracts
+
+1. **`crates/soko-storage/src/operations.rs` (`StorageEngine::list_objects_v2_filtered`)**:
+   - Replace full-bucket `BTreeMap` accumulation with single-pass streaming over `meta::OBJECTS` (already lexicographically sorted by `(bucket, key)` in redb):
+   - Clamp `limit = opts.max_keys.unwrap_or(1000).min(1000)` (return empty page immediately when `limit == 0`). Compute `after = continuation_token.or(start_after)` ignoring empty strings; when `delimiter` is empty/None, seek from `max(prefix, after)`.
+   - Deduplicate common prefixes in O(1) using `last_common_prefix: Option<String>` (valid for any non-empty delimiter because lexicographic key order guarantees monotonically non-decreasing entry order); skip keys `<= after` or already covered by `last_common_prefix` before decoding `ObjectMeta`; only record a common prefix after at least one visible (`is_visible == true`) object confirms it.
+   - Stop scanning immediately upon seeing the `(limit + 1)`-th valid entry (setting `next_continuation_token = last`), keeping memory `O(limit)`. Add inline unit tests covering `prefix`, `delimiter`, `start_after`/`continuation_token`, `max_keys` truncation, and hidden-object visibility filtering.
+2. **`crates/soko-adapters/src/local_dir.rs` (`LocalDirAdapter::list_objects_v2`) & `crates/soko-adapters/src/sftp.rs` (`SftpAdapter::list_objects_v2`)**:
+   - Replace full-tree walk + sort + `apply_list_v2_pagination` with deterministic lexicographic bounded DFS:
+   - Return empty `AdapterListResult` immediately when `req.max_keys.min(1000) == 0`.
+   - At each directory, sort only that directory's entries by canonical key order (`"{name}/"` for dirs, `name` for files) so files and subdirectories stream in exact global UTF-8 key order.
+   - Prune subdirs outside `req.prefix`, subdirs strictly `<= cursor` (not a prefix of `cursor`), and files `<= cursor` or outside `req.prefix` BEFORE opening/hashing files (`LocalDirAdapter`) or collecting metadata (`SftpAdapter`).
+   - Collapse delimiters with O(1) `last_common_prefix` (for `delimiter == "/"`, skip subdirs already emitted or `<= cursor`, and probe a new subdir only until one matching regular file confirms non-empty common-prefix membership).
+   - Stop immediately on the `(max_keys + 1)`-th entry (`is_truncated = true`, `next_continuation_token = last_key`), so buffered items never exceed `max_keys`. Keep `apply_list_v2_pagination` intact in `lib.rs` for backward compatibility. Add inline unit tests in `crates/soko-adapters/src/local_dir.rs` covering bounded `max_keys` early-stop, `prefix`, `delimiter`, cursor pagination, and empty directories.
+3. **`crates/soko-server/src/graphql/resolvers.rs` (`resolvers::objects`)**:
+   - Query `remaining = budget.remaining_list_items()`. Request `fetch_limit = requested.clamp(1, 1000).min(remaining.max(1))` from storage/adapter. If `remaining == 0`, return `PAYLOAD_TOO_LARGE` when at least one item exists (or empty list when 0 items). When `remaining > 0`, if `returned_items == remaining && page.is_truncated && remaining < requested`, return `PAYLOAD_TOO_LARGE` (requested page exceeds operation budget without over-allocating); otherwise charge every returned object/common prefix against `budget` (items + serialized bytes).
+   - Add bounded mounted-`LocalDirAdapter` `objects` truncation/budget test alongside native `objects` 3-alias cutoff in `crates/soko-server/tests/graphql_security_bounds.rs`.
+
 ## Progress Log
+
+### Session: 2026-12-10 (bounded inventory continuation)
+**Tasks Completed**: Added `StorageEngine::list_buckets_bounded` and its unit test in `crates/soko-storage/src/operations.rs`.
+**Tasks In Progress**: Mount inventory, resolver integration, and required security coverage remain incomplete.
+**Verification**: The required storage test command failed before compilation because `sccache` returned permission denied. The same test passed (1 test) with `RUSTC_WRAPPER` cleared inside `mise exec`; complete logs are in the plan evidence directory. Final-source gates remain pending.
+**Blocker**: Native `list_objects_v2_filtered` and mounted `LocalDirAdapter::list_objects_v2_sync` collect full matching inventories before pagination. The latter is outside this plan's authorized write paths; capping the resolver request alone cannot enforce the required pre-allocation list bound. Amend the scope and contract for bounded backend listing and regression tests before resuming.
 
 ### Session: 2026-12-10 (implementation)
 **Tasks Completed**: Startup extraction, endpoint and resolver drafts, and initial integration tests.

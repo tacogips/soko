@@ -64,6 +64,10 @@
       {
         "decision": "Amendment 2026-12-10 round 1: Authorize additive bounded bucket/mount inventory APIs in crates/soko-storage/src/operations.rs and crates/soko-adapters/src/lib.rs for graphql-server-endpoint.",
         "rationale": "Unblocks graphql-server-endpoint by adding StorageEngine::list_buckets_bounded and BTreeMap-backed MountRegistry::list_bounded, using existing AuthStore::get_mount, bounding resolvers::objects against ExecutionBudget::remaining_list_items, and adding bounded buckets, SQLite soko-auth, and cross-bucket provenance regression tests while keeping engine.rs untouched and every file under 1000 lines."
+      },
+      {
+        "decision": "Amendment 2026-12-10 round 2: Authorize additive bounded object-listing scope in crates/soko-adapters/src/local_dir.rs and crates/soko-adapters/src/sftp.rs alongside streaming StorageEngine::list_objects_v2_filtered for graphql-server-endpoint.",
+        "rationale": "Unblocks graphql-server-endpoint by replacing full-inventory BTreeMap/recursive-walk accumulation in StorageEngine::list_objects_v2_filtered, LocalDirAdapter::list_objects_v2, and SftpAdapter::list_objects_v2 with single-pass streaming and canonical bounded lexicographic DFS, capping resolvers::objects against ExecutionBudget::remaining_list_items, and adding bounded native and mounted LocalDirAdapter object-listing regression tests while keeping every touched file under 1000 lines."
       }
     ],
     "intentionalTradeoffs": [
@@ -131,6 +135,8 @@
       "writePaths": [
         "crates/soko-storage/src/operations.rs",
         "crates/soko-adapters/src/lib.rs",
+        "crates/soko-adapters/src/local_dir.rs",
+        "crates/soko-adapters/src/sftp.rs",
         "crates/soko-server/src/lib.rs",
         "crates/soko-server/src/server.rs",
         "crates/soko-server/src/server_startup.rs",
@@ -146,18 +152,19 @@
       "sharedPaths": [],
       "artifactRoots": [],
       "acceptanceCriteria": [
-        "StorageEngine::list_buckets_bounded in crates/soko-storage/src/operations.rs and BTreeMap-backed MountRegistry::list_bounded in crates/soko-adapters/src/lib.rs implemented and unit-tested without pre-allocating excess inventories, keeping engine.rs untouched.",
+        "StorageEngine::list_buckets_bounded and streaming bounded StorageEngine::list_objects_v2_filtered in crates/soko-storage/src/operations.rs, BTreeMap-backed MountRegistry::list_bounded in crates/soko-adapters/src/lib.rs, and bounded lexicographic LocalDirAdapter/SftpAdapter::list_objects_v2 in crates/soko-adapters/src/local_dir.rs and crates/soko-adapters/src/sftp.rs implemented and unit-tested without pre-allocating excess inventories, keeping engine.rs untouched.",
         "Startup helpers extracted into server_startup.rs so server.rs stays strictly under 1000 lines, and POST /graphql (exact path, no query string) intercepted after validate_and_normalize_request_host and before resolve_route without S3 collision or fast_read regression.",
-        "All 9 Query/Mutation resolvers implemented over StorageEngine and MountRegistry + AuthStore using list_buckets_bounded, list_bounded, AuthStore::get_mount, ExecutionBudget::remaining_list_items for objects, and slice_len == 0 short-circuiting on mounted BucketAdapter buckets.",
+        "All 9 Query/Mutation resolvers implemented over StorageEngine and MountRegistry + AuthStore using list_buckets_bounded, streaming list_objects_v2_filtered, list_bounded, bounded adapter list_objects_v2, AuthStore::get_mount, ExecutionBudget::remaining_list_items for objects, and slice_len == 0 short-circuiting on mounted BucketAdapter buckets.",
         "SigV4 + anonymous public-read auth (static and SQLite soko-auth), fail-closed invalid Authorization, operation-level mutation gate, anti-oracle per-resolver authorize_server, cross-bucket provenance, UInt64 scalar, pre-publication S3/HTTP metadata validation, and irreversible/pre-allocation ExecutionBudget implemented.",
-        "list_buckets_bounded, list_bounded, graphql_api, and graphql_security_bounds tests (including bounded buckets, SQLite soko-auth, and cross-bucket provenance) and clippy pass with --locked and every touched file is strictly under 1000 lines."
+        "soko-storage lib and list_copy_verify tests, soko-adapters tests, graphql_api, and graphql_security_bounds tests (including bounded native/mounted buckets and objects, SQLite soko-auth, and cross-bucket provenance) and clippy pass with --locked and every touched file is strictly under 1000 lines."
       ],
       "verification": [
-        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --lib list_buckets_bounded --locked",
-        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-adapters --lib list_bounded --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --lib --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-storage --test list_copy_verify --locked",
+        "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-adapters --locked",
         "CARGO_TERM_QUIET=true mise exec -- cargo test -p soko-server --test graphql_api --test graphql_security_bounds --locked",
         "CARGO_TERM_QUIET=true mise exec -- cargo clippy -p soko-storage -p soko-adapters -p soko-server --tests --locked -- -D warnings",
-        "wc -l crates/soko-storage/src/operations.rs crates/soko-adapters/src/lib.rs crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs"
+        "wc -l crates/soko-storage/src/operations.rs crates/soko-adapters/src/lib.rs crates/soko-adapters/src/local_dir.rs crates/soko-adapters/src/sftp.rs crates/soko-server/src/server.rs crates/soko-server/src/server_startup.rs crates/soko-server/src/graphql/*.rs crates/soko-server/tests/graphql_*.rs"
       ]
     },
     {
