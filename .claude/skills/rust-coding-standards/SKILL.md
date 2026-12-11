@@ -34,6 +34,17 @@ Apply these standards when:
 - **Shared build caches**: When using `git worktree` for parallel tasks or branches, share `SCCACHE_DIR` from the main repository cache so third-party crates are reused via `sccache` instead of rebuilt per worktree. Keep the default `~/.cargo` as `CARGO_HOME` (shared registry); do not override it per project, because mise links the installed Rust toolchain machine-wide through `$CARGO_HOME/bin`.
 - **Mandatory post-merge cleanup**: Immediately after merging a worktree branch into the target branch, delete the worktree's `target/` directory and remove the worktree (`rm -rf <worktree>/target && git worktree remove <worktree> && rm -rf <worktree>`). Never leave stale worktrees or per-worktree `target/` directories on disk.
 
+## Verification Scope (Changed Logic Only)
+
+- **Default: test only the logic the change touched, not the whole crate.** Identify the changed functions, types, and modules (`git diff <base>` plus untracked files) and run only the tests that exercise them: `cargo nextest run -p <crate> -E 'test(<module>::)'`, `-E 'test(<test_name>)'`, or `--test <integration_binary> -E 'test(...)'` for integration tests that cover the changed code. Find them by the module path of the changed code and by searching tests for the changed symbol (`rg '<symbol>' crates/<crate>/tests crates/<crate>/src`).
+- **Escalate to the crate only when the change is crate-wide.** Run the whole crate (`cargo nextest run -p <crate>`) only when the change affects the crate broadly: crate root or module wiring (`lib.rs`, `mod.rs`), `Cargo.toml` features or dependencies, a shared core type or trait used across most of the crate, build scripts, or macros. Otherwise stay at the logic level.
+- **Dependents**: add tests in dependent crates only when a public API, shared type, trait, or serialized format changed, and again only the dependent tests that use the changed item (`rg '<item>'` in the dependent crate); escalate to the dependent crate as a whole only under the crate-wide rule above.
+- **Compile and lint at crate level**: `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo fmt -p <crate>` for each changed crate (compile checks are cheap; they do not need narrowing).
+- **Failed-test-only fix rounds**: when fixing test failures (including after a merge or rebase), rerun only the tests that failed (`cargo nextest run -p <crate> -E 'test(<name>)'`) on each round. After the targeted reruns pass, run the changed-logic test set once more at the end; never rerun whole crates per round.
+- **Full-workspace tests** (`cargo nextest run --workspace`, `cargo test --workspace`, or a bare `cargo nextest run` at a workspace root) run **only when the user or the task's written acceptance criteria explicitly ask for them** (for example a release or merge gate).
+- **Release builds** (`cargo build --release`, `--profile release`) run **only when actually cutting a release** (packaging or distributing binaries) or when the user explicitly asks. E2E and smoke tests, gates, and binary checks use dev-profile binaries (`target/debug`); otherwise use `cargo check` or a dev-profile `cargo build -p <crate>`.
+- **Report the scope**: state which tests (filters) and crates were run and why any crate-wide run was needed, so a broader run can be requested when it is needed.
+
 ## Quick Reference
 
 ### Must-Use Patterns

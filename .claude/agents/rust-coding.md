@@ -96,7 +96,7 @@ Follow this workflow:
    - If check fails: Investigate the cause, fix the code, and repeat until check passes
 7. **Run cargo clippy**: Execute `CARGO_TERM_QUIET=true cargo clippy --all-targets -- -D warnings`
    - If clippy reports warnings: Fix them and repeat steps 5-6
-8. **Run cargo test**: Execute `cargo test` or `cargo nextest run` to verify tests pass
+8. **Run tests for the changed logic**: Execute only the tests that exercise the changed code (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`); run the whole crate (`cargo nextest run -p <crate>`) only when the change is crate-wide (crate root or module wiring, `Cargo.toml`, widely used core type, build script, macro); run `--workspace` tests only when explicitly requested, and `--release` builds only when cutting a release
    - If tests fail: Investigate the cause, fix the code, and repeat until all tests pass
 9. **Return Final Code**: Return the final implemented code in the specified format
 

@@ -2,12 +2,12 @@
   "template": {
     "url": "https://github.com/tacogips/ign-template/rust-v1",
     "path": "rust-v1",
-    "ref": "6b720eab4dff1309c1b840a613c1dc9cd0f8627e"
+    "ref": "main"
   },
-  "hash": "0510b9d56a98c9c7740c53149447efda6ad0e6a466ca2481c20da97dc6e7b281",
+  "hash": "028009e2f561ff38802c87c4ea25fbb75597f84c0c86b4338bca7334039923d3",
   "metadata": {
-    "generated_at": "2026-12-02T09:42:40.163225+09:00",
-    "generated_by": "ign checkout",
+    "generated_at": "2026-12-11T19:01:12.221182+09:00",
+    "generated_by": "ign update",
     "template_name": "rust-v1",
     "template_version": "1.0.0",
     "ign_version": "0.1.25"

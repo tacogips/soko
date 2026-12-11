@@ -228,6 +228,10 @@ This is useless because:
 
 ## Command Selection Strategy
 
+### Verification Scope
+
+Run only the tests that exercise the changed logic (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`), found by the changed code's module path and by searching tests for the changed symbols. Run a whole crate (`cargo nextest run -p <crate>`) only when the change is crate-wide (crate root or module wiring, `Cargo.toml` features/dependencies, a widely used core type or trait, build script, or macro). Lint at crate level (`cargo clippy -p <crate> --all-targets -- -D warnings`). Add dependent-crate tests only for a changed public API, and only those that use the changed item. When re-verifying fixes for failing tests, rerun ONLY the previously failing tests, then the changed-logic set once at the end. Run full-workspace tests ONLY when the caller explicitly requests them. Run release builds ONLY when actually cutting a release (or explicitly requested); e2e and smoke tests use dev-profile binaries. Always report the exact test filters and crates you ran.
+
 ### For Compilation Checks
 
 1. **Cargo check (recommended first)**: `CARGO_TERM_QUIET=true cargo check` to verify compilation
@@ -240,7 +244,7 @@ This is useless because:
 
 ### For Testing
 
-1. **Default with nextest**: `cargo nextest run` for faster parallel testing
+1. **Default with nextest**: `cargo nextest run -p <changed-crate>` (changed packages only; `--workspace` only when explicitly requested)
 2. **Fallback with cargo test**: `cargo test` if nextest is not available
 3. **Specific module**: `cargo test module_name::` for module tests
 4. **Verbose output**: `cargo test -- --nocapture` when debugging failures
@@ -250,8 +254,11 @@ This is useless because:
 ### Test Commands
 
 ```bash
-# Run all tests with nextest (preferred)
-cargo nextest run
+# Run the changed crates' tests with nextest (preferred default)
+cargo nextest run -p <changed-crate>
+
+# Full workspace: ONLY when explicitly requested
+cargo nextest run --workspace
 
 # Run all tests with cargo test
 cargo test
@@ -297,8 +304,8 @@ cargo build
 
 ### Determining Which Tests to Run
 
-1. **For domain layer modifications**: Run all tests (domain affects everything)
-   - Example: Changes in `src/domain/` -> Run `cargo test`
+1. **For domain layer modifications**: Run the owning crate's tests (plus direct dependents if a public API changed)
+   - Example: Changes in `src/domain/` -> Run `cargo nextest run -p <crate>`
 
 2. **For application layer modifications**: Run application and adapter tests
    - Example: Changes in `src/application/usecases/` -> Run `cargo test application::`

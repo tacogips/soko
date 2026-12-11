@@ -67,8 +67,6 @@
     "mise.aeneas.toml",
     "mise.toml",
     "scripts/riela-status.py",
-    "src/lib.rs",
-    "src/main.rs",
     "verification/Smoke.lean",
     "verification/aeneas/Proof.lean",
     "verification/aeneas/README.md",
