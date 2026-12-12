@@ -410,3 +410,215 @@ async fn health_check_and_mount_registry() {
     assert!(registry.remove("local-bucket").is_some());
     assert!(!registry.contains("local-bucket"));
 }
+
+fn writable_adapter(root: &std::path::Path) -> LocalDirAdapter {
+    LocalDirAdapter::new(LocalDirMountConfig {
+        root_path: root.to_path_buf(),
+        read_only: false,
+    })
+    .expect("create adapter")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_puts_share_new_parent_directories() {
+    let dir = tempdir().expect("create tempdir");
+    let adapter = writable_adapter(dir.path());
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let adapter = adapter.clone();
+        tasks.spawn(async move {
+            adapter
+                .put_object(
+                    &format!("a/b/{i}"),
+                    Bytes::from(format!("payload-{i}")),
+                    None,
+                )
+                .await
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined.expect("task join").expect("concurrent put");
+    }
+
+    for i in 0..16 {
+        let (_, body) = adapter
+            .get_object(&format!("a/b/{i}"), None)
+            .await
+            .expect("get object");
+        assert_eq!(body, Bytes::from(format!("payload-{i}")));
+    }
+    let leftovers = fs::read_dir(dir.path().join("a/b"))
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".soko-tmp-"))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn put_rejects_symlink_parent_created_before_put() {
+    let dir = tempdir().expect("create tempdir");
+    let outside = tempdir().expect("outside dir");
+    let adapter = writable_adapter(dir.path());
+    symlink(outside.path(), dir.path().join("link")).expect("symlink");
+
+    let err = adapter
+        .put_object("link/file.txt", Bytes::from_static(b"x"), None)
+        .await
+        .expect_err("symlink parent must be rejected");
+    assert!(matches!(err, AdapterError::AccessDenied(_)));
+    assert!(!outside.path().join("file.txt").exists());
+}
+
+#[tokio::test]
+async fn put_object_from_file_and_get_object_to_file_roundtrip() {
+    let dir = tempdir().expect("create tempdir");
+    let scratch = tempdir().expect("scratch dir");
+    let adapter = writable_adapter(dir.path());
+
+    // Larger than the MD5 ETag threshold to exercise the stat-derived ETag path too.
+    for (name, size) in [("small.bin", 10_usize), ("large.bin", 4 * 1024 * 1024 + 17)] {
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let src = scratch.path().join(name);
+        fs::write(&src, &data).expect("write src");
+        let key = format!("deep/er/{name}");
+
+        let put_meta = adapter
+            .put_object_from_file(&key, &src, Some("application/x-test"))
+            .await
+            .expect("put from file");
+        assert_eq!(put_meta.size, data.len() as u64);
+        assert_eq!(put_meta.content_type, "application/x-test");
+
+        let (_, stored) = adapter.get_object(&key, None).await.expect("get");
+        assert_eq!(stored.as_ref(), data.as_slice());
+
+        let dest = scratch.path().join(format!("out-{name}"));
+        let get_meta = adapter
+            .get_object_to_file(&key, &dest)
+            .await
+            .expect("get to file");
+        assert_eq!(fs::read(&dest).expect("read dest"), data);
+        assert_eq!(get_meta.size, data.len() as u64);
+        assert_eq!(get_meta.key, key);
+
+        let head = adapter.head_object(&key).await.expect("head");
+        assert_eq!(head.etag, put_meta.etag);
+        assert_eq!(head.etag, get_meta.etag);
+    }
+
+    // No staging files left behind in the mount or the destination directory.
+    let staged = |p: &std::path::Path| {
+        fs::read_dir(p)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".soko-tmp-"))
+    };
+    assert!(!staged(&dir.path().join("deep/er")));
+    assert!(!staged(scratch.path()));
+}
+
+#[tokio::test]
+async fn get_object_to_file_replaces_existing_dest_and_maps_not_found() {
+    let dir = tempdir().expect("create tempdir");
+    let scratch = tempdir().expect("scratch dir");
+    let adapter = writable_adapter(dir.path());
+    adapter
+        .put_object("doc.txt", Bytes::from_static(b"new"), None)
+        .await
+        .expect("put");
+
+    let dest = scratch.path().join("dest.txt");
+    fs::write(&dest, b"old contents that are longer").expect("seed dest");
+    adapter
+        .get_object_to_file("doc.txt", &dest)
+        .await
+        .expect("get to file");
+    assert_eq!(fs::read(&dest).expect("read"), b"new");
+
+    let missing = scratch.path().join("missing.txt");
+    let err = adapter
+        .get_object_to_file("nope.txt", &missing)
+        .await
+        .expect_err("missing object");
+    assert!(matches!(err, AdapterError::NotFound));
+    assert!(!missing.exists());
+    assert_eq!(fs::read_dir(scratch.path()).expect("read dir").count(), 1);
+}
+
+#[tokio::test]
+async fn file_transfer_rejects_escaping_keys_and_read_only_mounts() {
+    let dir = tempdir().expect("create tempdir");
+    let scratch = tempdir().expect("scratch dir");
+    let adapter = writable_adapter(dir.path());
+    let src = scratch.path().join("src.txt");
+    fs::write(&src, b"data").expect("write src");
+
+    for key in ["../escape", "a/../../escape", "/abs", "a//b", "a\\b", ""] {
+        let put_err = adapter
+            .put_object_from_file(key, &src, None)
+            .await
+            .expect_err("invalid key must be rejected on put");
+        assert!(matches!(put_err, AdapterError::InvalidKey(_)), "{key}");
+        let get_err = adapter
+            .get_object_to_file(key, &scratch.path().join("out"))
+            .await
+            .expect_err("invalid key must be rejected on get");
+        assert!(matches!(get_err, AdapterError::InvalidKey(_)), "{key}");
+    }
+    assert!(!scratch.path().join("out").exists());
+
+    let missing_src = adapter
+        .put_object_from_file("ok.txt", &scratch.path().join("absent"), None)
+        .await
+        .expect_err("missing source");
+    assert!(matches!(missing_src, AdapterError::Io(_)));
+    assert!(adapter.head_object("ok.txt").await.is_err());
+
+    let read_only = LocalDirAdapter::new(LocalDirMountConfig {
+        root_path: dir.path().to_path_buf(),
+        read_only: true,
+    })
+    .expect("create read-only adapter");
+    assert!(matches!(
+        read_only.put_object_from_file("ok.txt", &src, None).await,
+        Err(AdapterError::ReadOnly)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_transfer_rejects_symlinks() {
+    let dir = tempdir().expect("create tempdir");
+    let outside = tempdir().expect("outside dir");
+    let adapter = writable_adapter(dir.path());
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, b"secret").expect("write secret");
+
+    // Symlinked object and symlinked parent directory are both refused for reads.
+    symlink(&secret, dir.path().join("obj-link.txt")).expect("symlink file");
+    symlink(outside.path(), dir.path().join("dir-link")).expect("symlink dir");
+    let dest = outside.path().join("dest");
+    for key in ["obj-link.txt", "dir-link/secret.txt"] {
+        let err = adapter
+            .get_object_to_file(key, &dest)
+            .await
+            .expect_err("symlink read must be rejected");
+        assert!(matches!(err, AdapterError::AccessDenied(_)), "{key}");
+    }
+    assert!(!dest.exists());
+
+    // Writes through symlinked parents or onto symlinked objects are refused.
+    let src = outside.path().join("src.txt");
+    fs::write(&src, b"payload").expect("write src");
+    for key in ["dir-link/new.txt", "obj-link.txt"] {
+        let err = adapter
+            .put_object_from_file(key, &src, None)
+            .await
+            .expect_err("symlink write must be rejected");
+        assert!(matches!(err, AdapterError::AccessDenied(_)), "{key}");
+    }
+    assert_eq!(fs::read(&secret).expect("read secret"), b"secret");
+}

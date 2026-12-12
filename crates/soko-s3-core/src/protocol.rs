@@ -23,6 +23,8 @@ pub struct GetObjectMeta {
     pub content_length: Option<u64>,
     pub etag: Option<ETag>,
     pub last_modified: Option<Timestamp>,
+    /// Value of the `Content-Type` response header, when present.
+    pub content_type: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresignInput {
@@ -170,6 +172,7 @@ impl S3Protocol {
             content_length,
             etag,
             last_modified,
+            content_type: get("content-type").map(str::to_owned),
         })
     }
     pub fn parse_head_response(&self, head: &HttpResponseHead) -> Result<GetObjectMeta, S3Error> {

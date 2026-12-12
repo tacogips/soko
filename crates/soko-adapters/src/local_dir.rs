@@ -48,6 +48,53 @@ impl LocalDirAdapter {
     pub fn root_path(&self) -> &Path {
         &self.root_path
     }
+
+    /// Stores the contents of the local file `src` under `key` without buffering the whole
+    /// file in memory.
+    ///
+    /// The bytes are streamed into a sibling `.soko-tmp-*` staging file, flushed with
+    /// `sync_all`, and atomically renamed into place. All key-containment and symlink
+    /// guarantees of [`BucketAdapter::put_object`] apply to the destination key. `src` is a
+    /// caller-chosen path outside the mount root and must resolve to a regular file.
+    pub async fn put_object_from_file(
+        &self,
+        key: &str,
+        src: &Path,
+        content_type: Option<&str>,
+    ) -> Result<AdapterObjectMeta, AdapterError> {
+        if self.read_only {
+            return Err(AdapterError::ReadOnly);
+        }
+        let root = self.root_path.clone();
+        let key_owned = key.to_owned();
+        let src_owned = src.to_path_buf();
+        let content_type_owned = content_type.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            put_object_from_file_sync(&root, &key_owned, &src_owned, content_type_owned.as_deref())
+        })
+        .await
+        .map_err(|err| AdapterError::Io(format!("blocking task failed: {err}")))?
+    }
+
+    /// Copies the object stored under `key` to the local file `dest` without buffering the
+    /// whole object in memory.
+    ///
+    /// The object is opened with `O_NOFOLLOW` (same as other reads), streamed into a sibling
+    /// staging file next to `dest`, flushed with `sync_all`, and atomically renamed to `dest`.
+    /// The parent directory of `dest` must already exist. A missing object yields
+    /// [`AdapterError::NotFound`].
+    pub async fn get_object_to_file(
+        &self,
+        key: &str,
+        dest: &Path,
+    ) -> Result<AdapterObjectMeta, AdapterError> {
+        let root = self.root_path.clone();
+        let key_owned = key.to_owned();
+        let dest_owned = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || get_object_to_file_sync(&root, &key_owned, &dest_owned))
+            .await
+            .map_err(|err| AdapterError::Io(format!("blocking task failed: {err}")))?
+    }
 }
 
 #[async_trait]
@@ -262,6 +309,195 @@ fn get_object_sync(
     Ok((obj_meta, Bytes::from(buf)))
 }
 
+/// Verifies that an existing path component is a real directory (not a symlink).
+fn validate_parent_dir_meta(meta: &Metadata) -> Result<(), AdapterError> {
+    if meta.file_type().is_symlink() {
+        return Err(AdapterError::AccessDenied(
+            "symlink parent directory is not allowed".to_owned(),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(AdapterError::AccessDenied(
+            "parent path component is not a directory".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Walks `parents` below `root`, creating missing directories one level at a time.
+///
+/// Concurrent creators racing on the same component are tolerated: when `create_dir` reports
+/// `AlreadyExists`, the component is re-validated as a real directory.
+fn ensure_parent_dirs(root: &Path, parents: &[&str]) -> Result<PathBuf, AdapterError> {
+    let mut parent_dir = root.to_path_buf();
+    for seg in parents {
+        parent_dir.push(seg);
+        match fs::symlink_metadata(&parent_dir) {
+            Ok(meta) => validate_parent_dir_meta(&meta)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&parent_dir) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&parent_dir)
+                            .map_err(|recheck_err| AdapterError::Io(recheck_err.to_string()))?;
+                        validate_parent_dir_meta(&meta)?;
+                    }
+                    Err(create_err) => return Err(AdapterError::Io(create_err.to_string())),
+                }
+            }
+            Err(err) => return Err(AdapterError::Io(err.to_string())),
+        }
+    }
+    Ok(parent_dir)
+}
+
+/// Rejects destinations that already exist as a symlink or a non-regular file.
+fn validate_put_destination(dest_path: &Path) -> Result<(), AdapterError> {
+    if let Ok(existing) = fs::symlink_metadata(dest_path) {
+        if existing.file_type().is_symlink() {
+            return Err(AdapterError::AccessDenied(
+                "cannot overwrite symlink target".to_owned(),
+            ));
+        }
+        if !existing.is_file() {
+            return Err(AdapterError::AccessDenied(
+                "cannot overwrite non-regular file".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates a new staging file (`create_new`, `O_NOFOLLOW`) named `.soko-tmp-*` inside `dir`.
+fn create_staging_file(dir: &Path) -> Result<(File, PathBuf), AdapterError> {
+    let tmp_path = dir.join(generate_temp_name()?);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts
+        .open(&tmp_path)
+        .map_err(|err| AdapterError::Io(err.to_string()))?;
+    Ok((file, tmp_path))
+}
+
+/// Streams `reader` into `writer`, returning the byte count and the MD5 `ETag` of the data.
+fn copy_with_md5(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(u64, String)> {
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        writer.write_all(&buf[..read])?;
+        hasher.update(&buf[..read]);
+        total += read as u64;
+    }
+    Ok((total, format!("\"{}\"", hex::encode(hasher.finalize()))))
+}
+
+/// Streams `src` into a staging file in `staging_dir`, syncs it, and renames it to `dest_path`.
+///
+/// Returns the number of bytes written and the MD5 `ETag` computed while streaming. The
+/// staging file is removed on any failure.
+fn stream_to_staged_file(
+    src: &mut impl Read,
+    staging_dir: &Path,
+    dest_path: &Path,
+) -> Result<(u64, String), AdapterError> {
+    let (mut tmp_file, tmp_path) = create_staging_file(staging_dir)?;
+    let copy_res = copy_with_md5(src, &mut tmp_file).and_then(|copied| {
+        tmp_file.sync_all()?;
+        Ok(copied)
+    });
+    drop(tmp_file);
+    let copied = match copy_res {
+        Ok(copied) => copied,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AdapterError::Io(err.to_string()));
+        }
+    };
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AdapterError::Io(err.to_string()));
+    }
+    Ok(copied)
+}
+
+/// Picks the `ETag` for a freshly written file: MD5 for small files, stat-derived otherwise.
+fn etag_for_written(size: u64, md5_etag: String, meta: &Metadata) -> String {
+    if size <= MD5_ETAG_MAX_BYTES {
+        md5_etag
+    } else {
+        stat_sha256_etag(meta)
+    }
+}
+
+fn put_object_from_file_sync(
+    root: &Path,
+    key: &str,
+    src: &Path,
+    content_type: Option<&str>,
+) -> Result<AdapterObjectMeta, AdapterError> {
+    let segments = validate_key_segments(key)?;
+    validate_root_dir(root)?;
+
+    let (file_name, parents) = segments
+        .split_last()
+        .ok_or_else(|| AdapterError::InvalidKey("key must not be empty".to_owned()))?;
+
+    let mut src_file = File::open(src)
+        .map_err(|err| AdapterError::Io(format!("cannot open source file: {err}")))?;
+    let src_meta = src_file
+        .metadata()
+        .map_err(|err| AdapterError::Io(err.to_string()))?;
+    if !src_meta.is_file() {
+        return Err(AdapterError::Io(
+            "source path is not a regular file".to_owned(),
+        ));
+    }
+
+    let parent_dir = ensure_parent_dirs(root, parents)?;
+    let dest_path = parent_dir.join(file_name);
+    validate_put_destination(&dest_path)?;
+
+    let (size, md5) = stream_to_staged_file(&mut src_file, &parent_dir, &dest_path)?;
+    let meta = fs::symlink_metadata(&dest_path).map_err(|err| AdapterError::Io(err.to_string()))?;
+    let etag = etag_for_written(size, md5, &meta);
+    Ok(build_object_meta(key, &meta, etag, content_type))
+}
+
+fn get_object_to_file_sync(
+    root: &Path,
+    key: &str,
+    dest: &Path,
+) -> Result<AdapterObjectMeta, AdapterError> {
+    let segments = validate_key_segments(key)?;
+    let path = resolve_existing_file(root, &segments)?;
+    let (mut file, src_meta) = open_regular_file_nofollow(&path)?;
+
+    let staging_dir = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if dest.file_name().is_none() {
+        return Err(AdapterError::Io(
+            "destination path must name a file".to_owned(),
+        ));
+    }
+
+    let (size, md5) = stream_to_staged_file(&mut file, staging_dir, dest)?;
+    // Report the stored object's identity (inode/mtime for large objects), not the copy's,
+    // so the ETag matches what `head_object` returns for the same key.
+    let etag = etag_for_written(size, md5, &src_meta);
+    Ok(build_object_meta(key, &src_meta, etag, None))
+}
+
 fn put_object_sync(
     root: &Path,
     key: &str,
@@ -275,61 +511,11 @@ fn put_object_sync(
         .split_last()
         .ok_or_else(|| AdapterError::InvalidKey("key must not be empty".to_owned()))?;
 
-    let mut parent_dir = root.to_path_buf();
-    for seg in parents {
-        parent_dir.push(seg);
-        match fs::symlink_metadata(&parent_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(AdapterError::AccessDenied(
-                        "symlink parent directory is not allowed".to_owned(),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(AdapterError::AccessDenied(
-                        "parent path component is not a directory".to_owned(),
-                    ));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&parent_dir).map_err(|create_err| {
-                    if create_err.kind() == io::ErrorKind::AlreadyExists {
-                        // Re-validate below in case of concurrent creation.
-                        AdapterError::Io(create_err.to_string())
-                    } else {
-                        AdapterError::Io(create_err.to_string())
-                    }
-                })?;
-            }
-            Err(err) => return Err(AdapterError::Io(err.to_string())),
-        }
-    }
-
+    let parent_dir = ensure_parent_dirs(root, parents)?;
     let dest_path = parent_dir.join(file_name);
-    if let Ok(existing) = fs::symlink_metadata(&dest_path) {
-        if existing.file_type().is_symlink() {
-            return Err(AdapterError::AccessDenied(
-                "cannot overwrite symlink target".to_owned(),
-            ));
-        }
-        if !existing.is_file() {
-            return Err(AdapterError::AccessDenied(
-                "cannot overwrite non-regular file".to_owned(),
-            ));
-        }
-    }
+    validate_put_destination(&dest_path)?;
 
-    let tmp_name = generate_temp_name()?;
-    let tmp_path = parent_dir.join(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-
-    let mut tmp_file = opts
-        .open(&tmp_path)
-        .map_err(|err| AdapterError::Io(err.to_string()))?;
+    let (mut tmp_file, tmp_path) = create_staging_file(&parent_dir)?;
 
     let write_res = (|| -> io::Result<()> {
         tmp_file.write_all(body)?;

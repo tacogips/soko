@@ -4,9 +4,10 @@ use bytes::Bytes;
 use http::Method;
 use http_body_util::BodyExt;
 use soko_s3_core::{
+    protocol::GetObjectMeta,
     range::{RangeSpec, resolve_range},
     range_plan::{ChunkExpectation, validate_range_chunk},
-    types::{BucketName, ObjectKey, S3Op},
+    types::{BucketName, ObjectKey, S3Op, Timestamp},
 };
 use std::{
     path::{Path, PathBuf},
@@ -85,6 +86,24 @@ impl SokoClient {
         dest: &Path,
         options: &DownloadOptions,
     ) -> Result<DownloadOutcome, ClientError> {
+        self.download_file_with_meta(bucket, key, dest, options)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Same as [`SokoClient::download_file`] but also returns the object metadata taken from
+    /// the `HEAD` response that pinned the download (no extra request is issued).
+    ///
+    /// `content_length` is the full object size even for ranged downloads. For
+    /// [`DownloadOutcome::NotModified`] the server sends no usable headers, so the returned
+    /// metadata has `status == 304` and every other field empty.
+    pub async fn download_file_with_meta(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        dest: &Path,
+        options: &DownloadOptions,
+    ) -> Result<(DownloadOutcome, GetObjectMeta), ClientError> {
         if options.chunk_size == 0 {
             return Err(ClientError::ChunkValidation(
                 "chunk size must be positive".into(),
@@ -108,7 +127,18 @@ impl SokoClient {
                 .await;
             let response = match response {
                 Ok(v) => v,
-                Err(ClientError::NotModified304) => return Ok(DownloadOutcome::NotModified),
+                Err(ClientError::NotModified304) => {
+                    return Ok((
+                        DownloadOutcome::NotModified,
+                        GetObjectMeta {
+                            status: 304,
+                            content_length: None,
+                            etag: None,
+                            last_modified: None,
+                            content_type: None,
+                        },
+                    ));
+                }
                 Err(e) => return Err(e),
             };
             let (head, _) = response.bytes().await?;
@@ -138,6 +168,14 @@ impl SokoClient {
             if etag.weak {
                 return Err(ClientError::ChunkValidation("weak ETag".into()));
             }
+            let meta = GetObjectMeta {
+                status: head.status,
+                content_length: Some(size),
+                etag: Some(etag.clone()),
+                last_modified: header("last-modified")
+                    .and_then(|value| Timestamp::parse_http_date(value).ok()),
+                content_type: header("content-type").map(str::to_owned),
+            };
             let (first, last, length) = if let Some(spec) = options.range {
                 let r = resolve_range(spec, size).ok_or_else(|| {
                     ClientError::S3(soko_s3_core::types::S3Error {
@@ -361,7 +399,7 @@ impl SokoClient {
             drop(file);
             std::fs::rename(staging, dest)?;
             cleanup.0 = None;
-            return Ok(DownloadOutcome::Downloaded);
+            return Ok((DownloadOutcome::Downloaded, meta));
         }
         Err(ClientError::ChunkValidation(
             "download retry exhausted".into(),

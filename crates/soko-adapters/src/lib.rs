@@ -1,7 +1,12 @@
 //! Storage adapters for `soko` (`LocalDirAdapter`, `SftpAdapter`, and `MountRegistry`).
+//!
+//! `SftpAdapter` (and the `mock_sftp` test server) require the `sftp` Cargo feature, which is
+//! enabled by default. Disable default features to avoid compiling the SSH stack.
 
 pub mod local_dir;
+#[cfg(feature = "sftp")]
 pub mod mock_sftp;
+#[cfg(feature = "sftp")]
 pub mod sftp;
 
 use std::collections::BTreeMap;
@@ -15,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use local_dir::LocalDirAdapter;
+#[cfg(feature = "sftp")]
 pub use sftp::SftpAdapter;
 
 /// Supported storage adapter kinds.
@@ -350,7 +356,13 @@ impl MountRegistry {
 pub fn build_adapter(config: &MountBackendConfig) -> Result<Arc<dyn BucketAdapter>, AdapterError> {
     match config {
         MountBackendConfig::LocalDir(cfg) => Ok(Arc::new(LocalDirAdapter::new(cfg.clone())?)),
+        #[cfg(feature = "sftp")]
         MountBackendConfig::Sftp(cfg) => Ok(Arc::new(SftpAdapter::new(cfg.clone())?)),
+        #[cfg(not(feature = "sftp"))]
+        MountBackendConfig::Sftp(_) => Err(AdapterError::Connection(
+            "sftp backend is not available: soko-adapters built without the `sftp` feature"
+                .to_owned(),
+        )),
     }
 }
 

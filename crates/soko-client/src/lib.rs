@@ -9,7 +9,8 @@ pub mod reader;
 pub mod transport;
 pub mod upload;
 pub use client::{
-    GetObjectStreamOptions, ListObjectsV2Input, ReadOnlyClient, SokoClient, SokoClientBuilder,
+    GetObjectStreamOptions, ListObjectsV2Input, PutObjectOptions, PutObjectOutput, ReadOnlyClient,
+    SokoClient, SokoClientBuilder,
 };
 pub use graphql::*;
 pub use transport::{

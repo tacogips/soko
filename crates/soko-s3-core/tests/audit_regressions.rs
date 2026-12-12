@@ -391,3 +391,25 @@ fn sigv4_empty_query_segments_and_stream_size_limit() {
     assert_eq!(error.status, 400);
     assert_eq!(error.code, "InvalidRequest");
 }
+
+#[test]
+fn object_head_exposes_content_type() {
+    let protocol = S3Protocol::new(endpoint("http://localhost"), None);
+    let with_type = HttpResponseHead {
+        status: 200,
+        headers: vec![
+            ("Content-Type".into(), "application/pdf".into()),
+            ("content-length".into(), "4".into()),
+        ],
+    };
+    let meta = protocol.parse_head_response(&with_type).unwrap();
+    assert_eq!(meta.content_type.as_deref(), Some("application/pdf"));
+    let without_type = HttpResponseHead {
+        status: 200,
+        headers: vec![("content-length".into(), "4".into())],
+    };
+    assert_eq!(
+        protocol.parse_get_head(&without_type).unwrap().content_type,
+        None
+    );
+}

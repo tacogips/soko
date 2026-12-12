@@ -791,3 +791,59 @@ async fn live_range_listing_and_multipart_abort_edges() {
     engine.run_gc().unwrap();
     assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
 }
+
+#[tokio::test]
+async fn loopback_put_get_download_with_meta_roundtrip() {
+    use soko_client::PutObjectOptions;
+    let (dir, server, client) = fixture().await;
+    let bucket = BucketName::new("meta-bucket").unwrap();
+    let key = ObjectKey::new("docs/readme.md").unwrap();
+    client.create_bucket(&bucket).await.unwrap();
+
+    let options = PutObjectOptions {
+        content_type: Some("text/markdown".into()),
+        ..PutObjectOptions::default()
+    };
+    let put = client
+        .put_object_with_options(&bucket, &key, Bytes::from_static(b"# hi"), &options)
+        .await
+        .unwrap();
+    let etag = put.etag.expect("put returns ETag");
+
+    let (meta, body) = client.get_object_with_meta(&bucket, &key).await.unwrap();
+    assert_eq!(body.as_ref(), b"# hi");
+    assert_eq!(meta.content_type.as_deref(), Some("text/markdown"));
+    assert_eq!(meta.etag.as_ref(), Some(&etag));
+
+    let dest = dir.path().join("downloaded.md");
+    let (_, dl_meta) = client
+        .download_file_with_meta(&bucket, &key, &dest, &DownloadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"# hi");
+    assert_eq!(dl_meta.content_type.as_deref(), Some("text/markdown"));
+    assert_eq!(dl_meta.etag.as_ref(), Some(&etag));
+
+    let big = dir.path().join("big.bin");
+    std::fs::write(&big, vec![7_u8; 5_242_880 + 3]).unwrap();
+    let multipart = client
+        .upload_file_with_output(
+            &big,
+            &bucket,
+            &ObjectKey::new("big.bin").unwrap(),
+            &UploadOptions {
+                part_size: 5_242_880,
+                multipart_threshold: 1,
+                concurrency: 2,
+                content_type: Some("application/octet-stream".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let head = client
+        .head_object(&bucket, &ObjectKey::new("big.bin").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(multipart.etag, head.etag);
+    server.shutdown().await.unwrap();
+}

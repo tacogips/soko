@@ -28,6 +28,24 @@ pub struct GetObjectStreamOptions {
     pub if_none_match: Option<String>,
 }
 
+/// Optional request headers for [`SokoClient::put_object_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct PutObjectOptions {
+    /// Sent as the `Content-Type` request header when set.
+    pub content_type: Option<String>,
+    /// Sent as the `If-Match` request header when set.
+    pub if_match: Option<String>,
+    /// Sent as the `If-None-Match` request header when set.
+    pub if_none_match: Option<String>,
+}
+
+/// Result of a successful object upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutObjectOutput {
+    /// `ETag` reported by the server for the stored object, when present and well formed.
+    pub etag: Option<soko_s3_core::types::ETag>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListObjectsV2Input {
     pub prefix: Option<String>,
@@ -405,7 +423,20 @@ impl SokoClient {
         bucket: &BucketName,
         key: &ObjectKey,
     ) -> Result<Bytes, ClientError> {
-        Ok(self.get_object_stream(bucket, key).await?.bytes().await?.1)
+        Ok(self.get_object_with_meta(bucket, key).await?.1)
+    }
+    /// Fetches a whole object together with the metadata parsed from its response headers
+    /// (`ETag`, `Last-Modified`, `Content-Type`, `Content-Length`).
+    pub async fn get_object_with_meta(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<(GetObjectMeta, Bytes), ClientError> {
+        let (head, body) = self.get_object_stream(bucket, key).await?.bytes().await?;
+        let meta = S3Protocol::new(self.endpoint.clone(), None)
+            .parse_get_head(&head)
+            .map_err(ClientError::S3)?;
+        Ok((meta, body))
     }
     pub async fn put_object(
         &self,
@@ -413,19 +444,45 @@ impl SokoClient {
         key: &ObjectKey,
         body: Bytes,
     ) -> Result<(), ClientError> {
-        self.request(
-            S3Op::PutObject,
-            Method::PUT,
-            Some(bucket),
-            Some(key),
-            "",
-            vec![],
-            body,
-        )
-        .await?
-        .bytes()
-        .await?;
-        Ok(())
+        self.put_object_with_options(bucket, key, body, &PutObjectOptions::default())
+            .await
+            .map(|_| ())
+    }
+    /// Uploads `body` with optional `Content-Type` / conditional headers and returns the
+    /// server-reported `ETag`.
+    pub async fn put_object_with_options(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        body: Bytes,
+        options: &PutObjectOptions,
+    ) -> Result<PutObjectOutput, ClientError> {
+        let mut headers = Vec::new();
+        for (name, value) in [
+            ("content-type", &options.content_type),
+            ("if-match", &options.if_match),
+            ("if-none-match", &options.if_none_match),
+        ] {
+            if let Some(value) = value {
+                headers.push((name.to_owned(), value.clone()));
+            }
+        }
+        let (head, _) = self
+            .request(
+                S3Op::PutObject,
+                Method::PUT,
+                Some(bucket),
+                Some(key),
+                "",
+                headers,
+                body,
+            )
+            .await?
+            .bytes()
+            .await?;
+        Ok(PutObjectOutput {
+            etag: etag_from_head(&head),
+        })
     }
     pub async fn delete_object(
         &self,
@@ -683,6 +740,13 @@ impl ReadOnlyClient {
     ) -> Result<Bytes, ClientError> {
         self.0.get_object(bucket, key).await
     }
+    pub async fn get_object_with_meta(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<(GetObjectMeta, Bytes), ClientError> {
+        self.0.get_object_with_meta(bucket, key).await
+    }
     pub async fn get_object_stream(
         &self,
         bucket: &BucketName,
@@ -708,6 +772,17 @@ impl ReadOnlyClient {
         options: &crate::download::DownloadOptions,
     ) -> Result<crate::download::DownloadOutcome, ClientError> {
         self.0.download_file(bucket, key, dest, options).await
+    }
+    pub async fn download_file_with_meta(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        dest: &std::path::Path,
+        options: &crate::download::DownloadOptions,
+    ) -> Result<(crate::download::DownloadOutcome, GetObjectMeta), ClientError> {
+        self.0
+            .download_file_with_meta(bucket, key, dest, options)
+            .await
     }
     pub async fn open_reader(
         &self,
@@ -789,6 +864,16 @@ impl ReadOnlyClient {
     ) -> Result<String, ClientError> {
         self.0.presign_url(Method::GET, bucket, key, expires)
     }
+}
+
+/// Extracts the `ETag` response header, ignoring absent or malformed values.
+pub(crate) fn etag_from_head(
+    head: &soko_s3_core::types::HttpResponseHead,
+) -> Option<soko_s3_core::types::ETag> {
+    head.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+        .and_then(|(_, value)| soko_s3_core::types::ETag::parse(value).ok())
 }
 
 /// Encode a URI component using the SigV4 unreserved character set.

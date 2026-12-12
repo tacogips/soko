@@ -181,10 +181,12 @@ pub enum ClientError {
 }
 
 pub type BoxByteStream = Pin<Box<dyn Body<Data = Bytes, Error = ClientError> + Send>>;
+/// Fully signed request handed to an [`AsyncTransport`].
 pub struct TransportRequest {
     pub head: HttpRequestHead,
     pub body: Bytes,
 }
+/// Response returned by an [`AsyncTransport`]: status/headers plus a streaming body.
 pub struct TransportResponse {
     pub head: HttpResponseHead,
     pub body: BoxByteStream,
@@ -227,6 +229,12 @@ pub(crate) async fn read_validated_range_body(
     validate_range_chunk(&response.head, expectation, received).map_err(invalid)?;
     Ok(buf.freeze())
 }
+/// Pluggable HTTP transport used by [`crate::SokoClient`].
+///
+/// Inject a custom implementation (for example an in-memory S3 mock in tests) with
+/// [`crate::SokoClientBuilder::transport`]; the builder otherwise creates a [`HyperTransport`].
+/// The client signs requests before calling [`AsyncTransport::send`], so implementations see
+/// the final request head and body and must return the raw response head and body stream.
 pub trait AsyncTransport: Send + Sync {
     fn send(
         &self,

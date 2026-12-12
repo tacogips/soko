@@ -1,5 +1,5 @@
 //! Replayable, bounded multipart file uploads.
-use crate::{ClientError, SokoClient};
+use crate::{ClientError, PutObjectOutput, SokoClient};
 use bytes::Bytes;
 use http::Method;
 use soko_s3_core::{
@@ -42,6 +42,20 @@ impl SokoClient {
         key: &ObjectKey,
         options: &UploadOptions,
     ) -> Result<(), ClientError> {
+        self.upload_file_with_output(src, bucket, key, options)
+            .await
+            .map(|_| ())
+    }
+
+    /// Same as [`SokoClient::upload_file`] but returns the final object `ETag`
+    /// (the `PutObject` response header, or the `CompleteMultipartUpload` result).
+    pub async fn upload_file_with_output(
+        &self,
+        src: &Path,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        options: &UploadOptions,
+    ) -> Result<PutObjectOutput, ClientError> {
         if !soko_s3_core::auth::check_client_guardrail(self.caps, S3Op::PutObject) {
             return Err(ClientError::CapabilityDenied(S3Op::PutObject));
         }
@@ -54,19 +68,22 @@ impl SokoClient {
             if let Some(content_type) = &options.content_type {
                 headers.push(("content-type".into(), content_type.clone()));
             }
-            self.request(
-                S3Op::PutObject,
-                Method::PUT,
-                Some(bucket),
-                Some(key),
-                "",
-                headers,
-                Bytes::from(tokio::fs::read(src).await?),
-            )
-            .await?
-            .bytes()
-            .await?;
-            return Ok(());
+            let (head, _) = self
+                .request(
+                    S3Op::PutObject,
+                    Method::PUT,
+                    Some(bucket),
+                    Some(key),
+                    "",
+                    headers,
+                    Bytes::from(tokio::fs::read(src).await?),
+                )
+                .await?
+                .bytes()
+                .await?;
+            return Ok(PutObjectOutput {
+                etag: crate::client::etag_from_head(&head),
+            });
         }
         let mut headers = Vec::new();
         if let Some(content_type) = &options.content_type {
@@ -117,7 +134,7 @@ impl SokoClient {
         options: &UploadOptions,
         size: u64,
         upload_id: &str,
-    ) -> Result<(), ClientError> {
+    ) -> Result<PutObjectOutput, ClientError> {
         let part_size = options.part_size.max(5_242_880).max(size.div_ceil(10_000));
         let count = size.div_ceil(part_size);
         let mut next = 0_u64;
@@ -191,7 +208,7 @@ impl SokoClient {
         key: &ObjectKey,
         upload_id: &str,
         parts: &[CompletedPart],
-    ) -> Result<(), ClientError> {
+    ) -> Result<PutObjectOutput, ClientError> {
         let body = Bytes::from(encode_complete_multipart_request_xml(parts)?);
         for attempt in 0..=self.max_retries {
             let (_, response) = self
@@ -210,7 +227,11 @@ impl SokoClient {
             let xml = std::str::from_utf8(&response)
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
             match parse_complete_multipart_result_or_error_xml(xml) {
-                Ok(_) => return Ok(()),
+                Ok(result) => {
+                    return Ok(PutObjectOutput {
+                        etag: soko_s3_core::types::ETag::parse(&result.etag).ok(),
+                    });
+                }
                 Err(error)
                     if attempt < self.max_retries
                         && soko_s3_core::types::classify_retry(error.status, Some(&error.code))
@@ -402,7 +423,9 @@ impl SokoClient {
                     }
                 }
             }
-            self.complete_multipart(bucket, key, &id, &parts).await
+            self.complete_multipart(bucket, key, &id, &parts)
+                .await
+                .map(|_| ())
         }
         .await;
         if result.is_err()
