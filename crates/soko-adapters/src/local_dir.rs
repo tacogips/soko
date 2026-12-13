@@ -62,6 +62,20 @@ impl LocalDirAdapter {
         src: &Path,
         content_type: Option<&str>,
     ) -> Result<AdapterObjectMeta, AdapterError> {
+        self.put_object_from_file_with_digest(key, src, content_type)
+            .await
+            .map(|(meta, _)| meta)
+    }
+
+    /// Like [`Self::put_object_from_file`], additionally returning the SHA-256 and exact byte
+    /// count of the bytes that were streamed from the single opened source handle (and thus
+    /// stored), so a source modified while it is copied is reported truthfully.
+    pub async fn put_object_from_file_with_digest(
+        &self,
+        key: &str,
+        src: &Path,
+        content_type: Option<&str>,
+    ) -> Result<(AdapterObjectMeta, StreamedDigest), AdapterError> {
         if self.read_only {
             return Err(AdapterError::ReadOnly);
         }
@@ -381,9 +395,23 @@ fn create_staging_file(dir: &Path) -> Result<(File, PathBuf), AdapterError> {
     Ok((file, tmp_path))
 }
 
-/// Streams `reader` into `writer`, returning the byte count and the MD5 `ETag` of the data.
-fn copy_with_md5(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(u64, String)> {
+/// Digest of the exact bytes streamed from a source file in one pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedDigest {
+    /// Lowercase hex SHA-256 of the streamed bytes.
+    pub sha256_hex: String,
+    /// Number of bytes streamed (and stored).
+    pub size_bytes: u64,
+}
+
+/// Byte count, MD5 `ETag` and SHA-256 (lowercase hex) of one streamed copy.
+type Copied = (u64, String, String);
+
+/// Streams `reader` into `writer`, returning the byte count, the MD5 `ETag` and the SHA-256
+/// of the data, all computed over the very bytes written.
+fn copy_with_md5(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<Copied> {
     let mut hasher = Md5::new();
+    let mut sha = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -395,9 +423,14 @@ fn copy_with_md5(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<
         };
         writer.write_all(&buf[..read])?;
         hasher.update(&buf[..read]);
+        sha.update(&buf[..read]);
         total += read as u64;
     }
-    Ok((total, format!("\"{}\"", hex::encode(hasher.finalize()))))
+    Ok((
+        total,
+        format!("\"{}\"", hex::encode(hasher.finalize())),
+        hex::encode(sha.finalize()),
+    ))
 }
 
 /// Streams `src` into a staging file in `staging_dir`, syncs it, and renames it to `dest_path`.
@@ -408,7 +441,7 @@ fn stream_to_staged_file(
     src: &mut impl Read,
     staging_dir: &Path,
     dest_path: &Path,
-) -> Result<(u64, String), AdapterError> {
+) -> Result<Copied, AdapterError> {
     let (mut tmp_file, tmp_path) = create_staging_file(staging_dir)?;
     let copy_res = copy_with_md5(src, &mut tmp_file).and_then(|copied| {
         tmp_file.sync_all()?;
@@ -443,7 +476,7 @@ fn put_object_from_file_sync(
     key: &str,
     src: &Path,
     content_type: Option<&str>,
-) -> Result<AdapterObjectMeta, AdapterError> {
+) -> Result<(AdapterObjectMeta, StreamedDigest), AdapterError> {
     let segments = validate_key_segments(key)?;
     validate_root_dir(root)?;
 
@@ -466,10 +499,16 @@ fn put_object_from_file_sync(
     let dest_path = parent_dir.join(file_name);
     validate_put_destination(&dest_path)?;
 
-    let (size, md5) = stream_to_staged_file(&mut src_file, &parent_dir, &dest_path)?;
+    let (size, md5, sha256_hex) = stream_to_staged_file(&mut src_file, &parent_dir, &dest_path)?;
     let meta = fs::symlink_metadata(&dest_path).map_err(|err| AdapterError::Io(err.to_string()))?;
     let etag = etag_for_written(size, md5, &meta);
-    Ok(build_object_meta(key, &meta, etag, content_type))
+    Ok((
+        build_object_meta(key, &meta, etag, content_type),
+        StreamedDigest {
+            sha256_hex,
+            size_bytes: size,
+        },
+    ))
 }
 
 fn get_object_to_file_sync(
@@ -491,7 +530,7 @@ fn get_object_to_file_sync(
         ));
     }
 
-    let (size, md5) = stream_to_staged_file(&mut file, staging_dir, dest)?;
+    let (size, md5, _sha256) = stream_to_staged_file(&mut file, staging_dir, dest)?;
     // Report the stored object's identity (inode/mtime for large objects), not the copy's,
     // so the ETag matches what `head_object` returns for the same key.
     let etag = etag_for_written(size, md5, &src_meta);

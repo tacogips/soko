@@ -9,8 +9,9 @@ use soko_s3_core::{
         parse_complete_multipart_result_or_error_xml, parse_create_multipart_xml,
     },
 };
+use sha2::{Digest as _, Sha256};
 use std::path::Path;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const MAX_MULTIPART_PARTS: usize = 10_000;
 pub const MIN_MULTIPART_PART_SIZE: u64 = 5 * 1024 * 1024;
@@ -32,6 +33,21 @@ impl Default for UploadOptions {
             content_type: None,
         }
     }
+}
+
+/// Result of an uploaded file: the object `ETag` plus the SHA-256 and exact length of the
+/// bytes that were actually sent, computed over a single opened handle of the source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadFileOutput {
+    pub etag: Option<soko_s3_core::types::ETag>,
+    /// Lowercase hex SHA-256 of the uploaded bytes.
+    pub sha256_hex: String,
+    /// Number of bytes uploaded.
+    pub size_bytes: u64,
+}
+
+fn source_changed(what: &str) -> ClientError {
+    ClientError::ChunkValidation(format!("source file {what} while it was being uploaded"))
 }
 
 impl SokoClient {
@@ -56,18 +72,48 @@ impl SokoClient {
         key: &ObjectKey,
         options: &UploadOptions,
     ) -> Result<PutObjectOutput, ClientError> {
+        self.upload_file_with_digest(src, bucket, key, options)
+            .await
+            .map(|out| PutObjectOutput { etag: out.etag })
+    }
+
+    /// Same as [`SokoClient::upload_file_with_output`], additionally returning the SHA-256 and
+    /// exact byte count of the uploaded bytes.
+    ///
+    /// The source is opened once and read sequentially, so the digest covers exactly the bytes
+    /// that were sent. A file that grows past, or shrinks below, the length observed when the
+    /// upload started fails with [`ClientError::ChunkValidation`] for multipart uploads
+    /// (nothing is completed); a single-request upload reports the bytes it really read.
+    pub async fn upload_file_with_digest(
+        &self,
+        src: &Path,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        options: &UploadOptions,
+    ) -> Result<UploadFileOutput, ClientError> {
         if !soko_s3_core::auth::check_client_guardrail(self.caps, S3Op::PutObject) {
             return Err(ClientError::CapabilityDenied(S3Op::PutObject));
         }
         if !soko_s3_core::auth::check_client_guardrail(self.caps, S3Op::MultipartUpload) {
             return Err(ClientError::CapabilityDenied(S3Op::MultipartUpload));
         }
-        let size = tokio::fs::metadata(src).await?.len();
+        let mut file = tokio::fs::File::open(src).await?;
+        let size = file.metadata().await?.len();
         if size <= options.multipart_threshold {
             let mut headers = Vec::new();
             if let Some(content_type) = &options.content_type {
                 headers.push(("content-type".into(), content_type.clone()));
             }
+            let mut data = Vec::new();
+            (&mut file)
+                .take(options.multipart_threshold.saturating_add(1))
+                .read_to_end(&mut data)
+                .await?;
+            if data.len() as u64 > options.multipart_threshold {
+                return Err(source_changed("grew"));
+            }
+            let sha256_hex = hex::encode(Sha256::digest(&data));
+            let size_bytes = data.len() as u64;
             let (head, _) = self
                 .request(
                     S3Op::PutObject,
@@ -76,13 +122,15 @@ impl SokoClient {
                     Some(key),
                     "",
                     headers,
-                    Bytes::from(tokio::fs::read(src).await?),
+                    Bytes::from(data),
                 )
                 .await?
                 .bytes()
                 .await?;
-            return Ok(PutObjectOutput {
+            return Ok(UploadFileOutput {
                 etag: crate::client::etag_from_head(&head),
+                sha256_hex,
+                size_bytes,
             });
         }
         let mut headers = Vec::new();
@@ -106,7 +154,7 @@ impl SokoClient {
         )?;
         let encoded = crate::client::percent_encode(parsed.upload_id.as_bytes(), false);
         let result = self
-            .upload_parts(src, bucket, key, options, size, &encoded)
+            .upload_parts(file, bucket, key, options, size, &encoded)
             .await;
         if result.is_err()
             && let Ok(response) = self
@@ -128,18 +176,19 @@ impl SokoClient {
 
     async fn upload_parts(
         &self,
-        src: &Path,
+        mut file: tokio::fs::File,
         bucket: &BucketName,
         key: &ObjectKey,
         options: &UploadOptions,
         size: u64,
         upload_id: &str,
-    ) -> Result<PutObjectOutput, ClientError> {
+    ) -> Result<UploadFileOutput, ClientError> {
         let part_size = options.part_size.max(5_242_880).max(size.div_ceil(10_000));
         let count = size.div_ceil(part_size);
         let mut next = 0_u64;
         let mut workers = tokio::task::JoinSet::new();
         let mut parts = Vec::new();
+        let mut hasher = Sha256::new();
         loop {
             while next < count && workers.len() < options.concurrency.clamp(1, 64) {
                 let index = next;
@@ -147,17 +196,23 @@ impl SokoClient {
                 let client = self.clone();
                 let bucket = bucket.clone();
                 let key = key.clone();
-                let src = src.to_owned();
                 let id = upload_id.to_owned();
+                // Parts are read in order from the one open handle, so the digest covers
+                // exactly the bytes that are sent.
+                let offset = index * part_size;
+                let length = (size - offset).min(part_size);
+                let capacity = usize::try_from(length)
+                    .map_err(|_| ClientError::ChunkValidation("part too large".into()))?;
+                let mut data = vec![0; capacity];
+                file.read_exact(&mut data).await.map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        source_changed("shrank")
+                    } else {
+                        ClientError::Io(error)
+                    }
+                })?;
+                hasher.update(&data);
                 workers.spawn(async move {
-                    let offset = index * part_size;
-                    let length = (size - offset).min(part_size);
-                    let mut file = tokio::fs::File::open(src).await?;
-                    file.seek(std::io::SeekFrom::Start(offset)).await?;
-                    let capacity = usize::try_from(length)
-                        .map_err(|_| ClientError::ChunkValidation("part too large".into()))?;
-                    let mut data = vec![0; capacity];
-                    file.read_exact(&mut data).await?;
                     let response = client
                         .request(
                             S3Op::MultipartUpload,
@@ -197,9 +252,20 @@ impl SokoClient {
                 None => break,
             }
         }
+        // Growth after the last planned byte would be silently truncated otherwise.
+        let mut probe = [0_u8; 1];
+        if file.read(&mut probe).await? != 0 {
+            return Err(source_changed("grew"));
+        }
         parts.sort_by_key(|p| p.part_number);
-        self.complete_multipart(bucket, key, upload_id, &parts)
-            .await
+        let output = self
+            .complete_multipart(bucket, key, upload_id, &parts)
+            .await?;
+        Ok(UploadFileOutput {
+            etag: output.etag,
+            sha256_hex: hex::encode(hasher.finalize()),
+            size_bytes: size,
+        })
     }
 
     async fn complete_multipart(

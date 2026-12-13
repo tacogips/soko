@@ -622,3 +622,28 @@ async fn file_transfer_rejects_symlinks() {
     }
     assert_eq!(fs::read(&secret).expect("read secret"), b"secret");
 }
+
+#[tokio::test]
+async fn put_object_from_file_with_digest_reports_the_streamed_bytes() {
+    use sha2::{Digest as _, Sha256};
+    let dir = tempdir().expect("create tempdir");
+    let scratch = tempdir().expect("scratch dir");
+    let adapter = writable_adapter(dir.path());
+    for size in [0_usize, 10, 4 * 1024 * 1024 + 17] {
+        let data: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
+        let src = scratch.path().join(format!("f{size}"));
+        fs::write(&src, &data).expect("write src");
+        let (meta, digest) = adapter
+            .put_object_from_file_with_digest(&format!("d/f{size}"), &src, None)
+            .await
+            .expect("put with digest");
+        assert_eq!(meta.size, size as u64);
+        assert_eq!(digest.size_bytes, size as u64);
+        assert_eq!(digest.sha256_hex, hex::encode(Sha256::digest(&data)));
+        let (_, stored) = adapter
+            .get_object(&format!("d/f{size}"), None)
+            .await
+            .expect("get");
+        assert_eq!(hex::encode(Sha256::digest(&stored)), digest.sha256_hex);
+    }
+}
