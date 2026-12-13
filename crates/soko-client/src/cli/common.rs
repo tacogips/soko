@@ -513,8 +513,7 @@ pub(super) async fn execute(args: &Args) -> Result<(), CliError> {
                 ..UploadOptions::default()
             };
             if src == Path::new("-") {
-                use std::os::fd::AsFd;
-                let stdin = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+                let stdin = stdin_as_file()?;
                 client
                     .upload_reader(tokio::fs::File::from_std(stdin), &bucket, &key, &opts)
                     .await?;
@@ -696,4 +695,22 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), CliError> {
         let _ = std::fs::remove_file(&staging);
     }
     result.map_err(CliError::from)
+}
+
+/// Duplicates the process stdin into an owned `File` so it can be streamed as an upload body.
+#[cfg(unix)]
+fn stdin_as_file() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    Ok(std::fs::File::from(
+        std::io::stdin().as_fd().try_clone_to_owned()?,
+    ))
+}
+
+/// Duplicates the process stdin into an owned `File` so it can be streamed as an upload body.
+#[cfg(windows)]
+fn stdin_as_file() -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::AsHandle;
+    Ok(std::fs::File::from(
+        std::io::stdin().as_handle().try_clone_to_owned()?,
+    ))
 }
