@@ -244,6 +244,70 @@ pub trait AsyncTransport: Send + Sync {
 pub struct HyperTransport {
     client: Client<HttpOrHttpsConnector, Full<Bytes>>,
     request_timeout: Duration,
+    /// Maximum silence between two body frames (defaults to `request_timeout`).
+    body_idle_timeout: Duration,
+}
+
+/// Response body that fails with a transport timeout when no frame arrives for `idle`.
+///
+/// The deadline restarts after every frame, so arbitrarily large downloads that keep making
+/// progress are unaffected, while a stalled (half-open) connection cannot hang its reader.
+struct IdleTimeoutBody {
+    inner: BoxByteStream,
+    idle: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    timed_out: bool,
+}
+
+impl IdleTimeoutBody {
+    fn new(inner: BoxByteStream, idle: Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            sleep: Box::pin(tokio::time::sleep(idle)),
+            timed_out: false,
+        }
+    }
+}
+
+impl Body for IdleTimeoutBody {
+    type Data = Bytes;
+    type Error = ClientError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, ClientError>>> {
+        let this = self.get_mut();
+        if this.timed_out {
+            return Poll::Ready(None);
+        }
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(frame) => {
+                this.sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + this.idle);
+                Poll::Ready(frame)
+            }
+            Poll::Pending => match this.sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.timed_out = true;
+                    Poll::Ready(Some(Err(ClientError::Transport(
+                        "response body timed out".into(),
+                    ))))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.timed_out || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 impl HyperTransport {
     #[must_use]
@@ -313,7 +377,15 @@ impl HyperTransport {
         Ok(Self {
             client,
             request_timeout,
+            body_idle_timeout: request_timeout,
         })
+    }
+
+    /// Sets the maximum time between two response-body frames (default: the request timeout).
+    #[must_use]
+    pub fn with_body_idle_timeout(mut self, idle: Duration) -> Self {
+        self.body_idle_timeout = idle;
+        self
     }
 }
 impl AsyncTransport for HyperTransport {
@@ -367,7 +439,10 @@ impl AsyncTransport for HyperTransport {
                     status: parts.status.as_u16(),
                     headers,
                 },
-                body: Box::pin(body.map_err(|e| ClientError::Transport(e.to_string()))),
+                body: Box::pin(IdleTimeoutBody::new(
+                    Box::pin(body.map_err(|e| ClientError::Transport(e.to_string()))),
+                    self.body_idle_timeout,
+                )),
             })
         })
     }

@@ -2,6 +2,7 @@
 use crate::{ClientError, PutObjectOutput, SokoClient};
 use bytes::Bytes;
 use http::Method;
+use sha2::{Digest as _, Sha256};
 use soko_s3_core::{
     types::{BucketName, ObjectKey, S3Op},
     xml::{
@@ -9,7 +10,6 @@ use soko_s3_core::{
         parse_complete_multipart_result_or_error_xml, parse_create_multipart_xml,
     },
 };
-use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 

@@ -294,24 +294,7 @@ impl SokoClient {
                                                 "full response too long".into(),
                                             )
                                         })?;
-                                    #[cfg(unix)]
-                                    {
-                                        use std::os::unix::fs::FileExt;
-                                        let mut written = 0;
-                                        while written < data.len() {
-                                            let n = file.write_at(
-                                                &data[written..],
-                                                offset + written as u64,
-                                            )?;
-                                            if n == 0 {
-                                                return Err(std::io::Error::from(
-                                                    std::io::ErrorKind::WriteZero,
-                                                )
-                                                .into());
-                                            }
-                                            written += n;
-                                        }
-                                    }
+                                    write_all_at(&file, &data, offset)?;
                                     offset = end;
                                 }
                             }
@@ -350,24 +333,7 @@ impl SokoClient {
                                 error,
                                 retryable: true,
                             })?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::FileExt;
-                            let mut written = 0;
-                            while written < body.len() {
-                                let n = file.write_at(
-                                    &body[written..],
-                                    chunk.first - first + written as u64,
-                                )?;
-                                if n == 0 {
-                                    return Err(std::io::Error::from(
-                                        std::io::ErrorKind::WriteZero,
-                                    )
-                                    .into());
-                                }
-                                written += n;
-                            }
-                        }
+                        write_all_at(&file, &body, chunk.first - first)?;
                         Ok::<_, DownloadWorkerError>(())
                     });
                 }
@@ -404,5 +370,59 @@ impl SokoClient {
         Err(ClientError::ChunkValidation(
             "download retry exhausted".into(),
         ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+compile_error!(
+    "soko-client downloads need positional file writes (`write_at` / `seek_write`), which are \
+     only implemented for unix and windows targets"
+);
+
+/// Writes all of `buf` at `offset` without touching a shared cursor.
+///
+/// Unix uses `pwrite`; Windows uses `seek_write` (which moves the handle cursor, harmless
+/// here because every write is positional). Other targets do not compile rather than silently
+/// skipping the write.
+fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut written = 0_usize;
+    while written < buf.len() {
+        let at = offset + written as u64;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(file, &buf[written..], at)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(file, &buf[written..], at)?;
+        #[cfg(not(any(unix, windows)))]
+        let n: usize = {
+            let _ = (file, at);
+            0
+        };
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::write_all_at;
+
+    #[test]
+    fn positional_writes_land_at_their_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(10).unwrap();
+        write_all_at(&file, b"world", 5).unwrap();
+        write_all_at(&file, b"hello", 0).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"helloworld");
     }
 }

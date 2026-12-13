@@ -65,6 +65,7 @@ pub struct SokoClientBuilder {
     ca_cert_pem: Option<Vec<u8>>,
     connect_timeout: Duration,
     request_timeout: Duration,
+    body_idle_timeout: Option<Duration>,
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 impl SokoClientBuilder {
@@ -85,6 +86,7 @@ impl SokoClientBuilder {
             ca_cert_pem: None,
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(60),
+            body_idle_timeout: None,
             clock: Arc::new(|| {
                 Timestamp(
                     SystemTime::now()
@@ -155,6 +157,14 @@ impl SokoClientBuilder {
         self.request_timeout = timeout;
         self
     }
+    /// Maximum silence between two response-body frames before the read fails with a
+    /// transport timeout. Defaults to the request timeout; it restarts on every frame, so
+    /// large downloads that keep making progress are never cut off.
+    #[must_use]
+    pub fn body_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.body_idle_timeout = Some(timeout);
+        self
+    }
     pub fn ca_cert_path(self, path: impl AsRef<std::path::Path>) -> Result<Self, ClientError> {
         Ok(self.ca_cert_pem(std::fs::read(path)?))
     }
@@ -176,12 +186,18 @@ impl SokoClientBuilder {
         }
         let transport = match self.transport {
             Some(transport) => transport,
-            None => Arc::new(HyperTransport::with_timeouts(
-                self.concurrency,
-                self.ca_cert_pem.as_deref(),
-                self.connect_timeout,
-                self.request_timeout,
-            )?),
+            None => {
+                let transport = HyperTransport::with_timeouts(
+                    self.concurrency,
+                    self.ca_cert_pem.as_deref(),
+                    self.connect_timeout,
+                    self.request_timeout,
+                )?;
+                Arc::new(match self.body_idle_timeout {
+                    Some(idle) => transport.with_body_idle_timeout(idle),
+                    None => transport,
+                })
+            }
         };
         Ok(SokoClient {
             endpoint: self.endpoint,
