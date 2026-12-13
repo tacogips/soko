@@ -985,9 +985,10 @@ fn cli_put_stdin_accepts_socketpair() {
     let (reader, mut writer) = UnixStream::pair().unwrap(); writer.write_all(b"socket payload").unwrap(); writer.shutdown(std::net::Shutdown::Write).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); listener.set_nonblocking(true).unwrap(); let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut socket = loop { match listener.accept() { Ok((socket, _)) => break socket, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::yield_now(), Err(e) => panic!("accept: {e}") } };
-        socket.set_nonblocking(false).unwrap(); socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap(); let mut data = Vec::new();
+        // The CLI child can take several seconds to start and connect on a loaded machine.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut socket = loop { match listener.accept() { Ok((socket, _)) => break socket, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)), Err(e) => panic!("accept: {e}") } };
+        socket.set_nonblocking(false).unwrap(); socket.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap(); let mut data = Vec::new();
         while !data.windows(4).any(|w| w == b"\r\n\r\n") { let mut b=[0;4096]; let n=socket.read(&mut b).unwrap(); assert!(n>0); data.extend_from_slice(&b[..n]); }
         let start = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4; while data.len() - start < 14 { let mut b=[0;4096]; let n=socket.read(&mut b).unwrap(); assert!(n>0); data.extend_from_slice(&b[..n]); }
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(); data[start..].to_vec()
