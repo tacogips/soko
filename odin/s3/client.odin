@@ -218,7 +218,7 @@ Gate :: struct {
 #assert(offset_of(Header_Pair, name) == offset_of(http.Field, name))
 #assert(offset_of(Header_Pair, value) == offset_of(http.Field, value))
 
-@(private = "file")
+@(private)
 as_pairs :: proc(f: []http.Field) -> []Header_Pair {
 	return slice.reinterpret([]Header_Pair, f)
 }
@@ -598,6 +598,96 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 		details_destroy(c, &d)
 		return {}, e
 	}
+}
+
+// Attempt_Info describes one exchange made by run_once. The multipart
+// controller owns retry accounting, so this bridge never loops. `dispatched`
+// is true once the transport entry was reached; before that no remote effect is
+// possible (authorization, clock, signing and header failures).
+@(private = "package")
+Attempt_Info :: struct {
+	dispatched:   bool,
+	kind:         Attempt_Failure,
+	status:       int,
+	code:         [128]u8, // validated S3 code or the status fallback
+	code_n:       int,
+	service_code: bool, // code was parsed from a service error document
+}
+
+// run_once performs exactly one signed attempt with replay disabled. On a 2xx
+// the caller owns the response and destroys it with http.response_destroy.
+// Failure details stay value-only in `info`.
+//
+// Every attempt, including best-effort cleanup, rechecks the signed mode and
+// the capability of the operation before the clock, signer or transport are
+// touched, so a client that lost write access mid-upload sends nothing more.
+@(private = "package")
+run_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (resp: http.Response, err: Error) {
+	info^ = {}
+	if c.auth != .Signed || len(c.access_key) == 0 || len(c.secret) == 0 {
+		info.kind = .Local
+		return {}, .Invalid_Credentials
+	}
+	if capability_for(s.op) not_in c.caps {
+		info.kind = .Local
+		return {}, .Policy_Denied
+	}
+	now, clock_ok := now_unix(c)
+	if !clock_ok {
+		info.kind = .Local
+		return {}, .Clock
+	}
+	fields, signed, ferr := build_fields(c, s, now)
+	if ferr != .None {
+		info.kind = .Local
+		return {}, ferr
+	}
+	lim := http.default_limits()
+	lim.max_upload = c.max_upload
+	lim.max_response = c.max_resp
+	lim.max_error = ERROR_BODY_CAP
+	if c.connect_to > 0 { lim.connect = c.connect_to }
+	if c.request_to > 0 { lim.request = c.request_to }
+	lim.idle = c.idle_to if c.idle_to > 0 else lim.request
+	req := http.Request{
+		method      = s.method,
+		uri         = s.target.uri,
+		headers     = fields,
+		source      = s.source,
+		allow_plain = c.allow_plain,
+		limits      = lim,
+		decide      = gate_decide,
+		user        = s.gate,
+	}
+	s.gate.reason = .None
+	info.dispatched = true
+	r, hf := do_transport(c, req)
+	delete(fields, c.allocator)
+	if signed.headers != nil { sigv4.signed_head_destroy(&signed) }
+	if hf.err != .None {
+		e, kind := classify_http(hf.err, s.gate)
+		info.kind = kind
+		info.status = hf.status
+		return {}, e
+	}
+	status := r.head.status
+	info.status = status
+	if is_success_status(status) { return r, .None }
+
+	d := error_details(c, s.op, s.method, &r)
+	defer details_destroy(c, &d)
+	e := map_status(s.op, status, d.code)
+	info.kind = .Status
+	info.service_code = d.code_owned
+	if len(d.code) <= len(info.code) { info.code_n = copy(info.code[:], transmute([]u8)d.code) }
+	http.response_destroy(&r)
+	return {}, e
+}
+
+// client_sleep sleeps through the client's hook (real sleep when nil).
+@(private = "package")
+client_sleep :: proc(c: ^Client, ms: u64) {
+	do_sleep(c, ms)
 }
 
 // year_at reuses the attempt's own clock reading instead of consuming

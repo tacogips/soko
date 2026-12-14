@@ -168,7 +168,8 @@ Config :: struct {
 	max_entries:        int, // zero selects 1_000_000, negative is invalid
 	max_decoded_bytes:  u64, // cumulative decoded list bytes, zero selects 64 MiB
 	max_token_bytes:    u64, // retained cursor bytes, zero selects 1 MiB
-	// Zero selects the HTTP defaults (10 s / 60 s / 60 s); negative is invalid.
+	// Zero selects 10 s for connect, 60 s for request, and the effective request
+	// timeout for idle. Negative durations are invalid.
 	connect_timeout:    time.Duration,
 	request_timeout:    time.Duration,
 	idle_timeout:       time.Duration,

@@ -72,37 +72,25 @@ hex_digit :: proc "contextless" (c: u8) -> (v: u16, ok: bool) {
 	return 0, false
 }
 
-// groups_of parses colon-separated groups of one half of an IPv6 address.
-// An IPv4 tail is accepted only when allow_v4 and counts as two groups.
+// groups_of parses colon-separated hex groups of one half of an IPv6 address.
+// A group containing '.' is not hex and fails: dotted IPv4 tails are never
+// accepted (see parse_ipv6).
 @(private = "file")
-groups_of :: proc "contextless" (part: string, allow_v4: bool, out: ^[8]u16, n: ^int) -> bool {
+groups_of :: proc "contextless" (part: string, out: ^[8]u16, n: ^int) -> bool {
 	if len(part) == 0 { return true }
 	start := 0
 	for i in 0 ..= len(part) {
 		if i == len(part) || part[i] == ':' {
 			g := part[start:i]
-			last := i == len(part)
-			if len(g) == 0 { return false }
-			dot := false
-			for c in transmute([]u8)g { if c == '.' { dot = true } }
-			if dot {
-				if !(last && allow_v4) || n^ > 6 { return false }
-				v4, ok := strict_ipv4(g)
+			if len(g) == 0 || len(g) > 4 || n^ > 7 { return false }
+			v: u16
+			for c in transmute([]u8)g {
+				d, ok := hex_digit(c)
 				if !ok { return false }
-				out[n^] = u16(v4[0]) << 8 | u16(v4[1])
-				out[n^ + 1] = u16(v4[2]) << 8 | u16(v4[3])
-				n^ += 2
-			} else {
-				if len(g) > 4 || n^ > 7 { return false }
-				v: u16
-				for c in transmute([]u8)g {
-					d, ok := hex_digit(c)
-					if !ok { return false }
-					v = v << 4 | d
-				}
-				out[n^] = v
-				n^ += 1
+				v = v << 4 | d
 			}
+			out[n^] = v
+			n^ += 1
 			start = i + 1
 		}
 	}
@@ -126,13 +114,13 @@ parse_ipv6 :: proc "contextless" (s: string) -> (g: [8]u16, ok: bool) {
 	}
 	if dbl < 0 {
 		n := 0
-		if !groups_of(s, false, &g, &n) || n != 8 { return {}, false }
+		if !groups_of(s, &g, &n) || n != 8 { return {}, false }
 		return g, true
 	}
 	hd, tl: [8]u16
 	hn, tn: int
-	if !groups_of(s[:dbl], false, &hd, &hn) { return {}, false }
-	if !groups_of(s[dbl + 2:], false, &tl, &tn) { return {}, false }
+	if !groups_of(s[:dbl], &hd, &hn) { return {}, false }
+	if !groups_of(s[dbl + 2:], &tl, &tn) { return {}, false }
 	if hn + tn > 7 { return {}, false }
 	for i in 0 ..< hn { g[i] = hd[i] }
 	for i in 0 ..< tn { g[8 - tn + i] = tl[i] }
