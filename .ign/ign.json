@@ -4,12 +4,12 @@
     "path": "rust-v1",
     "ref": "main"
   },
-  "hash": "028009e2f561ff38802c87c4ea25fbb75597f84c0c86b4338bca7334039923d3",
+  "hash": "c4dac3434ececf87548360b6b772160b7bbfad0123843a2eb6142fc0ec83b109",
   "metadata": {
-    "generated_at": "2026-12-11T19:01:12.221182+09:00",
+    "generated_at": "2026-12-14T18:14:48.047183+09:00",
     "generated_by": "ign update",
     "template_name": "rust-v1",
     "template_version": "1.0.0",
-    "ign_version": "0.1.25"
+    "ign_version": "0.1.26"
   }
 }
