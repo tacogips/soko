@@ -1,130 +1,175 @@
-# soko
+# Soko
 
-`soko` is a self-hosted, single-node, S3-compatible object storage server and companion client stack written in Rust, optimized for high-throughput, low-latency file reads (images, PDFs, Parquet files, and static binary assets).
+Soko provides an Odin S3 client and a directory-backed object adapter for
+macOS with Odin dev-2026-12. The transport uses Odin core networking, TLS,
+certificate verification and cryptography. The server-side component is
+a library that operates on a trusted directory. It does not bind a port.
 
-## Workspace Structure
+## Packages
 
-```
-.
-├── Cargo.toml                  # Virtual Rust workspace (edition 2024, resolver 3)
-├── mise.toml                   # Tool versions and build/test/verification tasks
-├── crates/
-│   ├── soko-s3-core/           # Sans I/O S3 protocol core (#![forbid(unsafe_code)], async-free)
-│   ├── soko-storage/           # Single-node immutable blob + packed segment + redb/DashMap engine
-│   ├── soko-server/            # HTTP/1.1 & HTTP/2 S3 server library and `soko` CLI binary
-│   └── soko-client/            # Async S3 SDK and `soko-client` CLI binary
-├── verification/               # Lean 4 formal specifications and proofs
-├── design-docs/specs/          # Architecture, storage, client, and CLI specifications
-└── impl-plans/                 # Implementation plans and progress tracking
-```
+- [s3](odin/s3) implements bucket health checks, object HEAD, GET, PUT,
+  DELETE, file transfers, byte ranges and paged ListObjectsV2.
+- [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
+  bucket, stages replacements next to their destination and lists by prefix.
+- [sigv4](odin/sigv4), [http](odin/http) and [s3xml](odin/s3xml) provide
+  signing, transport and message codecs.
 
-## Implemented Capabilities (Phases 1–3 & Audit Hardening)
+See [the storage round trip](tests/storage/main.odin) for an integration
+example. Its dummy credentials and plaintext loopback opt-in are test-only.
+Use HTTPS and supply credentials at the call site. Do not log signed URLs
+or headers. The port is under review. Live AWS endpoints, large multipart
+transfers and cancellation during DNS or connection setup remain unverified.
 
-### Phase 1: Core Read-Optimized S3 Stack
-- **`soko-s3-core` (Sans I/O Protocol Core)**: AWS Signature V4 header signing/verification (`+/-900s` clock skew), streaming SigV4 chunk verification, presigned URL generation/verification (`X-Amz-Expires` in `1..=604800s`), RFC 9110 single-range `Range` resolution (`206`, `416`, `200` fallback for multi-range/malformed headers), RFC 9110 strong/weak ETag and date conditionals (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`), path-style and virtual-host routing, coarse capability and bucket-scope authorization, strict XML 1.0 S3 codecs, bodyless `HEAD` error classification, and client range tiling/coalescing/chunk validation.
-- **`soko-storage` (Storage Engine)**: Immutable blob storage under `<data-dir>/objects/<h0>/<32-hex>` with permanently pinned directory FDs, `redb` ACID metadata paired with an in-memory `DashMap` index, serialized generation-ordered publication, reader-pinned location leases preventing GC unlinks during active reads, cross-platform `PlatformIo` durability (macOS `F_FULLFSYNC` / `F_BARRIERFSYNC` / `F_NOCACHE`; Linux `fdatasync` / `fsync` / `DONTNEED`), crash-safe durable multipart uploads, and `gc` / `verify`.
-- **`soko-server` (`soko` binary)**: Tokio + Hyper S3 server implementing `ListBuckets`, `HeadBucket`, `CreateBucket`, `DeleteBucket`, `ListObjectsV2`, `DeleteObjects`, `GetObject`, `HeadObject`, `PutObject`, `DeleteObject`, `CopyObject` (dual-bucket auth), `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, and `AbortMultipartUpload`. Fail-closed zero-key startup unless keys are configured or `--public-read` is enabled. CLI subcommands: `serve`, `bucket create|list|delete`, `key generate`, `gc`, `verify`, and `compact`.
-- **`soko-client` (Async SDK & `soko-client` binary)**: Tokio + Hyper pooled HTTP/1.1 & HTTP/2 transport behind a pluggable `AsyncTransport` trait, `SokoClientBuilder::read_only()` / compile-time `ReadOnlyClient`, version-safe parallel ranged `download_file` (`206` + `Content-Range` + `ETag` validation, atomic staging rename, `412` overwrite retry), session-pinned `AsyncObjectReader` (`read_range`, `read_ranges_batch` with bounded coalescing, `prefetch_tail`), concurrent multipart `upload_file` and bounded streaming `upload_reader`, opt-in on-disk ETag `CachedClient`, and CLI subcommands (`get`, `cat`, `head`, `put`, `rm`, `ls`, `mb`, `rb`, `presign`, `bench-read`).
+## Build the HTTP and S3 packages
 
-### Phase 2: Read Acceleration, Packed Storage, TLS/H2 & Derivatives
-- **FD LRU Cache & Packed Object Storage**: Immutable-keyed `moka` FD LRU cache (`--fd-cache-size`), append-only Packed Object Storage for small objects (`--packed-threshold`), online/offline segment compaction (`soko compact`), and strictly non-mutating `soko verify`.
-- **Zero-Copy `sendfile` (`--zero-copy auto|off`)**: Linux `sendfile` and macOS `sendfile` (`sf_hdtr`) fast path for eligible plaintext HTTP/1.1 reads with seamless pre-byte Hyper handoff, bounded write-stall timeout, shutdown cancellation, and strict `ConnectionPermit` lifetime ordering.
-- **Built-In `rustls` TLS + HTTP/2**: Native TLS termination (`--tls-cert`, `--tls-key`) with ALPN HTTP/2 + HTTP/1.1 support, stalled TLS handshake timeouts, and custom CA verification (`--ca-cert` / `SOKO_CA_CERT`) distinguishing non-retryable TLS validation failures from transient transport errors.
-- **Fast Copy & Optional Derivative Pipeline**: Filesystem CoW fast `CopyObject` via macOS `clonefile` and Linux `FICLONE` with portable fallback, plus an optional non-mutating background derivative pipeline generating WebP thumbnails and optional `qpdf --linearize` PDFs with bucket-instance provenance isolation.
+Run `mise run build:tls` before invoking Odin directly. When using Soko
+as a submodule, run `python3 vendor/soko/scripts/prepare_tls.py` with Odin
+dev-2026-12 on PATH. The script copies the compiler's core TLS sources
+under Soko's `.raven/tls` and checks both record I/O loops for zero progress.
+This prevents a macOS TCP FIN during a partial record from spinning forever.
+The script leaves the installed compiler unchanged and stops if either loop
+changes. The generated package is linked into the application.
 
-### Phase 3: NVMe Scaling & Read Benchmarking
-- **Opt-In L1 Tail/Footer Slice Cache (`--tail-cache-bytes`)**: Byte-bounded in-memory cache for hot tail/footer slices (e.g., Parquet footers and PDF xref tables) keyed by immutable `(FileKey, physical_offset, len)`.
-- **Advisory OS Read Hints (`--read-hint`)**: Sequential/random OS read-ahead hints (`posix_fadvise` / `F_RDAHEAD`) deduplicated per cached FD.
-- **Linux `io_uring` Read Backend (`--io-engine`)**: Feature- and runtime-gated Linux `io_uring` backend (compile with `--features io-uring` on Linux; `--io-engine auto` falls back cleanly to `pread`, while explicit `--io-engine io-uring` on unsupported builds/hosts exits with code `2`).
-- **Read Benchmarking**: `soko-client bench-read --profile sequential|range|tail` for repeatable read-path latency and throughput measurement.
+## Local verification
 
-### Security & Protocol Hardening
-- **HTTP-Version-Aware `Host` Validation**: Enforces strict RFC 9110 `Host` validation across Hyper and `fast_read` (`--zero-copy auto` and `--zero-copy off` parity), rejecting missing, duplicate, or malformed HTTP/1.1 `Host` headers and conflicting HTTP/2 `host` vs `:authority` with `400 InvalidRequest`.
-- **Authorize-Before-Absence & Bucket-Instance Consistency**: Read and `CopyObject` paths resolve bucket metadata and pinned objects under a single `BucketReadSnapshot`, authorize before revealing missing buckets/objects, and enforce commit-time bucket-instance checks for packed and blob derivative publication.
-- **Bounded Streaming `put -`**: `soko-client put - s3://<bucket>/<key>` streams stdin directly with bounded memory (`<= 8 MiB` single PUT, `> 8 MiB` multipart up to the default `78.125 GiB` / `83,886,080,000` bytes ceiling at `8 MiB` x `10,000` parts).
-- **Intentional Scope Limits**: Multi-range `multipart/byteranges` requests fall back to `200 OK` full-object responses; distributed consensus/replication, erasure coding, and full-text/metadata search indexing remain explicit non-goals.
+Install Xcode Command Line Tools and mise. Initialize the pinned Raven
+submodule for the proof tools. Run from the project root.
 
-## Development Setup & Verification
-
-Tooling (Rust, `cargo-nextest`, `sccache`, Lean 4) is managed via [mise](https://mise.jdx.dev/):
-
-```bash
+```sh
+git submodule update --init vendor/raven
+mise trust
 mise install
-mise run build          # Builds workspace crates and `soko` / `soko-client` binaries
-mise run test           # Runs all workspace unit, property, fault-injection, and E2E tests via nextest
-mise run lint           # Runs `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
-mise exec -- cargo audit --no-fetch
+mise run test
 ```
 
-Verify all 6 Lean 4 formal specifications with warnings treated as errors:
+`mise run test:storage` runs both native packages and signed loopback
+transfers without cloud access. `mise run test:tls` generates ephemeral
+certificates with the macOS openssl tool. No test CA is installed.
+`mise run parity:signing` additionally uses a cached Rust toolchain and
+crates to compare 768 historical signatures against Python and Odin.
+See [the migration plan](ODIN-MIGRATION.md) for coverage and remaining work.
 
-```bash
-for proof in verification/*.lean; do
-  mise exec -- lean -DwarningAsError=true -- "$proof" || exit $?
-done
+## Raven development tools
+
+The first model check downloads Apalache and TLC through Quint. Use
+`mise run verify` for model checking, replay and native proof integration.
+`mise run test` also checks failure handling. The native Raven commands under ignored bin/ are on the
+mise PATH. Prefix commands with `mise exec --` outside an activated shell.
+
+## Build output
+
+`mise run build:cli` and tasks that depend on it prepare two local links.
+`.raven` points to `~/.builds/raven/<directory>-<hash>/` and
+`_apalache-out` points to its `_apalache-out` subdirectory. The hash is
+the first 16 hex digits of SHA-256 of the canonical checkout path. Same-name
+clones and worktrees have distinct paths. Switching branches in place
+reuses the same directory. Set `RAVEN_BUILD_ROOT` before the first run to
+choose another parent. The CLI binaries stay in ignored `bin/`.
+
+Existing directories and custom links are preserved during normal builds.
+Stop verification jobs before using `mise run builds:migrate` to move
+existing local output. Migration refuses to combine two nonempty output
+trees. The Lean-specific `RAVEN_LEAN_OUT` and `RAVEN_LEAN_OLEAN` settings
+still override their respective defaults.
+
+## Odin build output
+
+Use the `odin` mise task for standalone Odin packages. It sends executables,
+test binaries, and libraries to `~/.builds/odin/<package>-<path-hash>/`. The hash
+comes from the absolute package path so separate checkouts and same-named
+packages get separate directories. Set `ODIN_BUILD_ROOT` to use another root.
+
+```text
+mise run odin build replay
+mise run odin test path/to/package
+mise run odin build path/to/library -build-mode:static
+mise run odin build path/to/library -build-mode:shared
 ```
 
-## Quick Start
+Use `mise run odin run path/to/package` to run a program, or
+`mise run odin -- run path/to/package -- arg1` to pass it an argument.
+Odin removes executables from `run` and `test` after they finish unless you pass
+`-keep-executable`. Raven verification uses `.raven/` for its integration
+outputs and traces.
 
-### 1. Start `soko` server
+## From Odin to Quint and Lean
 
-```bash
-export SOKO_ACCESS_KEY_ID="dev-access-key"
-export SOKO_SECRET_ACCESS_KEY="dev-secret-key"
+Start with a pure Odin package or an explicit state transition. Use the
+compiler check and inspect the reported arithmetic obligations.
 
-mise exec -- cargo run --bin soko -- serve \
-  --listen 127.0.0.1:9000 \
-  --data-dir ./soko-data
+```text
+raven-ir check examples/gate_controller
+raven-ir obligations examples/gate_controller
+raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt
+raven-quint check .raven/gate.qnt
+raven-ir extract-lean examples/gate_controller -o .raven/Gate.lean
+raven-lean olean .raven/Gate.lean
 ```
 
-You can also generate scoped key entries for a TOML config file (`--config`):
+The extraction is restricted to the supported verification fragment. Keep
+independent Quint invariants and Lean proofs in separate files. Use
+`raven-ir check-quint SOURCE OUTPUT` and `raven-ir check-lean SOURCE OUTPUT`
+to detect stale generated models. Typechecking generated definitions alone
+does not establish a property of your implementation.
 
-```bash
-mise exec -- cargo run --bin soko -- key generate --caps read,list --buckets photos
+### Checked array updates
+
+The advanced fragment supports fixed arrays, slices, concrete generic
+instances and restricted mutable borrows. Try the grid example with
+checked indexing and arithmetic.
+
+```text
+raven-ir check --fragment=advanced examples/fixed_arrays
+raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o .raven/grid.qnt
+raven-quint check .raven/grid.qnt
+raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o .raven/Grid.lean
+raven-lean olean .raven/Grid.lean
 ```
 
-### 2. Use `soko-client`
+Quint requires finite bounds for loops and recursion. Check
+`raven-ir bounds --fragment=advanced PACKAGE` and supply
+`--quint-bound PROC=K` where needed. Treat a bound failure as a distinct
+outcome and prove the bound separately if the application requires it.
 
-```bash
-export SOKO_ENDPOINT="http://127.0.0.1:9000"
-export AWS_ACCESS_KEY_ID="dev-access-key"
-export AWS_SECRET_ACCESS_KEY="dev-secret-key"
-export AWS_REGION="us-east-1"
+## Quint to Odin
 
-mise exec -- cargo run --bin soko-client -- mb photos
-mise exec -- cargo run --bin soko-client -- put ./example.bin s3://photos/example.bin
-printf 'hello' | mise exec -- cargo run --bin soko-client -- put - s3://photos/stdin.txt
-mise exec -- cargo run --bin soko-client -- head --json s3://photos/example.bin
-mise exec -- cargo run --bin soko-client -- ls --json s3://photos/
-mise exec -- cargo run --bin soko-client -- cat --range bytes=0-63 s3://photos/example.bin
-mise exec -- cargo run --bin soko-client -- get --cache-dir ./cache s3://photos/example.bin ./downloaded.bin
-mise exec -- cargo run --bin soko-client -- presign --method GET --expires 3600 s3://photos/example.bin
-mise exec -- cargo run --bin soko-client -- bench-read --profile tail --iterations 5 --json s3://photos/example.bin
+```text
+raven-quint check specs/counter.qnt
+raven-quint verify specs/counter.qnt --backend tlc --invariant safe
+raven-quint simulate specs/counter.qnt safe 10 30 42
+raven-quint test specs/counter.qnt safe 10 30 42
 ```
 
-`soko-client` exit codes:
-- `0`: Success (or `304 Not Modified` unless `--fail-on-304` is set)
-- `1`: General I/O, network, TLS validation, or malformed server response error
-- `2`: Invalid CLI arguments, configuration, URI, byte range, or unsupported explicit `--io-engine io-uring` (on `soko`)
-- `3`: Authentication or authorization error (`403`)
-- `4`: Bucket or object not found (`404`)
-- `5`: Precondition or range failure (`412`, `416`)
-- `6`: `304 Not Modified` with `--fail-on-304`
+The last three arguments select trace count, step bound and seed. Each run
+prints a fresh directory. Use `raven-quint replay PATH.itf.json` to repeat a
+trace or `raven-quint shrink PATH.itf.json NEW.itf.json` to save the shortest
+failing prefix of a deterministic step mismatch. The original stays intact.
 
-### 3. Maintenance Commands
+The counter saturates at ten and resets to zero. In replay/main.odin, register
+callbacks in a quint-odin Model parameterized by your state type. The selector
+names a string field of each ITF state. The first operation must be init.
+Callbacks consume inputs from the current row. The comparator checks the
+independently computed state on every row. Use q.integer for signed 64-bit
+integers including ITF #bigint. Other values are raw Odin JSON unions.
+Set RAVEN_RUNNER to select another runner package. TLC checks the model.
+Replay checks only the sampled executions of the implementation.
 
-When `soko serve` is stopped, run storage verification, compaction, or garbage collection against `--data-dir`:
+## Lean to Odin
 
-```bash
-mise exec -- cargo run --bin soko -- verify --data-dir ./soko-data
-mise exec -- cargo run --bin soko -- compact --data-dir ./soko-data
-mise exec -- cargo run --bin soko -- gc --data-dir ./soko-data
+```text
+raven-lean prove proofs/Verified.lean
+raven-lean bindings
+raven-lean build
+raven-lean run
 ```
 
-## Documentation
+The example proves an upper bound and preservation below the limit for UInt32
+clamp. Odin calls the compiled function after Lean initialization. The ABI
+generator accepts raven_ exports with supported fixed-width scalar C types.
+Review generated lean-odin/lean.odin when signatures change. Build rejects
+stale bindings. Use relative alphanumeric module paths and a single standalone
+Lean module. The local executable uses the project library and pinned Lean
+runtime. Rebuild after moving the checkout. The proof covers the Lean function.
+The host, compiler, FFI and memory management remain trusted.
 
-- [Architecture Specification](design-docs/specs/architecture.md)
-- [Storage Engine Specification](design-docs/specs/design-storage-engine.md)
-- [Client & Sans I/O Specification](design-docs/specs/design-soko-client.md)
-- [CLI & Configuration Specification](design-docs/specs/command.md)
-- [Implementation Plans](impl-plans/README.md)
+Use `raven quint` and `raven lean` as aliases, or `raven verify` to run both.

@@ -1,0 +1,42 @@
+# Soko storage port
+
+Odin dev-2026-12 on macOS. The Rust reference is b3bc31fd55b53e565643ecd6ca0ede35b87aed96.
+Bukko's consumer contract is de61b845157554df4256c8b072f969d11df87072,
+under src/storage. Keep Rust in offline parity tests only. Use Odin core
+and OS facilities for production. Pin any external dependency as a Git
+submodule. The development verifier is vendor/raven.
+
+Codex coordinates integration and resolves failures. Riela uses GPT 6.3
+Astra for design, Claude Sonnet for implementation and testing, and
+Gemini 4 Neon for independent review. Neon also measures and repairs
+performance optimizations. Review the invariant before implementation.
+
+## Acceptance order
+
+1. Run s3-signing, s3-transport, s3-xml and local-objects independently.
+   Use the exact request target throughout signing and transport. Verify
+   TLS peers by default. Restrict test plaintext to explicit loopback.
+   Check signing against Rust with fixed dates, Japanese UTF-8, repeated
+   query keys, STS tokens, empty segments and binary payloads.
+2. Keep the server side a simple filesystem adapter. Exercise safe
+   relative keys, symlink refusal, atomic replacement, reads, ranges,
+   metadata, deletion and prefix pagination under an isolated root.
+   No separate database, network daemon or distributed storage layer.
+3. Compose the S3 client. Test HEAD, GET, PUT, DELETE and ListObjectsV2
+   plus bucket health, file transfers, error mapping and token handling
+   on a loopback server validating signed requests. Check multipart,
+   retry, cancellation and integrity separately before claiming full
+   transfer parity. Never use live credentials in the test suite.
+4. Check Lean theorems and Quint models via Raven, native tests and
+   optimized builds. Run mise run test and inspect linked libraries.
+   Pin the reviewed revision in Bukko, then exercise the same storage
+   operations on both backends, including interrupted writes.
+
+## Offline inputs
+
+Prepare .raven/soko-baseline using git archive of the Rust reference
+(crates, Cargo.toml and Cargo.lock). Prepare .raven/bukko-storage using
+git archive in the sibling Bukko checkout (src/storage, src/domain/object.rs,
+src/config_toml.rs and src/config_toml). Keep generated data in .raven.
+The optional mise run oracle:signing task uses cached Rust build dependencies
+and Python to produce a checked TSV corpus under .raven/signing-oracle.

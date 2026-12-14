@@ -1,14 +1,14 @@
 {
   "template": {
-    "url": "https://github.com/tacogips/ign-template/rust-v1",
-    "path": "rust-v1",
-    "ref": "main"
+    "url": "https://github.com/tacogips/ign-template/odin-v1",
+    "path": "odin-v1",
+    "ref": "6333a4941c45d8af1ab72abe7caac6eb45374a8d"
   },
-  "hash": "028009e2f561ff38802c87c4ea25fbb75597f84c0c86b4338bca7334039923d3",
+  "hash": "da85501b5bf5038914e7382cae61f6c8b1b0fbe56442f9bc02e571dca3b31aa3",
   "metadata": {
-    "generated_at": "2026-12-11T19:01:12.221182+09:00",
-    "generated_by": "ign update",
-    "template_name": "rust-v1",
+    "generated_at": "2026-12-14T17:51:41.050968+09:00",
+    "generated_by": "ign checkout",
+    "template_name": "odin-v1",
     "template_version": "1.0.0",
     "ign_version": "0.1.25"
   }

@@ -1,0 +1,23 @@
+# Soko package decisions
+
+Keep objectfs as a direct filesystem adapter with no dependency on the
+S3 client or HTTP. It owns path resolution and local file lifetimes.
+Keep signing independent of socket state. The S3 client supplies the same
+encoded request target to sigv4 and http. Test that invariant across
+escaped keys, duplicate query parameters and paginated responses.
+
+The client owns operation selection, retry decisions and multipart state.
+HTTP owns connection lifetime and transport errors. Keep XML decoding
+in s3xml. Do not let borrowed response data survive reuse of its input
+buffer. Avoid introducing a server or TLS requirement for local use.
+
+The HTTP build prepares TLS sources under .raven. Check native linkage
+separately with the repository TLS tests.
+
+```sh
+mise run build:tls
+deps=.agents/skills/odin-package-design/scripts/deps.py
+mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid odin/http
+mise exec -- python "$deps" odin/sigv4 --forbid odin/http --forbid odin/s3
+mise exec -- python "$deps" odin/s3 --require odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+```

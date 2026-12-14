@@ -1,0 +1,64 @@
+{
+  "workflowId": "s3-xml",
+  "description": "S3 client response contracts",
+  "defaults": {
+    "nodeTimeoutMs": 3600000,
+    "maxLoopIterations": 3
+  },
+  "entryStepId": "design",
+  "nodes": [
+    {
+      "id": "design",
+      "nodeFile": "nodes/node-design.json"
+    },
+    {
+      "id": "implement",
+      "nodeFile": "nodes/node-implement.json"
+    },
+    {
+      "id": "test",
+      "nodeFile": "nodes/node-test.json"
+    },
+    {
+      "id": "review",
+      "nodeFile": "nodes/node-review.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "design",
+      "nodeId": "design",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "implement"
+        }
+      ]
+    },
+    {
+      "id": "implement",
+      "nodeId": "implement",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "test"
+        }
+      ]
+    },
+    {
+      "id": "test",
+      "nodeId": "test",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "review"
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "nodeId": "review",
+      "role": "worker"
+    }
+  ]
+}

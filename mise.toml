@@ -1,65 +1,12 @@
-min_version = "2026.8.3"
-
-[vars]
-# Template authors use the repository's .mise directory. Generated projects use their own.
-project_tool_cache = '''
-{%- if [config_root, "ign-template.json"] | join_path is exists -%}
-{{ config_root | dirname }}/.mise/templates/{{ config_root | basename }}/cache
-{%- else -%}
-{{ config_root }}/.mise/cache
-{%- endif -%}
-'''
-
-# Linked Git worktrees share the sccache cache with the primary checkout.
-rust_cache = '''
-{%- if [config_root, ".git"] | join_path is file and not ([config_root, "ign-template.json"] | join_path is exists) -%}
-{%- set primary = exec(command="git -C " ~ (config_root | quote) ~ " worktree list --porcelain") | split(pat="\n") | first | regex_replace(pattern="^worktree ", rep="") | trim -%}
-{{ [primary, ".mise", "cache"] | join_path }}
-{%- else -%}
-{{ vars.project_tool_cache }}
-{%- endif -%}
-'''
-
-[env]
-# CARGO_HOME is intentionally not overridden: mise records each installed Rust
-# toolchain as one machine-wide symlink to $CARGO_HOME/bin, so per-project
-# CARGO_HOME values make projects repoint it at each other and break concurrent
-# builds. The default ~/.cargo registry is shared by every project and worktree.
-# It is pinned explicitly so a stale per-project CARGO_HOME inherited from an
-# older shell or agent process cannot repoint the shared toolchain symlink.
-CARGO_HOME = "{{ env.HOME }}/.cargo"
-PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
-# Resolve relative overrides from the project root and preserve absolute overrides.
-SCCACHE_DIR = '{{ [config_root, env.SCCACHE_DIR | default(value=vars.rust_cache ~ "/sccache", boolean=true)] | join_path }}'
-RUSTC_WRAPPER = "sccache"
-CARGO_TERM_QUIET = "true"
-
-[[hooks.enter]]
-shell = "bash"
-script = '''
-if command -v kinko >/dev/null 2>&1 && kinko hook --help >/dev/null 2>&1; then
-  eval "$(kinko --path "$MISE_PROJECT_ROOT" hook enter bash)"
-fi
-'''
-
-[[hooks.leave]]
-shell = "bash"
-script = '''
-if command -v kinko >/dev/null 2>&1 && kinko hook --help >/dev/null 2>&1; then
-  eval "$(kinko hook leave bash)"
-fi
-'''
-
 [tools]
-rust = "1.100.0"
-rust-analyzer = "latest"
-sccache = "latest"
-taplo = "latest"
-"cargo:cargo-nextest" = "latest"
-"cargo:cargo-audit" = "latest"
-gitleaks = "latest"
-pre-commit = "latest"
+python = "3.13.18"
+odin = "dev-2026-12"
+node = "24.22.1"
+java = "temurin-21.0.13.1+2.0.LTS"
+"npm:@informalsystems/quint" = "0.35.0"
 
+[settings]
+npm.package_manager = "npm"
 [tools."github:leanprover/lean4"]
 version = "4.36.0"
 strip_components = 1
@@ -73,147 +20,224 @@ linux-x64 = { asset_pattern = "lean-*-linux.tar.zst" }
 linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
-[tasks."riela:status"]
-description = "Report one status line per Riela run directory"
-run = "python3 scripts/riela-status.py"
+[env]
+_.path = ["./bin"]
 
-[tasks."verify:lean"]
-description = "Check a Lean 4 proof (defaults to verification/Smoke.lean)"
-usage = 'arg "[file]" help="Lean proof file" default="verification/Smoke.lean"'
-run = 'lean -DwarningAsError=true -- "$usage_file"'
-
-[tasks.default]
-description = "Show available tasks"
-run = "mise tasks ls"
+[tasks.odin]
+description = "Build, run, or test an Odin package with output outside the checkout"
+raw_args = true
+run = "python scripts/odin-build.py"
 
 [tasks.build]
-description = "Build the binary"
-run = "cargo build --workspace"
-
-[tasks.build-release]
-description = "Build the release binary"
-run = "cargo build --workspace --release"
+depends = ["build:cli"]
+run = "bin/raven-lean build"
 
 [tasks.run]
-description = "Run the application"
-run = "cargo run --bin soko-server"
+depends = ["build:cli"]
+run = "bin/raven-lean run"
+
+[tasks.verify]
+depends = ["build:cli"]
+run = "bin/raven verify"
 
 [tasks.test]
-description = "Run tests with nextest"
-run = "cargo nextest run --workspace"
+depends = ["verify:packages", "build:cli", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:multipart", "test:storage-proofs"]
+run = [
+  "bin/raven verify",
+  "python tests/build_paths.py",
+  "python tests/negative.py",
+  "bin/raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt",
+  "bin/raven-quint check .raven/gate.qnt",
+  "bin/raven-ir extract-lean examples/gate_controller -o .raven/Gate.lean",
+  "bin/raven-lean olean .raven/Gate.lean",
+  "bin/raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o .raven/grid.qnt",
+  "bin/raven-quint check .raven/grid.qnt",
+  "bin/raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o .raven/Grid.lean",
+  "bin/raven-lean olean .raven/Grid.lean",
+]
 
-[tasks.test-verbose]
-description = "Run tests with verbose output"
-run = "cargo nextest run --workspace --no-capture"
+[tasks."test:itf"]
+depends = ["build:cli"]
+description = "Stage 2: strict ITF decoder, unit tests and real Quint traces"
+run = "python tests/stage2_itf.py"
 
-[tasks.test-cargo]
-description = "Run tests with cargo test --workspace"
-run = "cargo test --workspace"
+[tasks."test:quint"]
+depends = ["build:cli"]
+description = "Stage 3: codegen, typed drivers, mutants and shrinking"
+run = "python tests/stage3_quint_connect.py"
 
-[tasks.check]
-description = "Run cargo check --workspace"
-run = "cargo check --workspace"
+[tasks.prove]
+depends = ["build:cli"]
+run = "bin/raven-lean prove"
 
-[tasks.check-pkg]
-description = "Fast type-check for a single workspace package (skips codegen and linking)"
-usage = 'arg "<pkg>" help="Workspace package name"'
-run = 'cargo check -p "$usage_pkg"'
+[tasks.replay]
+depends = ["build:cli"]
+run = "bin/raven-quint test"
 
-[tasks.timings]
-description = "Build with Cargo HTML timing report to diagnose rebuild bottlenecks"
-run = "cargo build --timings"
+[tasks.model]
+depends = ["build:cli"]
+run = "bin/raven-quint verify specs/counter.qnt --backend tlc --invariant safe"
 
-[tasks.sccache-stats]
-description = "Show sccache build cache statistics"
-run = "sccache --show-stats"
+[tasks."verify:lean"]
+depends = ["build:cli"]
+description = "Check the verified core or a standalone Lean proof"
+usage = 'arg "[file]" help="Lean proof file" default="proofs/Verified.lean"'
+run = 'bin/raven-lean prove "$usage_file"'
 
-[tasks.nightly-setup]
-description = "Install nightly Rust toolchain with Cranelift codegen backend for fast dev builds"
-run = "rustup toolchain install nightly --component rustc-codegen-cranelift-preview"
+# Native CLI (cli/): one binary plus raven-ir / raven-lean / raven-quint aliases in ignored bin/.
+[tasks."builds:prepare"]
+description = "Link Raven and Apalache scratch directories to per-checkout storage"
+run = "python cli/build_paths.py"
 
-[tasks.check-nightly]
-description = "Run cargo check with nightly parallel rustc frontend (--jobs-frontend, default 4)"
-run = 'RUSTFLAGS="-Zunstable-options --jobs-frontend=${RUST_FRONTEND_JOBS:-4}" cargo +nightly check'
+[tasks."builds:migrate"]
+description = "Move existing local scratch directories to per-checkout storage while idle"
+run = "python cli/build_paths.py --migrate"
 
-[tasks.build-cranelift]
-description = "Fast dev build using nightly Cranelift codegen backend"
-run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodegen-backend"
+[tasks."build:cli"]
+depends = ["builds:prepare"]
+description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
+sources = ["cli/*.odin"]
+outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
+run = [
+  "odin build cli -out:cli/raven-boot",
+  "cli/raven-boot install bin",
+]
 
-[tasks.test-cranelift]
-description = "Fast dev test run using nightly Cranelift codegen backend"
-run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend"
+[tasks."build:ir"]
+description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
+depends = ["build:cli"]
+run = "bin/raven ir build-worker"
 
-[tasks.clippy]
-description = "Run clippy"
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+[tasks."build:port-raven"]
+description = "Build the pinned verifier for Soko packages"
+run = [
+  "mkdir -p .raven",
+  "odin build vendor/raven/cli -out:.raven/raven",
+]
 
-[tasks.fmt]
-description = "Format code"
-run = "cargo fmt --all"
+[tasks."oracle:signing"]
+description = "Compare historical Rust S3 authorization headers with an independent Python implementation"
+run = "python tests/signing/check.py"
 
-[tasks.fmt-check]
-description = "Check code formatting"
-run = "cargo fmt --all -- --check"
+[tasks."test:fixture"]
+description = "Check loopback S3 transport fixture with synthetic credentials"
+run = "python -B tests/signing/loopback.py"
 
-[tasks.lint]
-description = "Run all lints"
-run = "mise run fmt-check && mise run clippy"
+[tasks."parity:signing"]
+depends = ["oracle:signing"]
+run = [
+  "odin run tests/signing -vet -out:.raven/signing-test",
+  "odin build tests/signing -vet -o:speed -out:.raven/signing-speed",
+  ".raven/signing-speed",
+  "otool -L .raven/signing-speed",
+]
 
-[tasks.clean]
-description = "Clean build artifacts"
-run = "cargo clean"
+[tasks."test:signing"]
+depends = ["build:port-raven"]
+run = [
+  "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native",
+  ".raven/raven lean prove odin/sigv4/proofs/Encoding.lean",
+  ".raven/raven lean prove odin/sigv4/proofs/Sort.lean",
+  ".raven/raven quint check odin/sigv4/model/sigv4.qnt",
+  "quint test odin/sigv4/model/sigv4.qnt",
+  "quint run odin/sigv4/model/sigv4.qnt --invariant=inv_all --max-samples=1000 --max-steps=60 --seed=12345",
+  "RAVEN_RUNNER=odin/sigv4/replay .raven/raven quint test odin/sigv4/model/sigv4.qnt inv_all 100 60 12345",
+]
 
-[tasks.doc]
-description = "Generate documentation"
-run = "cargo doc --no-deps"
+[tasks."test:tls"]
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin build tests/tls -vet -out:.raven/tls-client",
+  "python tests/tls/check.py",
+  "otool -L .raven/tls-client",
+]
 
-[tasks.doc-open]
-description = "Generate and open documentation"
-run = "cargo doc --no-deps --open"
+[tasks."test:http"]
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "mkdir -p .raven/http",
+  ".raven/raven lean prove odin/http/proofs/Verified.lean",
+  ".raven/raven quint check odin/http/specs/http.qnt",
+  "quint run odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json'",
+  "odin test odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
+]
 
-[tasks.audit]
-description = "Run security audit"
-run = "cargo audit"
+[tasks."test:s3xml"]
+depends = ["build:port-raven"]
+run = [
+  "mkdir -p .raven/s3xml-itf",
+  ".raven/raven lean prove odin/s3xml/proofs/Verified.lean",
+  ".raven/raven quint check odin/s3xml/parser.qnt",
+  "quint run odin/s3xml/parser.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/s3xml-itf/trace_{seq}.itf.json'",
+  "odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:XML_ITF_COUNT=100 -out:.raven/xml-tests",
+]
 
-[tasks.ci]
-description = "Run all CI checks"
-run = "mise run lint && mise run test && mise run build"
+[tasks."test:storage"]
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin test odin/objectfs -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/objectfs-native",
+  "odin test odin/s3 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/s3-native",
+  "odin build tests/storage -vet -out:.raven/storage-check",
+  "python -B tests/signing/loopback.py .raven/storage-check --storage",
+  "odin build odin/s3/smoke -vet -out:.raven/s3-smoke",
+  "python -B tests/signing/loopback.py .raven/s3-smoke",
+  "odin build tests/multipart -vet -out:.raven/multipart-check",
+  "python -B tests/signing/multipart.py .raven/multipart-check",
+  "odin build tests/multipart -vet -o:speed -out:.raven/multipart-speed",
+  "python -B tests/signing/multipart.py .raven/multipart-speed",
+]
 
-[tasks."console:install"]
-description = "Install SolidJS console dependencies with Bun"
-dir = "console"
-run = "bun install"
+[tasks."test:storage-proofs"]
+depends = ["build:port-raven"]
+run = [
+  ".raven/raven lean prove odin/s3/proofs/Verified.lean",
+  ".raven/raven lean prove odin/objectfs/proofs/ObjectFs.lean",
+  ".raven/raven quint check odin/objectfs/model/objectfs.qnt",
+  "quint run odin/objectfs/model/objectfs.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345",
+  "odin test odin/objectfs/replay -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-replay-tests",
+  "odin build odin/objectfs/replay -vet -vet-packages:main -out:.raven/objectfs-replay-fixtures",
+  ".raven/objectfs-replay-fixtures odin/objectfs/replay/traces/*.itf.json",
+  "RAVEN_RUNNER=odin/objectfs/replay .raven/raven quint test odin/objectfs/model/objectfs.qnt safe 100 60 12345",
+  ".raven/raven quint check odin/s3/specs/s3.qnt",
+  "quint run odin/s3/specs/s3.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345",
+]
 
-[tasks."console:build"]
-description = "Typecheck and build the SolidJS Web Console with Bun"
-dir = "console"
-run = "bun run typecheck && bun run build"
+[tasks."build:tls"]
+run = "python scripts/prepare_tls.py"
 
-[tasks."console:dev"]
-description = "Run the SolidJS Web Console Vite dev server"
-dir = "console"
-run = "bun run dev"
+[tasks."test:s3-replay"]
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-replay-tests",
+  "odin build odin/s3/replay -vet -vet-packages:main -out:.raven/s3-replay-fixtures",
+  ".raven/s3-replay-fixtures odin/s3/replay/traces/bytes_retry.itf.json odin/s3/replay/traces/file_orphan.itf.json odin/s3/replay/traces/list_cycle.itf.json",
+  "quint test odin/s3/specs/s3.qnt --backend typescript --out-itf '.raven/s3-{test}.itf.json'",
+  ".raven/s3-replay-fixtures .raven/s3-publishedTest.itf.json .raven/s3-exhaustedTest.itf.json .raven/s3-rejectedTest.itf.json .raven/s3-cycleTest.itf.json .raven/s3-orphanedTest.itf.json .raven/s3-listSuccessTest.itf.json .raven/s3-bytesSuccessTest.itf.json .raven/s3-deniedTest.itf.json",
+  "RAVEN_RUNNER=odin/s3/replay .raven/raven quint test odin/s3/specs/s3.qnt safe 100 60 12345",
+]
 
-[tasks."console:start"]
-description = "Run the standalone Bun production server for the SolidJS Web Console"
-dir = "console"
-run = "bun run start"
+[tasks."test:multipart"]
+depends = ["build:port-raven"]
+run = [
+  ".raven/raven lean prove odin/s3/multipart/Upload.lean",
+  "odin test odin/s3/multipart/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/multipart-replay-tests",
+  ".raven/raven quint check odin/s3/multipart/upload.qnt",
+  '''set -eu
+  traces=$(mktemp -d .raven/multipart.XXXXXXXX)
+  odin build odin/s3/multipart/replay -vet -vet-packages:main -out:"$traces/replay"
+  quint test odin/s3/multipart/upload.qnt --match '_run$' --backend typescript --seed=12345 --out-itf "$traces/{test}.itf.json"
+  set -- "$traces"/*_run.itf.json
+  test "$#" -ge 13
+  "$traces/replay" "$@"
+  ''',
+  "RAVEN_RUNNER=odin/s3/multipart/replay .raven/raven quint test odin/s3/multipart/upload.qnt safe 100 60 12345",
+]
 
-[tasks.install-git-hooks]
-description = "Install mise tools and the repository pre-commit hook"
+[tasks."verify:packages"]
 run = '''
-mise install
-
-hooks_path=$(git config --local --get core.hooksPath || true)
-if [ "$hooks_path" = ".git/hooks" ]; then
-  git config --local --unset-all core.hooksPath
-  hooks_path=""
-fi
-
-if [ -z "$hooks_path" ]; then
-  mise exec -- pre-commit install
-else
-  mise exec -- pre-commit validate-config .pre-commit-config.yaml
-  echo "Using existing custom Git hooks path: $hooks_path"
-fi
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python "$deps" odin/objectfs --forbid odin/s3 --forbid odin/http
+python "$deps" odin/sigv4 --forbid odin/http --forbid odin/s3
+python "$deps" odin/s3 --require odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 '''

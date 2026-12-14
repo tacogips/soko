@@ -1,0 +1,8 @@
+{
+  "agentSandbox": "workspace-write",
+  "id": "design",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.3-astra",
+  "promptTemplateFile": "prompts/design.md",
+  "variables": {}
+}

@@ -1,0 +1,8 @@
+{
+  "agentSandbox": "workspace-write",
+  "id": "review",
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "promptTemplateFile": "prompts/review.md",
+  "variables": {}
+}

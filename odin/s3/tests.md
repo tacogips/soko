@@ -1,0 +1,73 @@
+# odin/s3 test status
+
+Round 3 passed independent review. The full suite validated 23 signed loopback requests.
+Run `mise run test:s3-replay` to check seven driver tests, three hand-authored traces,
+eight deterministic Quint witnesses and 100 generated traces. These compare the
+Odin request state machine with Quint. Live S3 and the TLS transport are outside
+the replay driver. See [review.md](review.md) for the independent audit.
+
+## Round 3 tests
+
+`replay/replay_test.odin` (`odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3/replay-tests`), offline and in memory:
+- `test_replay_accepts_every_scenario`: bytes, retry, published file, orphaned stage, list cycle, completed list, denial and init-only traces replay.
+- `test_replay_rejects_each_corrupted_field_at_each_step`: ten state fields corrupted at every state of four scenarios give `STATE_MISMATCH` at that step naming the field.
+- `test_replay_rejects_unknown_disabled_and_restarting_actions`, `test_replay_rejects_page_accept_with_out_of_range_token`: `ACTION_REJECTED`.
+- `test_replay_rejects_malformed_traces`: truncated, non-ITF, extra or missing variable, missing or extra `st` field, wrong types, empty states.
+- `test_replay_checks_machine_safety_independently_of_the_model`, `test_replay_driver_agrees_with_machine_on_every_enabled_first_step`.
+
+`replay/traces/*.itf.json`: three hand-derived traces replayed by the CLI binary.
+
+## Suites
+
+- `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages) and `test_machine_exhaustive_safety`, which searches small action sequences against `machine.odin`.
+- `client_test.odin`: scripted fake transport that runs the real gate (`decide`), real signing, real files under `.raven/s3/test-files/`.
+- `proofs/Verified.lean`, `specs/s3.qnt`: unchanged in round 2.
+- Real transport coverage: `tests/storage` (`put_object_file`, `list_all`, `download_file` incl. ranges through `http.perform`) and `tests/signing/loopback.py` with `smoke`.
+
+## Round 2 tests
+
+`core_test.odin`
+- `test_round2_endpoint_ports_and_mapped_ipv6`: every dotted-tail IPv6 literal rejected, hex-spelled mapped address parses and is not loopback, leading-zero and zero ports rejected.
+- `test_round2_guards`: negative `max_entries` rejected by `walk_init`, `validate_received` at `last == max(u64)`, `valid_dest` accept/reject table.
+- `test_status_mapping` now expects `403 -> AccessDenied` and `304 -> NotModified`.
+
+`client_test.odin`
+- `test_capability_defaults`: nil selects all, explicit empty set is deny-all for all seven public operations with nothing sent.
+- `test_config_validation`, `test_timeouts_reach_http`: CA fields give `Unsupported`, negative timeouts and limits give `Invalid_Input`, mapped IPv6 endpoint fails at init, configured and default durations reach `http.Limits`.
+- `test_put_conditions_and_content_type`: OWS trimmed, blank defaults to octet-stream, `If-None-Match: *` and `If-Match` sent and signed.
+- `test_put_validation_precedes_io`: CR/LF/NUL/control/DEL content types and bad conditions give `Invalid_Header` in Signed and Anonymous modes; `put_object_file` on a missing source returns the header error, proving validation precedes file I/O; nothing is sent.
+- `test_anonymous_sends_unsigned`: no authorization, date or token headers.
+- `test_head_status_codes`, `test_failure_bookkeeping`, `test_list_error_keeps_request_id`: 403/304 codes, attempts and retries on exhausted, non-retryable, mixed and post-run failures, request id from header then XML on a 200 `<Error>`.
+- `test_get_pinned_total_resolves_locally`, `test_download_validates_before_head`: nothing sent and no stage created for bad ranges, destinations and conditions.
+- `test_stage_lifecycle_and_promote_failure`: create/discard idempotence, promote, failed rename over a non-empty directory keeps the stage armed, vanished stage gives `Cleanup_Failed`.
+- `test_empty_file_round_trip`: zero-byte upload digest and zero-byte download.
+- `test_retry_cleanup_failure_keeps_cause`: a 503 followed by a failing retry-time stage discard reports `Unavailable` with `cleanup_failed`, attempts 1 and retries 1.
+- `test_stage_create_allocation_faults`, `test_client_allocation_faults`: a one-shot failing allocator swept over `stage_create`, `client_init` and a two-page `list_all`; leaks are caught by the test runner's tracking allocator and stage files by directory counts. These sweep into `odin/http` and `odin/s3xml` allocation paths too, so a failure may belong to a sibling package.
+
+## Commands to run
+
+Repository root, one log each under `.raven/s3/`, record exit status and absolute log path:
+
+```sh
+mkdir -p .raven/s3
+export MISE_OFFLINE=1
+mise exec -- odin check odin/s3 -no-entry-point -vet
+mise exec -- odin test odin/s3 -vet -keep-executable -out:.raven/s3/s3-tests
+mise exec -- odin build odin/s3/smoke -vet -out:.raven/s3/smoke
+python3 -B tests/signing/loopback.py .raven/s3/smoke
+mise run test:storage
+mise exec -- lean odin/s3/proofs/Verified.lean
+mise exec -- raven-quint check odin/s3/specs/s3.qnt
+mise exec -- quint run odin/s3/specs/s3.qnt --invariant=safe --seed=42 --max-samples=1000 --max-steps=80
+```
+
+## Still to add
+
+- Add a replay that drives the real client rather than `machine.odin`.
+- Loopback tests driving `put_object_file`/`download_file` through the real `http.perform`; source mutation and shrinking mid-copy; descriptor-count balance.
+- 1 MiB / 1 MiB + 1 error-body cap, malformed non-2xx XML, 401/416 with and without `<Code>`, secret-bearing `<Message>` exclusion, mixed-case duplicate headers, `Clock` returning false, virtual-host names over 253 bytes, short/excess range bodies, the Bukko 3/3/1 + 8 list fixture, and `CommonPrefixes`/`A->B->A`/budget cases through `list_all`.
+- Allocation sweeps for `build_target`, `parse_object_meta`, `get_object_bytes` and `download_file`.
+
+## Coverage limits
+
+Lean proofs cover range resolution, the budget guard, the decimal parse step and the exchange bound. The Quint model covers control flow with opaque digests. Neither covers parsing, TLS or file-system behavior.
