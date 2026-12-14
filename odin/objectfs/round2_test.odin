@@ -535,3 +535,31 @@ fmt_clone :: proc(s: string, al: runtime.Allocator) -> (string, runtime.Allocato
 	copy(b, s)
 	return string(b), .None
 }
+
+// A slice carries no capacity. Its owner must be able to free exactly
+// len(slice) * size_of(T) bytes, even for a partially filled growth buffer.
+@(test)
+list_ids_returns_exact_allocation :: proc(t: ^testing.T) {
+	f := alloc_fixture(t, "list-exact")
+	defer fixture_end(&f)
+	tr: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tr, context.allocator)
+	defer mem.tracking_allocator_destroy(&tr)
+	al := mem.tracking_allocator(&tr)
+	for prefix, i in ([]string{"absent/", "m/", "k/", ""}) {
+		ids, err := object_list_ids(f.sc, prefix, al)
+		testing.expect_value(t, err, Error.None)
+		counts := [4]int{0, 1, 3, 4}
+		testing.expect_value(t, len(ids), counts[i])
+		if len(ids) == 0 {
+			testing.expect(t, raw_data(ids) == nil)
+		} else {
+			block, found := tr.allocation_map[raw_data(ids)]
+			testing.expect(t, found)
+			testing.expect_value(t, block.size, len(ids) * size_of(Object_Id))
+		}
+		object_ids_destroy(ids, al)
+		testing.expect_value(t, len(tr.allocation_map), 0)
+		testing.expect_value(t, len(tr.bad_free_array), 0)
+	}
+}

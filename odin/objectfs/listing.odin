@@ -221,7 +221,14 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 			return {}, terr
 		}
 	}
-	page.entries = entries[:]
+	// A vanished or inaccessible object can leave spare capacity even
+	// though the array was preallocated to the original page length.
+	exact, compact_err := take_exact(entries)
+	if compact_err != .None {
+		delete(token, allocator)
+		return {}, compact_err
+	}
+	page.entries = exact
 	page.truncated = truncated
 	page.next_token = token
 	return page, .None
@@ -286,5 +293,29 @@ object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocato
 	if len(token) > 0 {
 		delete(token, allocator)
 	}
-	return out[:], .None
+	exact, compact_err := take_exact(out)
+	if compact_err != .None {
+		return fail(&out, "", allocator, compact_err)
+	}
+	return exact, .None
+}
+
+// Transfer the elements to an exactly sized allocation. A slice loses the
+// capacity required by sized frees. On failure the caller still owns src.
+@(private)
+take_exact :: proc(src: [dynamic]$T) -> ([]T, Error) {
+	if len(src) == 0 {
+		delete(src)
+		return nil, .None
+	}
+	if len(src) == cap(src) {
+		return src[:], .None
+	}
+	dst, err := make([]T, len(src), src.allocator)
+	if err != nil {
+		return nil, .Out_Of_Memory
+	}
+	copy(dst, src[:])
+	delete(src)
+	return dst, .None
 }
