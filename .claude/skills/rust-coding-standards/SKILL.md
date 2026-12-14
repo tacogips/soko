@@ -12,7 +12,7 @@ Start with the affected behavior, its callers and the nearest comparable impleme
 
 Use modern stable Rust through mise. Check the package edition and minimum Rust version in Cargo.toml and the toolchain pin in mise.toml. Prefer standard library support available across that range. Avoid nightly features and dependency or toolchain upgrades incidental to a fix.
 
-Group related edits. Use existing native editor diagnostics or file parsing when helpful. Partial diagnostics cannot establish correctness. Follow AGENTS.md for final verification and cache handling.
+Group related edits. Use existing native editor diagnostics or file parsing when helpful. Partial diagnostics cannot establish correctness. Follow AGENTS.md for final verification and cache handling. Test only the changed logic: run the tests that exercise it (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`), lint and format at crate level, and rerun only failed tests in fix rounds. Run a whole crate only for crate-wide changes, and full-workspace tests or release builds only when the user or the acceptance criteria ask.
 
 ## Decisions that matter here
 

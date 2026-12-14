@@ -19,12 +19,14 @@ Treat build scripts and procedural macros as executable dependencies. Cargo chec
 
 For a trusted local configuration with dependencies already available, list build scripts and procedural macros from [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html). This works for custom paths and separate build directories. Use a shell with pipefail and treat missing dependencies or tool failures as incomplete evidence.
 
-```sh
+```bash
 set -o pipefail
 CARGO_TERM_QUIET=true mise exec -- cargo metadata --format-version 1 --frozen |
-  jq -r '.packages[] | . as $pkg | .targets[]
-    | select(any(.kind[]; . == "custom-build" or . == "proc-macro"))
-    | [$pkg.name, $pkg.version, .src_path] | @tsv'
+  python3 -c 'import json, sys
+for pkg in json.load(sys.stdin)["packages"]:
+    for target in pkg["targets"]:
+        if {"custom-build", "proc-macro"} & set(target["kind"]):
+            print(pkg["name"], pkg["version"], target["src_path"], sep="\t")'
 ```
 
 For a host-only review, add `--filter-platform "$(mise exec -- rustc --print host-tuple)"` to the metadata command. Label the result as host-only. Missing cached packages can prevent a frozen scan of other platforms.
