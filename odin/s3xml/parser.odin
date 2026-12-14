@@ -202,9 +202,11 @@ lookup_ns :: proc(p: ^Parser, prefix: []u8) -> (uri: []u8, ok: bool) {
 
 // parse_document validates the whole body and builds the tree. On failure
 // nothing is owned by the caller.
-parse_document :: proc(input: []u8, allocator: mem.Allocator) -> (doc: Document, failure: Failure) {
+parse_document :: proc(input: []u8, allocator: mem.Allocator) -> (Document, Failure) {
 	if len(input) > MAX_BYTES {return {}, .Limit}
 	if !valid_xml_text(input) {return {}, .Malformed}
+	doc: Document
+	transferred := false
 	p: Parser
 	p.in_ = input
 	p.m = machine_init()
@@ -214,21 +216,21 @@ parse_document :: proc(input: []u8, allocator: mem.Allocator) -> (doc: Document,
 		delete(p.bindings)
 		delete(p.ns_text)
 		delete(p.attr_text)
-		if failure != .None {document_destroy(&doc)}
+		if !transferred {document_destroy(&doc)}
 	}
 	err: mem.Allocator_Error
 	doc.nodes, err = make([dynamic]Node, 0, 8, allocator)
-	if err != nil {return doc, .Allocation}
+	if err != nil {return {}, .Allocation}
 	// Decoded text never exceeds the input size: reserve once.
 	doc.text, err = make([dynamic]u8, 0, len(input), allocator)
-	if err != nil {return doc, .Allocation}
+	if err != nil {return {}, .Allocation}
 	doc.root_uri, err = make([dynamic]u8, 0, 0, allocator)
 	p.bindings, err = make([dynamic]Binding, 0, 0, allocator)
 	p.ns_text, err = make([dynamic]u8, 0, 0, allocator)
 	p.attr_text, err = make([dynamic]u8, 0, 0, allocator)
 
 	if starts(input, "<?xml") && len(input) > 5 && is_xml_ws(input[5]) {
-		if f := parse_decl(&p); f != .None {return doc, f}
+		if f := parse_decl(&p); f != .None {return {}, f}
 		machine_step(&p.m, .Decl)
 	}
 	for p.pos < len(input) {
@@ -238,10 +240,11 @@ parse_document :: proc(input: []u8, allocator: mem.Allocator) -> (doc: Document,
 		} else {
 			f = parse_chardata(&p)
 		}
-		if f != .None {return doc, f}
+		if f != .None {return {}, f}
 	}
-	if !machine_step(&p.m, .Eof) {return doc, .Malformed}
+	if !machine_step(&p.m, .Eof) {return {}, .Malformed}
 	doc.verdict = machine_verdict(&p.m)
+	transferred = true
 	return doc, .None
 }
 
@@ -342,7 +345,8 @@ parse_markup :: proc(p: ^Parser) -> Failure {
 		if tlen == 0 {return .Malformed}
 		target := string(p.in_[p.pos - tlen:p.pos])
 		if ascii_eq_fold(target, "xml") {return .Malformed}
-		if p.pos >= len(p.in_) || (!is_xml_ws(p.in_[p.pos]) && p.in_[p.pos] != '?') {
+		// PI ::= '<?' PITarget (S (Char* - '?>'))? '?>'
+		if p.pos >= len(p.in_) || (!is_xml_ws(p.in_[p.pos]) && !starts(p.in_[p.pos:], "?>")) {
 			return .Malformed
 		}
 		j := find_seq(p.in_, p.pos, "?>")

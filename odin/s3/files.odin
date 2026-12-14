@@ -9,7 +9,7 @@ import "../sigv4"
 
 // File operations: upload snapshots and staged downloads (design.md "Ranges
 // and files"). Every descriptor is closed exactly once and every owned stage
-// is unlinked at most once.
+// is unlinked at most once. Cleanup paths never allocate.
 
 SCRATCH_BYTES :: 64 * 1024
 STAGE_PREFIX :: ".soko-s3-stage-"
@@ -91,14 +91,21 @@ snapshot_file :: proc(
 	fd: c.int = -1
 	for _ in 0 ..< NAME_ATTEMPTS {
 		h := random_hex16()
-		name := strings.concatenate({strings.trim_right(dir, "/"), "/", SNAPSHOT_PREFIX, string(h[:])}, allocator)
+		name, ne := strings.concatenate({strings.trim_right(dir, "/"), "/", SNAPSHOT_PREFIX, string(h[:])}, allocator)
+		if ne != nil { return snap, .Allocation }
 		cn, ce := cstr(name, allocator)
-		if ce != .None { delete(name, allocator); return snap, ce }
+		delete(name, allocator)
+		if ce != .None { return snap, ce }
 		fd = sys_open(cn, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, c.int(0o600))
 		e := last_errno()
-		if fd >= 0 { sys_unlink(cn) } // anonymous from here on
+		unlinked := true
+		if fd >= 0 { unlinked = sys_unlink(cn) == 0 } // anonymous from here on
 		delete(cn, allocator)
-		delete(name, allocator)
+		if fd >= 0 && !unlinked {
+			// A named scratch file that cannot be removed would be left behind.
+			sys_close(fd)
+			return snap, .File_Io
+		}
 		if fd >= 0 { break }
 		if e != EEXIST { return snap, .File_Io }
 	}
@@ -138,11 +145,13 @@ snapshot_file :: proc(
 // ------------------------------------------------------------ staging
 
 // Stage is a uniquely named private sibling of the destination. Cleanup is
-// armed only after successful creation and disarmed only on promotion.
+// armed only after successful creation and disarmed only on promotion. Both
+// C-string paths are allocated before the stage file exists, so discard and
+// promote never allocate and cannot fail under allocator exhaustion.
 Stage :: struct {
 	fd:        c.int,
-	path:      string, // owned
-	dest:      string, // owned
+	path_c:    cstring, // owned
+	dest_c:    cstring, // owned
 	armed:     bool,
 	open:      bool,
 	allocator: mem.Allocator,
@@ -154,6 +163,17 @@ split_parent :: proc(p: string) -> (dir: string, ok: bool) {
 	if i < 0 { return ".", len(p) > 0 }
 	if i == 0 { return "/", len(p) > 1 }
 	return p[:i], i + 1 < len(p)
+}
+
+// valid_dest checks a destination path without I/O or allocation: no NUL byte
+// and a final component that is not empty, "." or "..".
+valid_dest :: proc(dest: string) -> bool {
+	for b in transmute([]u8)dest { if b == 0 { return false } }
+	_, ok := split_parent(dest)
+	if !ok { return false }
+	i := strings.last_index_byte(dest, '/')
+	name := dest[i + 1:]
+	return name != "." && name != ".."
 }
 
 @(private = "file")
@@ -174,43 +194,48 @@ mkdir_all :: proc(dir: string, allocator: mem.Allocator) -> Error {
 }
 
 // stage_create ensures the parent exists and exclusively creates a unique
-// stage beside dest. It never opens or truncates dest.
+// stage beside dest. It never opens or truncates dest. Every allocation for
+// the stage happens before its file exists or is released by the same call.
 stage_create :: proc(dest: string, allocator: mem.Allocator) -> (s: Stage, err: Error) {
 	s.fd = -1
 	s.allocator = allocator
-	dir, ok := split_parent(dest)
-	if !ok { return s, .Invalid_Input }
-	if e := mkdir_all(dir, allocator); e != .None { return s, e }
+	if !valid_dest(dest) { return s, .Invalid_Input }
+	dir, _ := split_parent(dest)
+	dest_c := cstr(dest, allocator) or_return
+	if e := mkdir_all(dir, allocator); e != .None {
+		delete(dest_c, allocator)
+		return s, e
+	}
+	// The stage sits beside dest: same directory, so rename is atomic.
+	bare := dir == "." && !strings.has_prefix(dest, "./")
+	sep := "" if dir == "/" else "/"
 	for _ in 0 ..< NAME_ATTEMPTS {
 		h := random_hex16()
-		prefix := "" if dir == "." && !strings.has_prefix(dest, "./") else strings.concatenate({dir, "/"}, allocator)
-		name := strings.concatenate({prefix, STAGE_PREFIX, string(h[:])}, allocator)
-		if len(prefix) > 0 { delete(prefix, allocator) }
+		name: string
+		ne: mem.Allocator_Error
+		if bare {
+			name, ne = strings.concatenate({STAGE_PREFIX, string(h[:])}, allocator)
+		} else {
+			name, ne = strings.concatenate({dir, sep, STAGE_PREFIX, string(h[:])}, allocator)
+		}
+		if ne != nil { delete(dest_c, allocator); return s, .Allocation }
 		cn, ce := cstr(name, allocator)
-		if ce != .None { delete(name, allocator); return s, ce }
+		delete(name, allocator)
+		if ce != .None { delete(dest_c, allocator); return s, ce }
 		fd := sys_open(cn, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, c.int(0o600))
 		en := last_errno()
-		delete(cn, allocator)
 		if fd >= 0 {
-			d, de := strings.clone(dest, allocator)
-			if de != nil {
-				sys_close(fd)
-				cn2, _ := cstr(name, allocator)
-				sys_unlink(cn2)
-				delete(cn2, allocator)
-				delete(name, allocator)
-				return s, .Allocation
-			}
 			s.fd = fd
-			s.path = name
-			s.dest = d
+			s.path_c = cn
+			s.dest_c = dest_c
 			s.armed = true
 			s.open = true
 			return s, .None
 		}
-		delete(name, allocator)
-		if en != EEXIST { return s, .File_Io }
+		delete(cn, allocator)
+		if en != EEXIST { delete(dest_c, allocator); return s, .File_Io }
 	}
+	delete(dest_c, allocator)
 	return s, .File_Io
 }
 
@@ -224,38 +249,34 @@ stage_close :: proc(s: ^Stage) -> bool {
 
 // stage_discard closes once and unlinks only the owned stage. Returns
 // Cleanup_Failed when unlink failed; the caller keeps its original cause.
+// It performs no allocation.
 stage_discard :: proc(s: ^Stage) -> Error {
-	if !s.armed {
-		stage_free(s)
-		return .None
-	}
-	stage_close(s)
-	s.armed = false
 	res := Error.None
-	cp, ce := cstr(s.path, s.allocator)
-	if ce != .None {
-		res = .Cleanup_Failed
-	} else {
-		if sys_unlink(cp) != 0 { res = .Cleanup_Failed }
-		delete(cp, s.allocator)
+	if s.armed {
+		stage_close(s)
+		s.armed = false
+		if sys_unlink(s.path_c) != 0 { res = .Cleanup_Failed }
 	}
 	stage_free(s)
 	return res
 }
 
+@(private = "file")
+fsync_retry :: proc(fd: c.int) -> bool {
+	for {
+		if sys_fsync(fd) == 0 { return true }
+		if last_errno() != EINTR { return false }
+	}
+}
+
 // stage_promote flushes, closes and atomically renames the stage over the
-// destination. Cleanup is disarmed only on success.
+// destination. It allocates nothing. Cleanup is disarmed only on success; on
+// failure the stage stays armed so the caller discards it.
 stage_promote :: proc(s: ^Stage) -> Error {
 	if !s.armed { return .Invalid_Input }
-	if sys_fsync(s.fd) != 0 { return .File_Io }
+	if !fsync_retry(s.fd) { return .File_Io }
 	if !stage_close(s) { return .File_Io }
-	from, e1 := cstr(s.path, s.allocator)
-	if e1 != .None { return e1 }
-	defer delete(from, s.allocator)
-	to, e2 := cstr(s.dest, s.allocator)
-	if e2 != .None { return e2 }
-	defer delete(to, s.allocator)
-	if sys_rename(from, to) != 0 { return .File_Io }
+	if sys_rename(s.path_c, s.dest_c) != 0 { return .File_Io }
 	s.armed = false
 	stage_free(s)
 	return .None
@@ -263,8 +284,8 @@ stage_promote :: proc(s: ^Stage) -> Error {
 
 @(private = "file")
 stage_free :: proc(s: ^Stage) {
-	if len(s.path) > 0 { delete(s.path, s.allocator) }
-	if len(s.dest) > 0 { delete(s.dest, s.allocator) }
-	s.path = ""
-	s.dest = ""
+	if s.path_c != nil { delete(s.path_c, s.allocator) }
+	if s.dest_c != nil { delete(s.dest_c, s.allocator) }
+	s.path_c = nil
+	s.dest_c = nil
 }

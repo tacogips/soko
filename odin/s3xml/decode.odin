@@ -28,7 +28,10 @@ name_is :: proc(d: ^Document, i: int, name: string) -> bool {
 // container rejects non-whitespace character data between children.
 @(private)
 container :: proc(d: ^Document, i: int) -> Failure {
-	if d.nodes[i].mixed {return .Wrong_Shape}
+	n := d.nodes[i]
+	if n.mixed {return .Wrong_Shape}
+	// A container with no child elements never sets `mixed`; check its text too.
+	if n.text_len > 0 && !all_xml_ws(d.text[n.text_off:n.text_off + n.text_len]) {return .Wrong_Shape}
 	return .None
 }
 
@@ -140,6 +143,19 @@ begin :: proc(
 	if status < 200 || status > 299 {return d, local_failure(.Wrong_Shape), true}
 	if !name_is(&d, 0, root) {return d, local_failure(.Wrong_Shape), true}
 	return d, {}, false
+}
+
+// parse_error decodes a standalone error body (any HTTP status), mirroring
+// soko-s3-core parse_error_xml. A valid <Error> root with a Code yields
+// .Service_Error; anything else is a .Local_Failure and never .Success.
+parse_error :: proc(status: u16, body: string, allocator := context.allocator) -> Outcome {
+	d, f := parse_document(transmute([]u8)body, allocator)
+	defer document_destroy(&d)
+	if f != .None {return local_failure(f)}
+	if d.verdict != .Service_Error {return local_failure(.Wrong_Shape)}
+	e, ef := build_error(&d, status, allocator)
+	if ef != .None {return local_failure(ef)}
+	return Outcome{kind = .Service_Error, error = e}
 }
 
 @(private)

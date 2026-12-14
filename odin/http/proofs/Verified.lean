@@ -120,9 +120,74 @@ theorem parse_none (M b : Nat) (hb : 0 < b) (ds : List Nat) (hds : ∀ d ∈ ds,
       rw [← e]
       exact this
 
-/-- Odin `consume`: `committed + n <= limit`, tested as `n <= limit - committed`. -/
+/-- Odin `parse_u64`: nonempty digits only (an empty string is rejected). -/
+def parseU64 (M b : Nat) (ds : List Nat) : Option Nat :=
+  match ds with
+  | [] => none
+  | _ :: _ => parseAux M b 0 ds
+
+theorem parseU64_nil (M b : Nat) : parseU64 M b [] = none := rfl
+
+theorem parseU64_some (M b : Nat) (hb : 0 < b) (ds : List Nat) (hds : ∀ d ∈ ds, d ≤ M) (v : Nat)
+    (h : parseU64 M b ds = some v) : ds ≠ [] ∧ v = exact b 0 ds ∧ v ≤ M := by
+  cases ds with
+  | nil => simp [parseU64] at h
+  | cons d ds' =>
+    have h' : parseAux M b 0 (d :: ds') = some v := h
+    have := parse_some M b hb (d :: ds') hds 0 v (Nat.zero_le _) h'
+    exact ⟨by simp, this⟩
+
+theorem parseU64_none (M b : Nat) (hb : 0 < b) (ds : List Nat) (hds : ∀ d ∈ ds, d ≤ M)
+    (h : parseU64 M b ds = none) : ds = [] ∨ M < exact b 0 ds := by
+  cases ds with
+  | nil => exact Or.inl rfl
+  | cons d ds' =>
+    have h' : parseAux M b 0 (d :: ds') = none := h
+    exact Or.inr (parse_none M b hb (d :: ds') hds 0 (Nat.zero_le _) h')
+
+/-- The u64 maximum used by `numeric.odin`. -/
+def U64_MAX : Nat := 2 ^ 64 - 1
+
+theorem u64_max_val : U64_MAX = 18446744073709551615 := rfl
+
+theorem small_digit_le (d b : Nat) (h : d < b) (hb : b ≤ U64_MAX) : d ≤ U64_MAX :=
+  Nat.le_trans (Nat.le_of_lt h) hb
+
+/-- `parse_u64(s, 10)`: nonempty, exact value or overflow rejection at 2^64 - 1. -/
+theorem parse_dec_u64 (ds : List Nat) (hds : ∀ d ∈ ds, d < 10) (v : Nat)
+    (h : parseU64 U64_MAX 10 ds = some v) : ds ≠ [] ∧ v = exact 10 0 ds ∧ v ≤ U64_MAX :=
+  parseU64_some U64_MAX 10 (by decide) ds (fun d hd => small_digit_le d 10 (hds d hd) (by decide)) v h
+
+/-- `parse_u64(s, 16)`. -/
+theorem parse_hex_u64 (ds : List Nat) (hds : ∀ d ∈ ds, d < 16) (v : Nat)
+    (h : parseU64 U64_MAX 16 ds = some v) : ds ≠ [] ∧ v = exact 16 0 ds ∧ v ≤ U64_MAX :=
+  parseU64_some U64_MAX 16 (by decide) ds (fun d hd => small_digit_le d 16 (hds d hd) (by decide)) v h
+
+/-- Odin `consume`: `committed + n <= limit`, tested as `n <= limit - committed`
+with the explicit `committed <= limit` guard that `numeric.odin` has, so natural
+subtraction cannot hide an already exceeded cap. -/
 def consume (limit committed n : Nat) : Option Nat :=
-  if n ≤ limit - committed then some (committed + n) else none
+  if committed ≤ limit ∧ n ≤ limit - committed then some (committed + n) else none
+
+/-- Unconditional: an accepted consumption never exceeds the cap, even when the
+starting `committed` was already past it (then nothing is accepted). -/
+theorem consume_some_total (limit c n r : Nat)
+    (h : consume limit c n = some r) : r = c + n ∧ r ≤ limit := by
+  unfold consume at h
+  split at h
+  · rename_i hle
+    have : c + n = r := Option.some.inj h
+    exact ⟨this.symm, by omega⟩
+  · exact absurd h (by simp)
+
+theorem consume_over_cap_rejected (limit c n : Nat) (hc : limit < c) :
+    consume limit c n = none := by
+  unfold consume
+  split
+  · rename_i h
+    exfalso
+    omega
+  · rfl
 
 theorem consume_some (limit c n r : Nat) (hc : c ≤ limit)
     (h : consume limit c n = some r) : r = c + n ∧ r ≤ limit := by

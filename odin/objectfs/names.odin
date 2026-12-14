@@ -63,20 +63,30 @@ is_digit :: proc(c: u8) -> bool {
 	return c >= '0' && c <= '9'
 }
 
-// Four dot separated, non-empty, all-digit groups.
+// Exactly Rust's `Ipv4Addr::from_str`: four dot separated decimal octets, each 0..=255, one to
+// three digits, no leading zeros (`01` is rejected, `0` is accepted).
 looks_like_ipv4 :: proc(s: string) -> bool {
 	groups := 0
 	run := 0
+	value := 0
 	for i in 0 ..< len(s) {
 		c := s[i]
 		if is_digit(c) {
+			if run == 1 && value == 0 {
+				return false // leading zero
+			}
 			run += 1
+			value = value * 10 + int(c - '0')
+			if run > 3 || value > 255 {
+				return false
+			}
 		} else if c == '.' {
 			if run == 0 {
 				return false
 			}
 			groups += 1
 			run = 0
+			value = 0
 		} else {
 			return false
 		}
@@ -309,8 +319,10 @@ page_bounds :: proc(keys: []string, cursor: string, limit: int) -> (lo: int, hi:
 	return lo, len(keys), false
 }
 
-// Sorts by unsigned byte order and removes duplicates in place; returns the unique prefix.
-sort_unique_keys :: proc(keys: ^[dynamic]string) {
+// Sorts by unsigned byte order and removes duplicates in place, shrinking `keys` to the unique
+// prefix. With `free_dups` the dropped duplicates are heap strings owned by `allocator` and are
+// released here, so the caller frees exactly the entries that remain.
+sort_unique_keys :: proc(keys: ^[dynamic]string, free_dups := false, allocator := context.allocator) {
 	arr := keys^
 	n := len(arr)
 	if n < 2 {
@@ -322,6 +334,8 @@ sort_unique_keys :: proc(keys: ^[dynamic]string) {
 		if arr[i] != arr[w - 1] {
 			arr[w] = arr[i]
 			w += 1
+		} else if free_dups {
+			delete(arr[i], allocator)
 		}
 	}
 	resize(keys, w)
@@ -450,8 +464,11 @@ epoch_nanos :: proc(sec: i64, nsec: i64) -> u128 {
 	return u128(sec) * 1_000_000_000 + u128(ns)
 }
 
+// Longest `inode:size:mtime_ns`: 20 + 1 + 20 + 1 + 39 decimal digits.
+STAT_SOURCE_MAX :: 81
+
 @(private)
-write_u128 :: proc(b: ^strings.Builder, v: u128) {
+put_u128 :: proc(out: []u8, at: int, v: u128) -> int {
 	buf: [40]u8
 	i := len(buf)
 	x := v
@@ -464,16 +481,23 @@ write_u128 :: proc(b: ^strings.Builder, v: u128) {
 		buf[i] = u8('0') + u8(x % 10)
 		x /= 10
 	}
-	strings.write_bytes(b, buf[i:])
+	return at + copy(out[at:], buf[i:])
 }
 
-// The text hashed for large-object ETags: decimal `inode:size:mtime_ns`.
+// Formats the text hashed for large-object ETags, decimal `inode:size:mtime_ns`, into `out`
+// (at least STAT_SOURCE_MAX bytes) without allocating. Returns the length written.
+stat_etag_source_into :: proc(out: []u8, ino: u64, size: u64, mtime_sec: i64, mtime_nsec: i64) -> int {
+	n := put_u128(out, 0, u128(ino))
+	out[n] = ':'
+	n = put_u128(out, n + 1, u128(size))
+	out[n] = ':'
+	return put_u128(out, n + 1, epoch_nanos(mtime_sec, mtime_nsec))
+}
+
+// The same text in memory owned by the caller.
 stat_etag_source :: proc(ino: u64, size: u64, mtime_sec: i64, mtime_nsec: i64, allocator: runtime.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	write_u128(&b, u128(ino))
-	strings.write_byte(&b, ':')
-	write_u128(&b, u128(size))
-	strings.write_byte(&b, ':')
-	write_u128(&b, epoch_nanos(mtime_sec, mtime_nsec))
-	return strings.to_string(b)
+	buf: [STAT_SOURCE_MAX]u8
+	n := stat_etag_source_into(buf[:], ino, size, mtime_sec, mtime_nsec)
+	s, _ := strings.clone(string(buf[:n]), allocator)
+	return s
 }

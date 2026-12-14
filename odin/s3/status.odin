@@ -40,6 +40,10 @@ map_status :: proc "contextless" (op: Operation, status: int, code: string) -> E
 // fallback_code is the Rust fallback code when no error document is usable.
 fallback_code :: proc "contextless" (op: Operation, status: int) -> string {
 	switch {
+	case status == 304:
+		return "NotModified"
+	case status == 403:
+		return "AccessDenied"
 	case status == 404:
 		return is_bucket_level(op) ? "NoSuchBucket" : "NoSuchKey"
 	case status == 412:

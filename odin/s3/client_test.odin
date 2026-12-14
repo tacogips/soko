@@ -4,6 +4,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "../http"
 import "../s3xml"
 import "../sigv4"
@@ -26,10 +27,13 @@ Captured :: struct {
 	uri:    string,
 	fields: []http.Field,
 	body:   []u8,
+	limits: http.Limits,
 }
 
 Script :: struct {
 	steps:    []Step,
+	on_call:  proc(s: ^Script, n: int), // runs after capture, before the reply
+	dir:      string, // scratch directory for on_call
 	next:     int,
 	captured: [dynamic]Captured,
 	sleeps:   [dynamic]u64,
@@ -57,7 +61,7 @@ script_sleep :: proc(user: rawptr, ms: u64) {
 script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
 	s := (^Script)(user)
 	ta := context.temp_allocator
-	cap := Captured{method = req.method, uri = strings.clone(req.uri, ta)}
+	cap := Captured{method = req.method, uri = strings.clone(req.uri, ta), limits = req.limits}
 	cap.fields = make([]http.Field, len(req.headers), ta)
 	for f, i in req.headers { cap.fields[i] = http.Field{strings.clone(f.name, ta), strings.clone(f.value, ta)} }
 	if b, ok := req.source.([]u8); ok {
@@ -66,6 +70,7 @@ script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
 	}
 	if len(s.captured) == 0 {s.captured = make([dynamic]Captured, 0, 8, ta)}
 	append(&s.captured, cap)
+	if s.on_call != nil { s.on_call(s, s.next) }
 
 	step := s.steps[min(s.next, len(s.steps) - 1)]
 	s.next += 1
@@ -199,7 +204,7 @@ test_head_bucket_signed :: proc(t: ^testing.T) {
 @(test)
 test_capability_denied_sends_nothing :: proc(t: ^testing.T) {
 	cfg := test_config()
-	cfg.capabilities = {.Read}
+	cfg.capabilities = Capabilities{.Read}
 	s := Script{steps = []Step{ok_step(200)}}
 	c := new_client(t, &s, cfg)
 	defer client_destroy(&c)
@@ -677,4 +682,509 @@ test_upload_file_snapshot :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, Error.File_Io)
 	testing.expect_value(t, len(s2.captured), 0)
 	testing.expect_value(t, dir_count(dir), 1)
+}
+
+// ================================================================ round 2
+
+// ---------------------------------------------------------------- config
+
+@(test)
+test_capability_defaults :: proc(t: ^testing.T) {
+	// An absent set selects everything; default_config says so explicitly.
+	dc, dc_set := default_config().capabilities.?
+	testing.expect(t, dc_set && dc == ALL_CAPABILITIES)
+	c: Client
+	cfg := test_config()
+	cfg.capabilities = nil
+	testing.expect_value(t, client_init(&c, cfg), Error.None)
+	testing.expect_value(t, c.caps, ALL_CAPABILITIES)
+	client_destroy(&c)
+
+	// An explicit empty set is deny-all and is never promoted.
+	cfg.capabilities = Capabilities{}
+	s := Script{steps = []Step{ok_step(200)}}
+	c = new_client(t, &s, cfg)
+	defer client_destroy(&c)
+	testing.expect_value(t, c.caps, Capabilities{})
+	f: Failure
+	defer failure_destroy(&f)
+	testing.expect_value(t, head_bucket(&c, "example-bucket", &f), Error.Policy_Denied)
+	_, he := head_object(&c, "example-bucket", "k", nil, &f)
+	testing.expect_value(t, he, Error.Policy_Denied)
+	_, ge := get_object_bytes(&c, "example-bucket", "k", {}, &f)
+	testing.expect_value(t, ge, Error.Policy_Denied)
+	_, pe := put_object_bytes(&c, "example-bucket", "k", []u8{1}, "", &f)
+	testing.expect_value(t, pe, Error.Policy_Denied)
+	testing.expect_value(t, delete_object(&c, "example-bucket", "k", &f), Error.Policy_Denied)
+	_, le := list_all(&c, "example-bucket", {}, &f)
+	testing.expect_value(t, le, Error.Policy_Denied)
+	_, de := download_file(&c, "example-bucket", "k", ".raven/s3/test-files/denied", {}, &f)
+	testing.expect_value(t, de, Error.Policy_Denied)
+	testing.expect_value(t, len(s.captured), 0)
+}
+
+@(test)
+test_config_validation :: proc(t: ^testing.T) {
+	c: Client
+	cfg := test_config()
+	cfg.ca_cert_pem = "-----BEGIN CERTIFICATE-----"
+	testing.expect_value(t, client_init(&c, cfg), Error.Unsupported)
+	cfg = test_config()
+	cfg.ca_cert_path = "/etc/ca.pem"
+	testing.expect_value(t, client_init(&c, cfg), Error.Unsupported)
+	cfg = test_config()
+	cfg.connect_timeout = -1
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
+	cfg = test_config()
+	cfg.request_timeout = -1
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
+	cfg = test_config()
+	cfg.idle_timeout = -1
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
+	cfg = test_config()
+	cfg.max_pages = -1
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
+	cfg = test_config()
+	cfg.max_entries = -1
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
+	// Mapped IPv6 endpoints fail at init, like on every request in ../http.
+	cfg = test_config()
+	cfg.endpoint = "https://[::ffff:127.0.0.1]"
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Endpoint)
+}
+
+@(test)
+test_timeouts_reach_http :: proc(t: ^testing.T) {
+	s := Script{steps = []Step{ok_step(200)}}
+	c := new_client(t, &s, test_config())
+	testing.expect_value(t, head_bucket(&c, "example-bucket"), Error.None)
+	defer_def := http.default_limits()
+	testing.expect_value(t, s.captured[0].limits.connect, defer_def.connect)
+	testing.expect_value(t, s.captured[0].limits.request, defer_def.request)
+	client_destroy(&c)
+
+	cfg := test_config()
+	cfg.connect_timeout = 3 * time.Second
+	cfg.request_timeout = 7 * time.Second
+	cfg.idle_timeout = 5 * time.Second
+	s2 := Script{steps = []Step{ok_step(200)}}
+	c2 := new_client(t, &s2, cfg)
+	defer client_destroy(&c2)
+	testing.expect_value(t, head_bucket(&c2, "example-bucket"), Error.None)
+	testing.expect_value(t, s2.captured[0].limits.connect, 3 * time.Second)
+	testing.expect_value(t, s2.captured[0].limits.request, 7 * time.Second)
+	testing.expect_value(t, s2.captured[0].limits.idle, 5 * time.Second)
+
+	cfg.idle_timeout = 0
+	s3 := Script{steps = []Step{ok_step(200)}}
+	c3 := new_client(t, &s3, cfg)
+	defer client_destroy(&c3)
+	testing.expect_value(t, head_bucket(&c3, "example-bucket"), Error.None)
+	testing.expect_value(t, s3.captured[0].limits.idle, cfg.request_timeout)
+}
+
+// ---------------------------------------------------------------- PUT
+
+@(test)
+test_put_conditions_and_content_type :: proc(t: ^testing.T) {
+	s := Script{steps = []Step{ok_step(200, []http.Field{{"ETag", "\"x\""}})}}
+	c := new_client(t, &s, test_config())
+	defer client_destroy(&c)
+	p, e := put_object_bytes(&c, "example-bucket", "k", []u8{1, 2}, " \ttext/plain; charset=utf-8 \t", nil, Put_Conditions{if_none_match = "*"})
+	testing.expect_value(t, e, Error.None)
+	put_result_destroy(&p, c.allocator)
+	h := s.captured[0].fields
+	testing.expect_value(t, field_of(h, "content-type"), "text/plain; charset=utf-8")
+	testing.expect_value(t, field_of(h, "if-none-match"), "*")
+	testing.expect_value(t, fields_count(h, "if-match"), 0)
+	// Conditions and content type are part of the signature.
+	auth := field_of(h, "authorization")
+	testing.expect(t, strings.contains(auth, "content-type") && strings.contains(auth, "if-none-match"))
+
+	p, e = put_object_bytes(&c, "example-bucket", "k", []u8{1}, "   ", nil, Put_Conditions{if_match = "\"abc\""})
+	testing.expect_value(t, e, Error.None)
+	put_result_destroy(&p, c.allocator)
+	h = s.captured[1].fields
+	testing.expect_value(t, field_of(h, "content-type"), DEFAULT_OCTET_STREAM)
+	testing.expect_value(t, field_of(h, "if-match"), "\"abc\"")
+	testing.expect_value(t, fields_count(h, "if-none-match"), 0)
+}
+
+@(test)
+test_put_validation_precedes_io :: proc(t: ^testing.T) {
+	bad_types := []string{"text/plain\r\nx-evil: 1", "a\nb", "a\rb", "a\x00b", "a\x7fb", "a\x01b"}
+	for auth in ([]Auth_Mode{.Signed, .Anonymous}) {
+		cfg := test_config()
+		cfg.auth = auth
+		if auth == .Anonymous { cfg.credentials = {} }
+		s := Script{steps = []Step{ok_step(200)}}
+		c := new_client(t, &s, cfg)
+		for ct in bad_types {
+			f: Failure
+			_, e := put_object_bytes(&c, "example-bucket", "k", []u8{1}, ct, &f)
+			testing.expect_value(t, e, Error.Invalid_Header)
+			testing.expect_value(t, f.err, Error.Invalid_Header)
+			failure_destroy(&f)
+			// A missing source must not be touched: the header error wins, not File_Io.
+			_, e = put_object_file(&c, "example-bucket", "k", "/definitely/not/there", ct)
+			testing.expect_value(t, e, Error.Invalid_Header)
+		}
+		_, e := put_object_bytes(&c, "example-bucket", "k", []u8{1}, "", nil, Put_Conditions{if_match = "not-an-etag"})
+		testing.expect_value(t, e, Error.Invalid_Header)
+		_, e = put_object_bytes(&c, "example-bucket", "k", []u8{1}, "", nil, Put_Conditions{if_none_match = "*\r\nx: y"})
+		testing.expect_value(t, e, Error.Invalid_Header)
+		_, e = put_object_file(&c, "example-bucket", "k", "/definitely/not/there", "", nil, Put_Conditions{if_none_match = "\"a\"\n"})
+		testing.expect_value(t, e, Error.Invalid_Header)
+		testing.expect_value(t, len(s.captured), 0)
+		client_destroy(&c)
+	}
+}
+
+@(test)
+test_anonymous_sends_unsigned :: proc(t: ^testing.T) {
+	cfg := test_config()
+	cfg.auth = .Anonymous
+	cfg.credentials = {}
+	s := Script{steps = []Step{ok_step(200, []http.Field{{"ETag", "\"x\""}})}}
+	c := new_client(t, &s, cfg)
+	defer client_destroy(&c)
+	p, e := put_object_bytes(&c, "example-bucket", "k", []u8{1}, "text/plain", nil, Put_Conditions{if_none_match = "*"})
+	testing.expect_value(t, e, Error.None)
+	put_result_destroy(&p, c.allocator)
+	h := s.captured[0].fields
+	testing.expect_value(t, fields_count(h, "authorization"), 0)
+	testing.expect_value(t, fields_count(h, "x-amz-date"), 0)
+	testing.expect_value(t, fields_count(h, "x-amz-security-token"), 0)
+	testing.expect_value(t, field_of(h, "if-none-match"), "*")
+}
+
+// ---------------------------------------------------------------- status
+
+@(test)
+test_head_status_codes :: proc(t: ^testing.T) {
+	{
+		s := Script{steps = []Step{ok_step(403)}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		_, e := head_object(&c, "example-bucket", "k", nil, &f)
+		testing.expect_value(t, e, Error.Access_Denied)
+		testing.expect_value(t, f.code, "AccessDenied")
+		testing.expect_value(t, f.status, 403)
+		testing.expect_value(t, f.attempts, 1)
+		testing.expect_value(t, f.retries, 0)
+	}
+	{
+		s := Script{steps = []Step{ok_step(304)}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		_, e := head_object(&c, "example-bucket", "k", "\"v\"", &f)
+		testing.expect_value(t, e, Error.Not_Modified)
+		testing.expect_value(t, f.code, "NotModified")
+	}
+}
+
+@(test)
+test_failure_bookkeeping :: proc(t: ^testing.T) {
+	// Exhausted retries record every attempt.
+	{
+		cfg := test_config()
+		cfg.retries = 2
+		s := Script{steps = []Step{ok_step(503)}}
+		c := new_client(t, &s, cfg)
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		testing.expect_value(t, head_bucket(&c, "example-bucket", &f), Error.Unavailable)
+		testing.expect_value(t, f.attempts, 3)
+		testing.expect_value(t, f.retries, 2)
+	}
+	// A non-retryable trust failure is never retried and reports one attempt.
+	{
+		s := Script{steps = []Step{Step{fail = .Tls_Validation}}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		testing.expect_value(t, head_bucket(&c, "example-bucket", &f), Error.Tls_Validation)
+		testing.expect_value(t, f.attempts, 1)
+		testing.expect_value(t, f.retries, 0)
+	}
+	// A retried transport failure followed by a final status keeps the retry count.
+	{
+		s := Script{steps = []Step{Step{fail = .Truncated}, ok_step(403)}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		testing.expect_value(t, head_bucket(&c, "example-bucket", &f), Error.Access_Denied)
+		testing.expect_value(t, f.attempts, 2)
+		testing.expect_value(t, f.retries, 1)
+	}
+	// A failure after a successful retry still reports the attempts used.
+	{
+		s := Script{steps = []Step{ok_step(503), ok_step(204)}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		_, e := head_object(&c, "example-bucket", "k", nil, &f)
+		testing.expect_value(t, e, Error.Invalid_Response)
+		testing.expect_value(t, f.attempts, 2)
+		testing.expect_value(t, f.retries, 1)
+	}
+}
+
+@(test)
+test_list_error_keeps_request_id :: proc(t: ^testing.T) {
+	body := "<Error><Code>InternalError</Code><Message>m</Message><RequestId>XMLID</RequestId></Error>"
+	{
+		s := Script{steps = []Step{ok_step(200, []http.Field{{"x-amz-request-id", "HDRID"}}, body)}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		_, e := list_page(&c, "example-bucket", Page_Query{}, 0, &f)
+		testing.expect_value(t, e, Error.Unavailable)
+		testing.expect_value(t, f.request_id, "HDRID")
+		testing.expect_value(t, f.code, "InternalError")
+	}
+	{
+		s := Script{steps = []Step{ok_step(200, nil, body)}}
+		c := new_client(t, &s, test_config())
+		defer client_destroy(&c)
+		f: Failure
+		defer failure_destroy(&f)
+		_, e := list_page(&c, "example-bucket", Page_Query{}, 0, &f)
+		testing.expect_value(t, e, Error.Unavailable)
+		testing.expect_value(t, f.request_id, "XMLID")
+	}
+}
+
+// ---------------------------------------------------------------- local validation
+
+@(test)
+test_get_pinned_total_resolves_locally :: proc(t: ^testing.T) {
+	s := Script{steps = []Step{ok_step(200)}}
+	c := new_client(t, &s, test_config())
+	defer client_destroy(&c)
+	_, e := get_object_bytes(&c, "example-bucket", "k", Get_Options{range = Range_Spec{kind = .Open, first = 10}, pin_total = u64(5)})
+	testing.expect_value(t, e, Error.Invalid_Range)
+	_, e = get_object_bytes(&c, "example-bucket", "k", Get_Options{range = Range_Spec{kind = .Closed, first = 0, last = 0}, pin_total = u64(0)})
+	testing.expect(t, e != .None)
+	testing.expect_value(t, len(s.captured), 0)
+}
+
+@(test)
+test_download_validates_before_head :: proc(t: ^testing.T) {
+	dir := fresh_dir("download-validate")
+	out := strings.concatenate({dir, "/out.bin"}, context.temp_allocator)
+	s := Script{steps = []Step{ok_step(200, []http.Field{{"Content-Length", "5"}, {"ETag", "\"v1\""}})}}
+	c := new_client(t, &s, test_config())
+	defer client_destroy(&c)
+	f: Failure
+	defer failure_destroy(&f)
+	_, e := download_file(&c, "example-bucket", "k", "", {}, &f)
+	testing.expect_value(t, e, Error.Invalid_Input)
+	_, e = download_file(&c, "example-bucket", "k", strings.concatenate({dir, "/"}, context.temp_allocator), {}, &f)
+	testing.expect_value(t, e, Error.Invalid_Input)
+	_, e = download_file(&c, "example-bucket", "k", out, Download_Options{range = Range_Spec{kind = .Closed, first = 5, last = 2}}, &f)
+	testing.expect(t, e != .None)
+	_, e = download_file(&c, "example-bucket", "k", out, Download_Options{range = Range_Spec{kind = .Suffix, count = 0}}, &f)
+	testing.expect(t, e != .None)
+	_, e = download_file(&c, "example-bucket", "k", out, Download_Options{if_none_match = "bad"}, &f)
+	testing.expect_value(t, e, Error.Invalid_Header)
+	testing.expect_value(t, len(s.captured), 0) // no signed HEAD was sent
+	testing.expect_value(t, dir_count(dir), 0) // and no stage was created
+}
+
+// ---------------------------------------------------------------- files
+
+@(test)
+test_stage_lifecycle_and_promote_failure :: proc(t: ^testing.T) {
+	dir := fresh_dir("stage")
+	dest := strings.concatenate({dir, "/out.bin"}, context.temp_allocator)
+
+	st, e := stage_create(dest, context.allocator)
+	testing.expect_value(t, e, Error.None)
+	testing.expect_value(t, dir_count(dir), 1)
+	testing.expect_value(t, stage_discard(&st), Error.None)
+	testing.expect_value(t, stage_discard(&st), Error.None) // idempotent
+	testing.expect_value(t, dir_count(dir), 0)
+
+	st, e = stage_create(dest, context.allocator)
+	testing.expect_value(t, e, Error.None)
+	msg := "hi"
+	testing.expect_value(t, sys_write(st.fd, raw_data(msg), uint(len(msg))), 2)
+	testing.expect_value(t, stage_promote(&st), Error.None)
+	testing.expect_value(t, dir_count(dir), 1)
+	data, _ := os.read_entire_file(dest, context.temp_allocator)
+	testing.expect_value(t, string(data), "hi")
+
+	// Rename over a non-empty directory fails; the stage stays owned and is
+	// removed by discard, and the directory is untouched.
+	dd := strings.concatenate({dir, "/d"}, context.temp_allocator)
+	os.make_directory_all(strings.concatenate({dd, "/inner"}, context.temp_allocator))
+	st, e = stage_create(dd, context.allocator)
+	testing.expect_value(t, e, Error.None)
+	testing.expect_value(t, stage_promote(&st), Error.File_Io)
+	testing.expect(t, st.armed)
+	testing.expect_value(t, stage_discard(&st), Error.None)
+	testing.expect_value(t, dir_count(dir), 2) // out.bin and d
+
+	// A stage that vanished makes unlink fail: Cleanup_Failed, no double close.
+	st, e = stage_create(dest, context.allocator)
+	testing.expect_value(t, e, Error.None)
+	os.remove(string(st.path_c))
+	testing.expect_value(t, stage_discard(&st), Error.Cleanup_Failed)
+	testing.expect_value(t, dir_count(dir), 2)
+}
+
+@(test)
+test_empty_file_round_trip :: proc(t: ^testing.T) {
+	dir := fresh_dir("empty")
+	src := strings.concatenate({dir, "/empty.bin"}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(src, []u8{}) == nil)
+	cfg := test_config()
+	cfg.scratch_dir = dir
+	s := Script{steps = []Step{ok_step(200, []http.Field{{"ETag", "\"e\""}})}}
+	c := new_client(t, &s, cfg)
+	defer client_destroy(&c)
+	p, e := put_object_file(&c, "example-bucket", "k", src)
+	testing.expect_value(t, e, Error.None)
+	defer put_result_destroy(&p, c.allocator)
+	testing.expect_value(t, p.size, u64(0))
+	testing.expect_value(t, string(p.sha256[:]), EMPTY_SHA256_HEX)
+	testing.expect_value(t, dir_count(dir), 1)
+
+	// Empty download publishes a zero-byte file.
+	out := strings.concatenate({dir, "/got.bin"}, context.temp_allocator)
+	s2 := Script{steps = []Step{
+		ok_step(200, []http.Field{{"Content-Length", "0"}, {"ETag", "\"e\""}}),
+		ok_step(200, []http.Field{{"Content-Length", "0"}, {"ETag", "\"e\""}}),
+	}}
+	c2 := new_client(t, &s2, cfg)
+	defer client_destroy(&c2)
+	r, e2 := download_file(&c2, "example-bucket", "k", out)
+	testing.expect_value(t, e2, Error.None)
+	testing.expect_value(t, r.downloaded, u64(0))
+	download_result_destroy(&r, c2.allocator)
+	data, rerr := os.read_entire_file(out, context.temp_allocator)
+	testing.expect(t, rerr == nil && len(data) == 0)
+	testing.expect_value(t, dir_count(dir), 2)
+}
+
+@(private = "file")
+remove_stages :: proc(s: ^Script, n: int) {
+	if n != 1 { return } // the first GET attempt, after the HEAD
+	infos, err := os.read_directory_by_path(s.dir, -1, context.temp_allocator)
+	if err != nil { return }
+	for info in infos {
+		if strings.has_prefix(info.name, STAGE_PREFIX) {
+			os.remove(strings.concatenate({s.dir, "/", info.name}, context.temp_allocator))
+		}
+	}
+}
+
+@(test)
+test_retry_cleanup_failure_keeps_cause :: proc(t: ^testing.T) {
+	dir := fresh_dir("cleanup-cause")
+	dest := strings.concatenate({dir, "/out.bin"}, context.temp_allocator)
+	head := []http.Field{{"Content-Length", "2"}, {"ETag", "\"v1\""}}
+	// The first GET attempt fails with a retryable 503 and its stage vanishes,
+	// so discarding it before the retry fails.
+	s := Script{steps = []Step{ok_step(200, head), ok_step(503)}, on_call = remove_stages, dir = dir}
+	c := new_client(t, &s, test_config())
+	defer client_destroy(&c)
+	f: Failure
+	defer failure_destroy(&f)
+	_, e := download_file(&c, "example-bucket", "k", dest, {}, &f)
+	testing.expect_value(t, e, Error.Unavailable) // the original cause survives
+	testing.expect_value(t, f.err, Error.Unavailable)
+	testing.expect_value(t, f.status, 503)
+	testing.expect(t, f.cleanup_failed)
+	testing.expect_value(t, f.attempts, 1)
+	testing.expect_value(t, f.retries, 1)
+	testing.expect_value(t, dir_count(dir), 0)
+}
+
+// ---------------------------------------------------------------- allocation faults
+
+// Fault fails exactly one allocation (the fail_at-th) and forwards the rest.
+Fault :: struct {
+	count:   int,
+	fail_at: int,
+	inner:   mem.Allocator,
+}
+
+@(private = "file")
+fault_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	f := (^Fault)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		f.count += 1
+		if f.count == f.fail_at { return nil, .Out_Of_Memory }
+	}
+	return f.inner.procedure(f.inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+fault_allocator :: proc(f: ^Fault) -> mem.Allocator {
+	return mem.Allocator{procedure = fault_proc, data = f}
+}
+
+@(test)
+test_stage_create_allocation_faults :: proc(t: ^testing.T) {
+	dir := fresh_dir("stage-faults")
+	dest := strings.concatenate({dir, "/sub/out.bin"}, context.temp_allocator)
+	for k in 1 ..= 24 {
+		f := Fault{fail_at = k, inner = context.allocator}
+		st, e := stage_create(dest, fault_allocator(&f))
+		if e == .None { testing.expect_value(t, stage_discard(&st), Error.None) }
+		// No stage file may survive a failed or discarded creation.
+		left := dir_count(strings.concatenate({dir, "/sub"}, context.temp_allocator))
+		testing.expectf(t, left <= 0, "fail_at=%d left %d entries", k, left) // -1: parent never created
+	}
+}
+
+@(test)
+test_client_allocation_faults :: proc(t: ^testing.T) {
+	for k in 1 ..= 16 {
+		f := Fault{fail_at = k, inner = context.allocator}
+		c: Client
+		if client_init(&c, test_config(), {}, fault_allocator(&f)) == .None { client_destroy(&c) }
+	}
+	// Fixed operations under a failing allocator end in an error or a complete
+	// result; the test allocator's leak report covers every path.
+	for k in 1 ..= 80 {
+		s := Script{steps = []Step{
+			ok_step(200, nil, page_xml("a", "tok", true, 1)),
+			ok_step(200, nil, page_xml("b", "", false, 2)),
+		}}
+		f := Fault{fail_at = k, inner = context.allocator}
+		c: Client
+		hooks := Hooks{user = &s, clock = script_clock, sleep = script_sleep, transport = script_transport}
+		if client_init(&c, test_config(), hooks, fault_allocator(&f)) != .None { continue }
+		l, e := list_all(&c, "example-bucket")
+		if e == .None {
+			testing.expect_value(t, len(l.objects), 2)
+			listing_destroy(&l, c.allocator)
+		} else {
+			testing.expect(t, l.objects == nil && l.prefixes == nil)
+		}
+		client_destroy(&c)
+	}
 }

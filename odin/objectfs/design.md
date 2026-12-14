@@ -18,7 +18,7 @@ Build a synchronous local package for macOS with Odin dev-2026-12, Odin core and
 
 One store owns a root. One scope selects one validated bucket. The only managed layout is `<root>/<bucket>/<key segments>`, with raw file contents and no sidecars. For example, a seeded `bukko-library/documents/aa/source.pdf` remains readable in place. A configured prefix is already part of the key. Never prepend it again, decode escapes, trim names or normalize away unsafe segments.
 
-* Bucket names contain 3–63 ASCII bytes from lowercase letters, digits, dots and hyphens. Both ends are alphanumeric. Reject IPv4 literals and adjacent pairs `..`, `-.`, `.-`.
+* Bucket names contain 3–63 ASCII bytes from lowercase letters, digits, dots and hyphens. Both ends are alphanumeric. Reject IPv4 literals (exactly Rust `Ipv4Addr::from_str`: four decimal octets 0..=255 without leading zeros, so `999.999.999.999` is accepted and `1.2.3.4` rejected) and adjacent pairs `..`, `-.`, `.-`.
 * Keys contain 1–1024 UTF-8 bytes of XML 1.0 characters. Split only on slash. Reject empty components, dot, dot-dot, backslash and NUL. Reserve components starting with `.soko-tmp-` for staging, including filesystem aliases. This tightens Rust direct access to match its listing exclusions.
 * On case- or normalization-insensitive volumes, reject alternate spellings of existing entries by checking directory entry bytes under the parent. Serialize conflicting creates within the store so aliases cannot overwrite another ID. Fail closed if exact spelling cannot be established. Never silently truncate to filesystem limits.
 

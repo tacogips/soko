@@ -62,8 +62,6 @@ test_merge_sort_large_reverse :: proc(t: ^testing.T) {
 	n := 1000
 	input := make([]Item, n, context.allocator)
 	defer delete(input)
-	names := make([]string, n, context.allocator)
-	defer delete(names)
 	// Two-letter names in descending order (the 676 distinct values repeat).
 	for i in 0 ..< n {
 		k := n - 1 - i

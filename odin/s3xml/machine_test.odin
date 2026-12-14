@@ -9,8 +9,8 @@ import "core:testing"
 // after each step, and the Quint `safe` invariant is re-evaluated.
 //
 // Scope: this covers the abstract phase machine only. It says nothing about
-// lexical correctness or memory safety. ITF traces from `quint run` are not
-// replayed here (see implementation.md).
+// lexical correctness or memory safety. ITF trace replay is in
+// itf_replay_test.odin.
 
 @(private = "file")
 REF_MAX_DEPTH :: 2
@@ -96,9 +96,9 @@ safe :: proc(r: ^Ref) -> bool {
 	case .Prolog:
 		return r.sp == 0 && r.nodes == 0 && r.rk == -1
 	case .Open:
-		return r.sp > 0
+		return r.sp > 0 && r.rk >= 0
 	case .Root_Closed, .Accepted:
-		return r.sp == 0 && r.rk >= 0
+		return r.sp == 0 && r.rk >= 0 && r.nodes >= 1
 	case .Failed:
 	}
 	return true
@@ -118,6 +118,10 @@ machine_matches_reference_model_exhaustively :: proc(t: ^testing.T) {
 				phase = .Prolog,
 				first = true,
 				rk    = -1,
+			}
+			if m.phase != r.phase || m.depth != r.sp || m.nodes != r.nodes || !safe(&r) {
+				testing.expect(t, false, "divergence immediately after init")
+				return
 			}
 			names: [REF_MAX_DEPTH + 1]int // driver-side name stack for End matching
 			sp := 0

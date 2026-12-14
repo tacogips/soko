@@ -4,6 +4,7 @@ package objectfs
 // proofs/ObjectFs.lean; Lean proves the arithmetic, these tests pin the Odin code to it.
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
@@ -263,4 +264,54 @@ test_stat_etag_source_and_epoch_math :: proc(t: ^testing.T) {
 	// Wide arithmetic: the largest representable second still yields an exact decimal.
 	s := stat_etag_source(1, 2, max(i64), 999_999_999, a)
 	testing.expect_value(t, s, "1:2:9223372036854775807999999999")
+	// The longest possible text fits the fixed buffer used by stat_etag.
+	buf: [STAT_SOURCE_MAX]u8
+	n := stat_etag_source_into(buf[:], max(u64), max(u64), max(i64), 999_999_999)
+	testing.expect(t, n <= STAT_SOURCE_MAX)
+}
+
+// Rust `Ipv4Addr::from_str` parity: only four decimal octets 0..=255 without leading zeros are
+// IPv4 literals and therefore rejected as bucket names; every other digit/dot name is valid.
+@(test)
+test_bucket_ipv4_matches_rust_parse :: proc(t: ^testing.T) {
+	literals := []string{"0.0.0.0", "1.2.3.4", "10.0.0.1", "192.168.0.1", "255.255.255.255", "100.200.250.9"}
+	for s in literals {
+		testing.expectf(t, looks_like_ipv4(s), "%q is an IPv4 literal", s)
+		testing.expectf(t, !validate_bucket(s), "%q must be rejected as a bucket", s)
+	}
+	not_literals := []string{
+		"999.999.999.999", "256.0.0.1", "1.2.3.256", "01.2.3.4", "1.02.3.4", "1.2.3.04", "00.0.0.0",
+		"1.2.3", "1.2.3.4.5", "1..2.3", "1.2.3.", ".1.2.3", "1.2.3.a", "1234.1.1.1", "1.2.3.0000",
+	}
+	for s in not_literals {
+		testing.expectf(t, !looks_like_ipv4(s), "%q is not an IPv4 literal", s)
+	}
+	// Valid bucket names under the Rust rules (not IPv4 literals).
+	for s in ([]string{"999.999.999.999", "256.0.0.1", "01.2.3.4", "1.2.3.256"}) {
+		testing.expectf(t, validate_bucket(s), "%q is a valid bucket name in Rust", s)
+	}
+}
+
+// Duplicates dropped by the sort are owned heap strings: with `free_dups` they are released, so
+// freeing the surviving entries releases everything (the tracking allocator reports no leak).
+@(test)
+test_sort_unique_keys_releases_dropped_duplicates :: proc(t: ^testing.T) {
+	tr: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tr, context.allocator)
+	defer mem.tracking_allocator_destroy(&tr)
+	al := mem.tracking_allocator(&tr)
+
+	keys := make([dynamic]string, al)
+	for k in ([]string{"b", "a", "b", "b", "c", "a"}) {
+		copy_key, _ := strings.clone(k, al)
+		append(&keys, copy_key)
+	}
+	sort_unique_keys(&keys, true, al)
+	testing.expect_value(t, len(keys), 3)
+	for k in keys {
+		delete(k, al)
+	}
+	delete(keys)
+	testing.expect_value(t, len(tr.allocation_map), 0)
+	testing.expect_value(t, len(tr.bad_free_array), 0)
 }

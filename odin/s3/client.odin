@@ -42,11 +42,16 @@ Client :: struct {
 	max_upload:  u64,
 	max_resp:    u64,
 	walk_limits: Walk_Limits,
+	connect_to:  time.Duration,
+	request_to:  time.Duration,
+	idle_to:     time.Duration,
 	hooks:       Hooks,
 }
 
+// default_config enables every capability explicitly and the default retry
+// budget. Callers narrow `capabilities`; an explicit empty set denies all.
 default_config :: proc() -> Config {
-	return Config{retries = DEFAULT_RETRIES}
+	return Config{retries = DEFAULT_RETRIES, capabilities = ALL_CAPABILITIES}
 }
 
 @(private = "file")
@@ -84,6 +89,10 @@ map_sigv4_error :: proc "contextless" (e: sigv4.Error) -> Error {
 // rejects supplied credentials rather than silently dropping them.
 client_init :: proc(c: ^Client, cfg: Config, hooks: Hooks = {}, allocator := context.allocator) -> Error {
 	c^ = {}
+	// Unsupported or malformed configuration fails before anything is copied.
+	if len(cfg.ca_cert_pem) > 0 || len(cfg.ca_cert_path) > 0 { return .Unsupported }
+	if cfg.connect_timeout < 0 || cfg.request_timeout < 0 || cfg.idle_timeout < 0 { return .Invalid_Input }
+	if cfg.max_pages < 0 || cfg.max_entries < 0 { return .Invalid_Input }
 	parts, perr := parse_endpoint(cfg.endpoint)
 	if perr != .None { return perr }
 	if e := check_trust(parts, cfg.allow_plain_http); e != .None { return e }
@@ -125,8 +134,13 @@ client_init :: proc(c: ^Client, cfg: Config, hooks: Hooks = {}, allocator := con
 			c.token = t
 		}
 	}
-	c.caps = cfg.capabilities
-	if c.caps == {} { c.caps = ALL_CAPABILITIES }
+	// Only an absent (nil) set selects everything; an explicit empty set stays
+	// deny-all.
+	caps, caps_set := cfg.capabilities.?
+	c.caps = caps if caps_set else ALL_CAPABILITIES
+	c.connect_to = cfg.connect_timeout
+	c.request_to = cfg.request_timeout
+	c.idle_to = cfg.idle_timeout
 	c.allow_plain = cfg.allow_plain_http
 	c.retries = cfg.retries < 0 ? DEFAULT_RETRIES : cfg.retries
 	if c.scratch_dir, e = dup(cfg.scratch_dir, allocator); e != .None { client_destroy(c); return e }
@@ -148,7 +162,10 @@ client_destroy :: proc(c: ^Client) {
 		mem.zero_explicit(raw_data(c.secret), len(c.secret))
 		delete(c.secret, a)
 	}
-	if t, ok := c.token.?; ok { free_str(t, a) }
+	if t, ok := c.token.?; ok && len(t) > 0 {
+		mem.zero_explicit(raw_data(t), len(t))
+		delete(t, a)
+	}
 	free_str(c.scratch_dir, a)
 	c^ = {}
 }
@@ -194,6 +211,12 @@ Gate :: struct {
 	// Outputs.
 	reason:       Error,
 }
+
+// as_pairs reinterprets without copying; the layouts must match exactly.
+#assert(size_of(Header_Pair) == size_of(http.Field))
+#assert(align_of(Header_Pair) == align_of(http.Field))
+#assert(offset_of(Header_Pair, name) == offset_of(http.Field, name))
+#assert(offset_of(Header_Pair, value) == offset_of(http.Field, value))
 
 @(private = "file")
 as_pairs :: proc(f: []http.Field) -> []Header_Pair {
@@ -318,6 +341,7 @@ set_fail :: proc(
 	code: string,
 	rid: string,
 	attempts: int,
+	retries: int = 0,
 ) -> Error {
 	if fail == nil { return e }
 	failure_destroy(fail)
@@ -325,6 +349,7 @@ set_fail :: proc(
 	fail.operation = op
 	fail.status = status
 	fail.attempts = attempts
+	fail.retries = retries
 	fail.allocator = c.allocator
 	if len(code) > 0 { fail.code, _ = dup(code, c.allocator) }
 	if len(rid) > 0 { fail.request_id, _ = dup(rid, c.allocator) }
@@ -370,9 +395,7 @@ error_details :: proc(c: ^Client, op: Operation, method: http.Method, resp: ^htt
 		d.rid, _ = dup(trim_ows(rid), c.allocator)
 	}
 	if method == .HEAD || len(resp.body) == 0 { return d }
-	// Every s3xml decoder dispatches a root Error to Service_Error before
-	// checking shape, so the list decoder doubles as the error-document reader.
-	res, out := s3xml.parse_list_objects_v2(u16(status), string(resp.body), c.allocator)
+	out := s3xml.parse_error(u16(status), string(resp.body), c.allocator)
 	#partial switch out.kind {
 	case .Service_Error:
 		if safe_token(out.error.code) {
@@ -385,9 +408,6 @@ error_details :: proc(c: ^Client, op: Operation, method: http.Method, resp: ^htt
 			if rid, ok := out.error.request_id.?; ok && safe_token(rid) { d.rid, _ = dup(rid, c.allocator) }
 		}
 		s3xml.destroy_outcome(&out, c.allocator)
-	case .Success:
-		r := res
-		s3xml.destroy_list_objects_v2(&r, c.allocator)
 	}
 	return d
 }
@@ -429,12 +449,24 @@ build_fields :: proc(
 	signed: sigv4.Signed_Head,
 	err: Error,
 ) {
-	hdrs := make([dynamic]sigv4.Header, 0, len(s.extra) + 1, c.allocator)
+	hdrs, herr := make([dynamic]sigv4.Header, 0, len(s.extra) + 1, c.allocator)
+	if herr != nil { return nil, {}, .Allocation }
 	defer delete(hdrs)
-	append(&hdrs, sigv4.Header{"host", s.target.host})
-	for h in s.extra { append(&hdrs, h) }
+	// Capacity is exact, so these appends cannot grow; the results are checked
+	// anyway so a failure is never silent.
+	if _, ae := append(&hdrs, sigv4.Header{"host", s.target.host}); ae != nil { return nil, {}, .Allocation }
+	for h in s.extra {
+		if _, ae := append(&hdrs, h); ae != nil { return nil, {}, .Allocation }
+	}
 
 	list: []sigv4.Header = hdrs[:]
+	if c.auth == .Anonymous {
+		// Anonymous requests skip the signer, so apply its header-injection
+		// rule here instead of trusting the lower layer to catch it.
+		for h in hdrs {
+			if !sigv4.valid_field_value(h.value) { return nil, {}, .Invalid_Header }
+		}
+	}
 	if c.auth == .Signed {
 		req := sigv4.Request{method = http.method_name(s.method), uri = s.target.uri, headers = hdrs[:]}
 		creds := sigv4.Credentials{c.access_key, c.secret, c.token}
@@ -452,27 +484,73 @@ build_fields :: proc(
 	return out, signed, .None
 }
 
+// Run_Info reports how a logical request went, for failure bookkeeping after
+// run returns. `now` is the clock reading of the last attempt.
+Run_Info :: struct {
+	attempts: int,
+	retries:  int,
+	now:      i64,
+}
+
+// Prev remembers the retryable failure of the previous attempt so a failing
+// retry-time cleanup still reports the original cause.
+@(private = "file")
+Prev :: struct {
+	err:    Error,
+	status: int,
+	code:   [128]u8,
+	code_n: int,
+	rid:    [128]u8,
+	rid_n:  int,
+}
+
+@(private = "file")
+prev_set :: proc(p: ^Prev, e: Error, status: int, code, rid: string) {
+	p^ = {}
+	p.err = e
+	p.status = status
+	if len(code) <= len(p.code) { p.code_n = copy(p.code[:], transmute([]u8)code) }
+	if len(rid) <= len(p.rid) { p.rid_n = copy(p.rid[:], transmute([]u8)rid) }
+}
+
 // run performs the request with retry. On success the caller owns the
 // returned response (2xx only, never 304) and destroys it with
 // http.response_destroy using c.allocator.
 @(private = "file")
-run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure) -> (resp: http.Response, err: Error) {
+run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (resp: http.Response, err: Error) {
 	budget := retry_budget_init(c.retries)
 	attempts := 0
+	prev: Prev
+	info^ = {}
 	for {
+		info.attempts = attempts
+		info.retries = budget.used
 		if s.on_attempt != nil {
-			if e := s.on_attempt(s.sink, attempts); e != .None { return {}, set_fail(c, fail, s.op, e, 0, "", "", attempts) }
+			if e := s.on_attempt(s.sink, attempts); e != .None {
+				if e == .Cleanup_Failed && attempts > 0 && prev.err != .None {
+					// Keep the original retryable cause and flag the cleanup.
+					set_fail(c, fail, s.op, prev.err, prev.status, string(prev.code[:prev.code_n]), string(prev.rid[:prev.rid_n]), attempts, budget.used)
+					if fail != nil { fail.cleanup_failed = true }
+					return {}, prev.err
+				}
+				return {}, set_fail(c, fail, s.op, e, 0, "", "", attempts, budget.used)
+			}
 		}
 		attempts += 1
+		info.attempts = attempts
 		now, clock_ok := now_unix(c)
-		if !clock_ok { return {}, set_fail(c, fail, s.op, .Clock, 0, "", "", attempts) }
+		if !clock_ok { return {}, set_fail(c, fail, s.op, .Clock, 0, "", "", attempts, budget.used) }
+		info.now = now
 		fields, signed, ferr := build_fields(c, s, now)
-		if ferr != .None { return {}, set_fail(c, fail, s.op, ferr, 0, "", "", attempts) }
+		if ferr != .None { return {}, set_fail(c, fail, s.op, ferr, 0, "", "", attempts, budget.used) }
 
 		lim := http.default_limits()
 		lim.max_upload = c.max_upload
 		lim.max_response = c.max_resp
 		lim.max_error = ERROR_BODY_CAP
+		if c.connect_to > 0 { lim.connect = c.connect_to }
+		if c.request_to > 0 { lim.request = c.request_to }
+		lim.idle = c.idle_to if c.idle_to > 0 else lim.request
 		req := http.Request{
 			method      = s.method,
 			uri         = s.target.uri,
@@ -491,38 +569,42 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure) -> (resp: http.Respons
 		if hf.err != .None {
 			e, kind := classify_http(hf.err, s.gate)
 			if should_retry(kind, hf.status, "", s.replayable, budget.remaining) {
+				prev_set(&prev, e, hf.status, "", "")
 				idx, _ := retry_take(&budget)
 				do_sleep(c, backoff_ms(idx))
 				continue
 			}
-			return {}, set_fail(c, fail, s.op, e, hf.status, "", "", attempts)
+			return {}, set_fail(c, fail, s.op, e, hf.status, "", "", attempts, budget.used)
 		}
 
 		status := r.head.status
-		if is_success_status(status) { return r, .None }
+		if is_success_status(status) {
+			info.retries = budget.used
+			return r, .None
+		}
 
 		d := error_details(c, s.op, s.method, &r)
+		e := map_status(s.op, status, d.code)
 		if should_retry(.Status, status, d.code, s.replayable, budget.remaining) {
+			prev_set(&prev, e, status, d.code, d.rid)
 			http.response_destroy(&r)
 			details_destroy(c, &d)
 			idx, _ := retry_take(&budget)
 			do_sleep(c, backoff_ms(idx))
 			continue
 		}
-		e := map_status(s.op, status, d.code)
-		set_fail(c, fail, s.op, e, status, d.code, d.rid, attempts)
-		if fail != nil { fail.retries = budget.used }
+		set_fail(c, fail, s.op, e, status, d.code, d.rid, attempts, budget.used)
 		http.response_destroy(&r)
 		details_destroy(c, &d)
 		return {}, e
 	}
 }
 
+// year_at reuses the attempt's own clock reading instead of consuming
+// another tick.
 @(private = "file")
-current_year :: proc(c: ^Client) -> i64 {
-	t, ok := now_unix(c)
-	if !ok { return 1970 }
-	return year_of_unix(t)
+year_at :: proc "contextless" (now: i64) -> i64 {
+	return year_of_unix(now)
 }
 
 // ---------------------------------------------------------------- HEAD bucket
@@ -534,7 +616,8 @@ head_bucket :: proc(c: ^Client, bucket: string, fail: ^Failure = nil) -> Error {
 	defer target_destroy(&t, c.allocator)
 	g := Gate{op = .Head_Bucket, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{op = .Head_Bucket, method = .HEAD, target = t, digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return e }
 	http.response_destroy(&r)
 	return .None
@@ -543,12 +626,19 @@ head_bucket :: proc(c: ^Client, bucket: string, fail: ^Failure = nil) -> Error {
 // ---------------------------------------------------------------- HEAD object
 
 // Condition is an If-Match / If-None-Match header value in wire form, e.g.
-// `"abc"`. It is validated as an ETag before signing.
+// `"abc"`, or the wildcard `*`. It is validated before any I/O or signing.
+@(private = "file")
+condition_ok :: proc "contextless" (s: string) -> bool {
+	if s == "*" { return true }
+	_, valid := parse_etag(s)
+	return valid
+}
+
 @(private = "file")
 add_condition :: proc(hdrs: ^[dynamic]sigv4.Header, name: string, v: Maybe(string)) -> Error {
 	if s, ok := v.?; ok {
-		if _, valid := parse_etag(s); !valid { return .Invalid_Header }
-		append(hdrs, sigv4.Header{name, s})
+		if !condition_ok(s) { return .Invalid_Header }
+		if _, ae := append(hdrs, sigv4.Header{name, s}); ae != nil { return .Allocation }
 	}
 	return .None
 }
@@ -563,19 +653,21 @@ head_object :: proc(
 	t, te := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if te != .None { return {}, set_fail(c, fail, .Head_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
-	extra := make([dynamic]sigv4.Header, 0, 2, c.allocator)
+	extra, xerr := make([dynamic]sigv4.Header, 0, 2, c.allocator)
+	if xerr != nil { return {}, set_fail(c, fail, .Head_Object, .Allocation, 0, "", "", 0) }
 	defer delete(extra)
 	if e := add_condition(&extra, "if-none-match", if_none_match); e != .None {
 		return {}, set_fail(c, fail, .Head_Object, e, 0, "", "", 0)
 	}
 	g := Gate{op = .Head_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{op = .Head_Object, method = .HEAD, target = t, extra = extra[:], digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
-	if r.head.status != 200 { return {}, set_fail(c, fail, .Head_Object, .Invalid_Response, r.head.status, "", "", 1) }
-	meta, me := parse_object_meta(r.head.status, as_pairs(r.head.fields), current_year(c), c.allocator)
-	if me != .None { return {}, set_fail(c, fail, .Head_Object, me, r.head.status, "", "", 1) }
+	if r.head.status != 200 { return {}, set_fail(c, fail, .Head_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
+	meta, me := parse_object_meta(r.head.status, as_pairs(r.head.fields), year_at(info.now), c.allocator)
+	if me != .None { return {}, set_fail(c, fail, .Head_Object, me, r.head.status, "", "", info.attempts, info.retries) }
 	return meta, .None
 }
 
@@ -609,9 +701,41 @@ put_finish :: proc(c: ^Client, r: ^http.Response, size: u64, digest: [64]u8) -> 
 	return p, .None
 }
 
+// Put_Conditions are optional conditional-write headers, wire-form ETags
+// (`"abc"`, `W/"abc"`) or `*`. If-None-Match: * is the create-only write.
+Put_Conditions :: struct {
+	if_match:      Maybe(string),
+	if_none_match: Maybe(string),
+}
+
+// put_headers validates and builds the PUT-specific headers in the order
+// content-type, if-match, if-none-match. It runs before any file or network
+// I/O and in both auth modes. Surrounding whitespace on the content type is
+// trimmed (bukko-storage effective_content_type); blank selects octet-stream;
+// controls, CR, LF, NUL and DEL are rejected. The returned values borrow from
+// the inputs.
 @(private = "file")
-content_type_header :: proc(ct: string) -> string {
-	return len(trim_ows(ct)) == 0 ? DEFAULT_OCTET_STREAM : ct
+put_headers :: proc(
+	content_type: string,
+	cond: Put_Conditions,
+	out: ^[5]sigv4.Header,
+) -> (n: int, err: Error) {
+	ct := trim_ows(content_type)
+	if len(ct) == 0 { ct = DEFAULT_OCTET_STREAM }
+	if !sigv4.valid_field_value(ct) { return 0, .Invalid_Header }
+	out[n] = sigv4.Header{"content-type", ct}
+	n += 1
+	if v, ok := cond.if_match.?; ok {
+		if !condition_ok(v) { return 0, .Invalid_Header }
+		out[n] = sigv4.Header{"if-match", v}
+		n += 1
+	}
+	if v, ok := cond.if_none_match.?; ok {
+		if !condition_ok(v) { return 0, .Invalid_Header }
+		out[n] = sigv4.Header{"if-none-match", v}
+		n += 1
+	}
+	return n, .None
 }
 
 put_object_bytes :: proc(
@@ -620,37 +744,46 @@ put_object_bytes :: proc(
 	data: []u8,
 	content_type: string = "",
 	fail: ^Failure = nil,
+	cond: Put_Conditions = {},
 ) -> (p: Put_Result, err: Error) {
 	if e := authorize(c, .Put_Object, fail); e != .None { return {}, e }
 	if u64(len(data)) > c.max_upload { return {}, set_fail(c, fail, .Put_Object, .Limit, 0, "", "", 0) }
+	hdrs: [5]sigv4.Header
+	nh, he := put_headers(content_type, cond, &hdrs)
+	if he != .None { return {}, set_fail(c, fail, .Put_Object, he, 0, "", "", 0) }
 	t, te := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if te != .None { return {}, set_fail(c, fail, .Put_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
 
 	hex := sigv4.digest_hex(sigv4.sha256(data))
-	extra := [1]sigv4.Header{{"content-type", content_type_header(content_type)}}
 	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{
-		op = .Put_Object, method = .PUT, target = t, extra = extra[:], source = data,
+		op = .Put_Object, method = .PUT, target = t, extra = hdrs[:nh], source = data,
 		digest = string(hex[:]), gate = &g, replayable = true,
 	}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
 	res, pe := put_finish(c, &r, u64(len(data)), hex)
-	if pe != .None { return {}, set_fail(c, fail, .Put_Object, pe, r.head.status, "", "", 1) }
+	if pe != .None { return {}, set_fail(c, fail, .Put_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
 	return res, .None
 }
 
 // put_object_file uploads a regular file through a private snapshot so the
 // reported digest always matches the bytes sent, even if the source changes.
+// Every header and the target are validated before the source is opened.
 put_object_file :: proc(
 	c: ^Client,
 	bucket, key, path: string,
 	content_type: string = "",
 	fail: ^Failure = nil,
+	cond: Put_Conditions = {},
 ) -> (p: Put_Result, err: Error) {
 	if e := authorize(c, .Put_Object, fail); e != .None { return {}, e }
+	hdrs: [5]sigv4.Header
+	nh, he := put_headers(content_type, cond, &hdrs)
+	if he != .None { return {}, set_fail(c, fail, .Put_Object, he, 0, "", "", 0) }
 	t, te := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if te != .None { return {}, set_fail(c, fail, .Put_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
@@ -659,18 +792,18 @@ put_object_file :: proc(
 	if se != .None { return {}, set_fail(c, fail, .Put_Object, se, 0, "", "", 0) }
 	defer snapshot_close(&snap)
 
-	extra := [1]sigv4.Header{{"content-type", content_type_header(content_type)}}
 	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{
-		op = .Put_Object, method = .PUT, target = t, extra = extra[:],
+		op = .Put_Object, method = .PUT, target = t, extra = hdrs[:nh],
 		source = http.File_Region{fd = i32(snap.fd), offset = 0, length = snap.length},
 		digest = string(snap.digest[:]), gate = &g, replayable = true,
 	}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
 	res, pe := put_finish(c, &r, snap.length, snap.digest)
-	if pe != .None { return {}, set_fail(c, fail, .Put_Object, pe, r.head.status, "", "", 1) }
+	if pe != .None { return {}, set_fail(c, fail, .Put_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
 	return res, .None
 }
 
@@ -685,7 +818,8 @@ delete_object :: proc(c: ^Client, bucket, key: string, fail: ^Failure = nil) -> 
 	defer target_destroy(&t, c.allocator)
 	g := Gate{op = .Delete_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{op = .Delete_Object, method = .DELETE, target = t, digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return e }
 	http.response_destroy(&r)
 	return .None
@@ -716,7 +850,7 @@ get_result_destroy :: proc(r: ^Get_Result, allocator: mem.Allocator) {
 @(private = "file")
 strong_tag :: proc(v: Maybe(string)) -> (tag: string, has: bool, err: Error) {
 	s, ok := v.?
-	if !ok { return "", false, .None }
+	if !ok || s == "*" { return "", false, .None } // wildcard pins nothing
 	e, valid := parse_etag(s)
 	if !valid || e.weak { return "", false, .Invalid_Header }
 	return e.tag, true, .None
@@ -733,7 +867,8 @@ get_object_bytes :: proc(
 	if te != .None { return {}, set_fail(c, fail, .Get_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
 
-	extra := make([dynamic]sigv4.Header, 0, 4, c.allocator)
+	extra, xerr := make([dynamic]sigv4.Header, 0, 4, c.allocator)
+	if xerr != nil { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 	defer delete(extra)
 	range_buf: sigv4.Buf
 	sigv4.buf_init(&range_buf, c.allocator)
@@ -742,9 +877,16 @@ get_object_bytes :: proc(
 	g := Gate{op = .Get_Object, max_memory = opts.max_bytes > 0 ? min(opts.max_bytes, c.max_resp) : c.max_resp}
 	if spec, ok := opts.range.?; ok {
 		if e := validate_range_spec(spec); e != .None { return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
+		// A pinned total makes satisfiability known locally: resolve it before
+		// anything is sent.
+		if total, pinned := opts.pin_total.?; pinned {
+			if _, re := resolve_range(spec, total); re != .None { return {}, set_fail(c, fail, .Get_Object, re, 0, "", "", 0) }
+		}
 		format_range_header(&range_buf, spec)
 		if range_buf.err != .None { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
-		append(&extra, sigv4.Header{"range", string(range_buf.data[:])})
+		if _, ae := append(&extra, sigv4.Header{"range", string(range_buf.data[:])}); ae != nil {
+			return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
+		}
 		g.want_range = true
 		g.spec = spec
 		g.pin_total = opts.pin_total
@@ -756,15 +898,16 @@ get_object_bytes :: proc(
 	if has_tag { g.pin_etag = tag }
 
 	s := Request_Spec{op = .Get_Object, method = .GET, target = t, extra = extra[:], digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
-	if r.head.status != 200 && r.head.status != 206 { return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", 1) }
-	meta, me := parse_object_meta(r.head.status, as_pairs(r.head.fields), current_year(c), c.allocator)
-	if me != .None { return {}, set_fail(c, fail, .Get_Object, me, r.head.status, "", "", 1) }
+	if r.head.status != 200 && r.head.status != 206 { return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
+	meta, me := parse_object_meta(r.head.status, as_pairs(r.head.fields), year_at(info.now), c.allocator)
+	if me != .None { return {}, set_fail(c, fail, .Get_Object, me, r.head.status, "", "", info.attempts, info.retries) }
 	if r.count != u64(len(r.body)) {
 		object_meta_destroy(&meta, c.allocator)
-		return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", 1)
+		return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries)
 	}
 	res.meta = meta
 	res.data = r.body // ownership moves to the caller
@@ -826,6 +969,15 @@ download_file :: proc(
 	fail: ^Failure = nil,
 ) -> (res: Download_Result, err: Error) {
 	if e := authorize(c, .Get_Object, fail); e != .None { return {}, e }
+	// Local validation first: a bad range, destination or condition never
+	// reaches the network and creates no stage.
+	if spec, ok := opts.range.?; ok {
+		if e := validate_range_spec(spec); e != .None { return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
+	}
+	if !valid_dest(dest) { return {}, set_fail(c, fail, .Get_Object, .Invalid_Input, 0, "", "", 0) }
+	if v, ok := opts.if_none_match.?; ok && !condition_ok(v) {
+		return {}, set_fail(c, fail, .Get_Object, .Invalid_Header, 0, "", "", 0)
+	}
 	// 1. HEAD with the optional condition. A 304 leaves no stage.
 	meta, he := head_object(c, bucket, key, opts.if_none_match, fail)
 	if he != .None { return {}, he }
@@ -862,11 +1014,15 @@ download_file :: proc(
 		}
 	}
 
-	etag_hdr := strings.concatenate({"\"", meta.etag, "\""}, c.allocator)
+	etag_hdr, eerr := strings.concatenate({"\"", meta.etag, "\""}, c.allocator)
+	if eerr != nil { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 	defer delete(etag_hdr, c.allocator)
-	extra := make([dynamic]sigv4.Header, 0, 3, c.allocator)
+	extra, xerr := make([dynamic]sigv4.Header, 0, 3, c.allocator)
+	if xerr != nil { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 	defer delete(extra)
-	append(&extra, sigv4.Header{"if-match", etag_hdr})
+	if _, ae := append(&extra, sigv4.Header{"if-match", etag_hdr}); ae != nil {
+		return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
+	}
 	rbuf: sigv4.Buf
 	sigv4.buf_init(&rbuf, c.allocator)
 	defer sigv4.buf_destroy(&rbuf)
@@ -874,7 +1030,9 @@ download_file :: proc(
 		last := first + length - 1
 		format_range_header(&rbuf, Range_Spec{kind = .Closed, first = first, last = last})
 		if rbuf.err != .None { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
-		append(&extra, sigv4.Header{"range", string(rbuf.data[:])})
+		if _, ae := append(&extra, sigv4.Header{"range", string(rbuf.data[:])}); ae != nil {
+			return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
+		}
 		g.want_range = true
 		g.spec = Range_Spec{kind = .Closed, first = first, last = last}
 		g.pin_total = meta.length
@@ -886,13 +1044,14 @@ download_file :: proc(
 		op = .Get_Object, method = .GET, target = t, extra = extra[:], digest = EMPTY_SHA256_HEX,
 		gate = &g, replayable = true, on_attempt = prepare_sink, sink = &sink,
 	}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
-	if r.count != length { return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", 1) }
+	if r.count != length { return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
 
 	// 4. Promote only after complete, validated, flushed close.
-	if pe := stage_promote(&sink.st); pe != .None { return {}, set_fail(c, fail, .Get_Object, pe, r.head.status, "", "", 1) }
+	if pe := stage_promote(&sink.st); pe != .None { return {}, set_fail(c, fail, .Get_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
 	sink.have = false
 	promoted = true
 	committed = true
@@ -917,7 +1076,8 @@ list_page :: proc(
 	cap := response_cap > 0 ? min(response_cap, c.max_resp) : c.max_resp
 	g := Gate{op = .List_Objects, max_memory = cap}
 	s := Request_Spec{op = .List_Objects, method = .GET, target = t, digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
-	r, e := run(c, &s, fail)
+	info: Run_Info
+	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
 
@@ -926,10 +1086,17 @@ list_page :: proc(
 	case .Success:
 		return res, .None
 	case .Service_Error:
-		// A root Error on a 200 is never a valid list result.
+		// A root Error on a 200 is never a valid list result. Keep a validated
+		// request id from the header, else from the document.
 		code := out.error.code
 		mapped := retryable_code(code) ? Error.Unavailable : Error.Http_Error
-		set_fail(c, fail, .List_Objects, mapped, r.head.status, safe_token(code) ? code : "", "", 1)
+		rid := ""
+		if h, ok := header_first(as_pairs(r.head.fields), "x-amz-request-id"); ok && safe_token(trim_ows(h)) {
+			rid = trim_ows(h)
+		} else if x, has := out.error.request_id.?; has && safe_token(x) {
+			rid = x
+		}
+		set_fail(c, fail, .List_Objects, mapped, r.head.status, safe_token(code) ? code : "", rid, info.attempts, info.retries)
 		s3xml.destroy_outcome(&out, c.allocator)
 		return {}, mapped
 	case .Local_Failure:
@@ -938,7 +1105,7 @@ list_page :: proc(
 		case .Limit, .Overflow: e2 = .Limit
 		case .Allocation: e2 = .Allocation
 		}
-		return {}, set_fail(c, fail, .List_Objects, e2, r.head.status, "", "", 1)
+		return {}, set_fail(c, fail, .List_Objects, e2, r.head.status, "", "", info.attempts, info.retries)
 	}
 	return {}, .Invalid_Response
 }
@@ -984,14 +1151,25 @@ list_all :: proc(c: ^Client, bucket: string, o: List_Options = {}, fail: ^Failur
 	if e := walk_init(&w, c.walk_limits, nil, c.allocator); e != .None { return {}, set_fail(c, fail, .List_Objects, e, 0, "", "", 0) }
 	defer walk_destroy(&w)
 
-	objs := make([dynamic]Listed_Object, 0, 16, c.allocator)
-	pfx := make([dynamic]string, 0, 4, c.allocator)
+	objs, oerr := make([dynamic]Listed_Object, 0, 16, c.allocator)
+	if oerr != nil { return {}, set_fail(c, fail, .List_Objects, .Allocation, 0, "", "", 0) }
+	pfx, perr := make([dynamic]string, 0, 4, c.allocator)
+	if perr != nil {
+		delete(objs)
+		return {}, set_fail(c, fail, .List_Objects, .Allocation, 0, "", "", 0)
+	}
 	ok := false
 	defer if !ok {
-		// Release every accumulated string and both arrays: nothing partial
-		// escapes on error.
-		tmp := Listing{objects = objs[:], prefixes = pfx[:]}
-		listing_destroy(&tmp, c.allocator)
+		// Release every accumulated string and both dynamic arrays (with their
+		// true capacity): nothing partial escapes on error.
+		for item in objs {
+			free_str(item.key, c.allocator)
+			free_str(item.last_modified, c.allocator)
+			free_str(item.etag, c.allocator)
+		}
+		for p in pfx { free_str(p, c.allocator) }
+		delete(objs)
+		delete(pfx)
 	}
 	mk := o.max_keys > 0 ? o.max_keys : DEFAULT_MAX_KEYS
 	cursor: Maybe(string)
@@ -1021,13 +1199,21 @@ list_all :: proc(c: ^Client, bucket: string, o: List_Options = {}, fail: ^Failur
 				cerr = .Allocation
 				break
 			}
-			append(&objs, Listed_Object{k, lm, et, it.size})
+			if _, ae := append(&objs, Listed_Object{k, lm, et, it.size}); ae != nil {
+				free_str(k, c.allocator); free_str(lm, c.allocator); free_str(et, c.allocator)
+				cerr = .Allocation
+				break
+			}
 		}
 		if cerr == .None {
 			for p in page.common_prefixes {
 				cp, e := dup(p, c.allocator)
 				if e != .None { cerr = e; break }
-				append(&pfx, cp)
+				if _, ae := append(&pfx, cp); ae != nil {
+					free_str(cp, c.allocator)
+					cerr = .Allocation
+					break
+				}
 			}
 		}
 		s3xml.destroy_list_objects_v2(&page, c.allocator)
@@ -1036,8 +1222,29 @@ list_all :: proc(c: ^Client, bucket: string, o: List_Options = {}, fail: ^Failur
 		if step.done { break }
 		cursor = step.token
 	}
-	out.objects = objs[:]
-	out.prefixes = pfx[:]
+	// Hand out exact-size slices so listing_destroy frees them with the size
+	// they were allocated with; empty results are nil. The dynamic arrays are
+	// released by the deferred cleanup only when a copy fails.
+	if len(objs) > 0 {
+		os, e1 := make([]Listed_Object, len(objs), c.allocator)
+		if e1 != nil { return {}, set_fail(c, fail, .List_Objects, .Allocation, 0, "", "", 0) }
+		copy(os, objs[:])
+		out.objects = os
+	}
+	if len(pfx) > 0 {
+		ps, e2 := make([]string, len(pfx), c.allocator)
+		if e2 != nil {
+			if out.objects != nil { delete(out.objects, c.allocator); out.objects = nil }
+			return {}, set_fail(c, fail, .List_Objects, .Allocation, 0, "", "", 0)
+		}
+		copy(ps, pfx[:])
+		out.prefixes = ps
+	}
+	// Strings now belong to out; free only the dynamic buffers.
+	delete(objs)
+	delete(pfx)
+	objs = nil
+	pfx = nil
 	ok = true
 	return out, .None
 }

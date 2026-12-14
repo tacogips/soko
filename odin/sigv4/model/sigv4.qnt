@@ -8,16 +8,26 @@
 // integers; only their presence and what they depend on is tracked. Each
 // post-state records `op` (initially "init") and the abstract inputs.
 //
-// Check:    mise exec -- raven-quint check odin/sigv4/model/sigv4.qnt
-// Reach:    quint run --max-steps=14 --invariant=<witness> (each witness is
-//           expected to be violated; that violation is the reachability proof).
-// Keep seeds and traces under .raven/sigv4/.
+// Run mise run test:signing for invariant sampling and deterministic witnesses.
 module sigv4 {
   pure val OPS = Set("sign_headers", "presign")
   pure val HOSTS = Set("supplied", "derived", "none")
   pure val EXPIRY = Set("valid", "zero", "too_large")
   pure val PAYLOADS = Set("body", "digest", "unsigned", "streaming")
   pure val MAX_CALLS = 3
+
+  // The action that produced each state. A typed replay driver decodes it from
+  // the ITF trace and applies only these inputs to the Odin package.
+  type Action =
+    | Init
+    | Validate({ o: str, valid: bool, tok: bool, host: str, exp: str,
+                 prior: bool, pay: str, hid: int })
+    | Canonicalize
+    | StripAuth
+    | ComputeFail
+    | Sign
+    | Finish
+    | Reset
 
   // Per-call control state.
   var phase: str
@@ -43,6 +53,9 @@ module sigv4 {
   // Cross-call bookkeeping used only by reachability witnesses.
   var calls: int
   var prev_returned_token: bool
+
+  // The action that produced this state.
+  var last: Action
 
   def inputs_ok(o: str, valid: bool, host: str, exp: str): bool =
     valid and
@@ -83,6 +96,7 @@ module sigv4 {
     out_token' = false,
     calls' = 0,
     prev_returned_token' = false,
+    last' = Init,
   }
 
   // The caller chooses inputs; validation runs before anything is replaced.
@@ -95,7 +109,11 @@ module sigv4 {
     nondet prior = Set(true, false).oneOf()
     nondet pay = PAYLOADS.oneOf()
     nondet hid = Set(1, 2, 3).oneOf()
-    all {
+    validateInput(o, valid, tok, host, exp, prior, pay, hid)
+  }
+
+  action validateInput(o: str, valid: bool, tok: bool, host: str, exp: str,
+                       prior: bool, pay: str, hid: int): bool = all {
       phase == "init",
       phase' = if (inputs_ok(o, valid, host, exp)) "validated" else "rejected",
       op' = o,
@@ -113,8 +131,9 @@ module sigv4 {
       result' = "none",
       out_token' = false,
       keep_calls,
+      last' = Validate({ o: o, valid: valid, tok: tok, host: host, exp: exp,
+                         prior: prior, pay: pay, hid: hid }),
     }
-  }
 
   // The token, host and payload line are fixed before any bytes are signed.
   // Prior Authorization fields are removed and X-Amz-Signature is omitted, so
@@ -123,17 +142,38 @@ module sigv4 {
     phase == "validated",
     phase' = "canonical",
     canon_token' = in_token,
-    canon_has_signature' = false,
+    // Canonical bytes start from the caller's head, so a prior Authorization
+    // field is present until strip_auth removes it. A presigned URL has no
+    // caller head; its query never carries X-Amz-Signature.
+    canon_has_signature' = (in_prior_auth and op == "sign_headers"),
     digest' = 0,
     result' = "none",
     out_token' = false,
     keep_inputs,
     keep_calls,
+    last' = Canonicalize,
   }
 
-  // Allocation or length-overflow failure after validation.
+  // Prior Authorization fields are dropped (and X-Amz-Signature is never put
+  // in a presigned query) before any bytes are signed.
+  action strip_auth = all {
+    phase == "canonical",
+    canon_has_signature,
+    phase' = "canonical",
+    canon_has_signature' = false,
+    canon_token' = canon_token,
+    digest' = 0,
+    result' = "none",
+    out_token' = false,
+    keep_inputs,
+    keep_calls,
+    last' = StripAuth,
+  }
+
+  // Allocation or length-overflow failure after validation, including the
+  // allocations that follow signing (Authorization buffer, header clone, URL).
   action compute_fail = all {
-    or { phase == "validated", phase == "canonical" },
+    or { phase == "validated", phase == "canonical", phase == "signed" },
     phase' = "rejected",
     canon_token' = false,
     canon_has_signature' = false,
@@ -142,10 +182,12 @@ module sigv4 {
     out_token' = false,
     keep_inputs,
     keep_calls,
+    last' = ComputeFail,
   }
 
   action sign = all {
     phase == "canonical",
+    not(canon_has_signature),
     phase' = "signed",
     // The digest depends on the token, so it must have participated.
     digest' = if (canon_token) 2 else 1,
@@ -155,6 +197,7 @@ module sigv4 {
     out_token' = false,
     keep_inputs,
     keep_calls,
+    last' = Sign,
   }
 
   action finish = all {
@@ -167,13 +210,13 @@ module sigv4 {
     digest' = digest,
     keep_inputs,
     keep_calls,
+    last' = Finish,
   }
 
   // Resets clear all per-call state. Only the call counter and the witness
   // bookkeeping cross a reset.
   action reset = all {
     or { phase == "returned", phase == "rejected" },
-    calls < MAX_CALLS,
     phase' = "init",
     op' = "init",
     in_valid' = false,
@@ -189,13 +232,15 @@ module sigv4 {
     digest' = 0,
     result' = "none",
     out_token' = false,
-    calls' = calls + 1,
+    calls' = if (calls < MAX_CALLS) calls + 1 else calls,
     prev_returned_token' = if (phase == "returned") in_token else prev_returned_token,
+    last' = Reset,
   }
 
   action step = any {
     validate,
     canonicalize,
+    strip_auth,
     compute_fail,
     sign,
     finish,
@@ -226,7 +271,8 @@ module sigv4 {
       (canon_token == in_token and digest == (if (in_token) 2 else 1))
 
   // The signature never signs itself.
-  val inv_no_self_signature: bool = not(canon_has_signature)
+  val inv_no_self_signature: bool =
+    (phase == "signed" or phase == "returned") implies not(canon_has_signature)
 
   // Output carries the token exactly when this call supplied one: no state
   // leaks in from an earlier call.
@@ -262,7 +308,30 @@ module sigv4 {
   val witness_head_returned: bool = not(phase == "returned" and result == "head")
   val witness_url_returned: bool = not(phase == "returned" and result == "url")
   val witness_rejected: bool = not(phase == "rejected")
+  // A caller head that carried an Authorization is stripped, signed and returned.
+  val witness_prior_auth_stripped: bool =
+    not(phase == "returned" and in_prior_auth and not(canon_has_signature))
   // A call with a token returns, then a later call without a token returns.
   val witness_token_then_no_token: bool =
     not(phase == "returned" and not(in_token) and prev_returned_token)
+
+  // Exercise the same transition relation as step without relying on the
+  // probability of two successful calls in a row.
+  run tokenIsolationTest = init
+    .then(validateInput("sign_headers", true, true, "derived", "valid", true, "body", 1))
+    .then(canonicalize).then(strip_auth).then(sign).then(finish)
+    .expect(inv_all and not(witness_head_returned) and not(witness_prior_auth_stripped))
+    .then(reset)
+    .then(validateInput("presign", true, false, "supplied", "valid", false, "unsigned", 2))
+    .then(canonicalize).then(sign).then(finish)
+    .expect(inv_all and not(witness_url_returned) and not(witness_token_then_no_token))
+
+  run expiryTest = init
+    .then(validateInput("presign", true, true, "derived", "zero", false, "unsigned", 1))
+    .expect(inv_all and not(witness_rejected))
+
+  run postSignFailureTest = init
+    .then(validateInput("sign_headers", true, true, "supplied", "valid", false, "digest", 3))
+    .then(canonicalize).then(sign).then(compute_fail)
+    .expect(inv_all and not(witness_rejected))
 }

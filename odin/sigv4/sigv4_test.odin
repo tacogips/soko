@@ -871,3 +871,21 @@ test_call_lifecycle_replay :: proc(t: ^testing.T) {
 		testing.expect(t, phase == .Returned || phase == .Rejected)
 	}
 }
+
+@(test)
+presign_validates_final_authority :: proc(t: ^testing.T) {
+	LABEL :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	DOMAIN :: LABEL + "." + LABEL + "." + LABEL
+	hosts := [2]string{"https://[::1]:9000", "https://" + DOMAIN}
+	for host in hosts {
+		ep := Endpoint{url = host, region = "us-east-1", addressing = .Virtual_Host}
+		url, err := presign_url(ep, test_creds(), "GET", LABEL, "key", 60, T_2013_05_24)
+		testing.expect_value(t, err, Error.Invalid_Authority)
+		testing.expect_value(t, url, "")
+		if err == .None {delete(url)}
+		ep.addressing = .Path_Style
+		path, pe := presign_url(ep, test_creds(), "GET", LABEL, "key", 60, T_2013_05_24)
+		testing.expect_value(t, pe, Error.None)
+		if pe == .None {delete(path)}
+	}
+}

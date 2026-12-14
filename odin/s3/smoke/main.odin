@@ -32,7 +32,7 @@ expect :: proc(e: s3.Error, what: string) {
 }
 
 parse_port :: proc(s: string) -> (port: int, ok: bool) {
-	if len(s) == 0 || len(s) > 5 { return 0, false }
+	if len(s) == 0 || len(s) > 5 || (len(s) > 1 && s[0] == '0') { return 0, false }
 	for c in transmute([]u8)s {
 		if c < '0' || c > '9' { return 0, false }
 		port = port * 10 + int(c - '0')

@@ -16,6 +16,7 @@ MAX_WALK_DEPTH :: 512
 Names_Ctx :: struct {
 	names:     [dynamic]string,
 	allocator: runtime.Allocator,
+	failed:    bool, // an allocation failed; the walk reports Out_Of_Memory
 }
 
 @(private)
@@ -24,7 +25,16 @@ collect_name :: proc(ctx: rawptr, name: string) -> bool {
 	if name == "." || name == ".." {
 		return false
 	}
-	append(&nc.names, strings.clone(name, nc.allocator))
+	copy_name, cerr := strings.clone(name, nc.allocator)
+	if cerr != .None {
+		nc.failed = true
+		return true // stop the enumeration
+	}
+	if _, aerr := append(&nc.names, copy_name); aerr != .None {
+		delete(copy_name, nc.allocator)
+		nc.failed = true
+		return true
+	}
 	return false
 }
 
@@ -48,7 +58,9 @@ walk_entry :: proc(w: ^Walk, dir: c.int, name: string, key: string, depth: int) 
 	}
 	if is_reg(st) {
 		if strings.has_prefix(key, w.prefix) {
-			append(&w.keys, key)
+			if _, aerr := append(&w.keys, key); aerr != .None {
+				return false, .Out_Of_Memory // `key` stays with the caller
+			}
 			return true, .None
 		}
 		return false, .None
@@ -56,7 +68,10 @@ walk_entry :: proc(w: ^Walk, dir: c.int, name: string, key: string, depth: int) 
 	if !is_dir(st) {
 		return false, .None // links and special files are skipped
 	}
-	dirp := strings.concatenate([]string{key, "/"}, w.allocator)
+	dirp, perr := strings.concatenate([]string{key, "/"}, w.allocator)
+	if perr != .None {
+		return false, .Out_Of_Memory
+	}
 	defer delete(dirp, w.allocator)
 	if len(w.prefix) > 0 && !strings.has_prefix(dirp, w.prefix) && !strings.has_prefix(w.prefix, dirp) {
 		return false, .None // this subtree cannot contain a match
@@ -100,15 +115,22 @@ walk_keys :: proc(w: ^Walk, dir: c.int, rel: string, depth: int) -> Error {
 	if e := each_entry(dir, &nc, collect_name); e != .None {
 		return e
 	}
+	if nc.failed {
+		return .Out_Of_Memory
+	}
 	for name in nc.names {
 		if !valid_component(name) {
 			continue // staging names, invalid managed names, non-UTF-8, dots
 		}
 		key: string
+		kerr: runtime.Allocator_Error
 		if len(rel) == 0 {
-			key = strings.clone(name, w.allocator)
+			key, kerr = strings.clone(name, w.allocator)
 		} else {
-			key = strings.concatenate([]string{rel, "/", name}, w.allocator)
+			key, kerr = strings.concatenate([]string{rel, "/", name}, w.allocator)
+		}
+		if kerr != .None {
+			return .Out_Of_Memory
 		}
 		moved, werr := walk_entry(w, dir, name, key, depth)
 		if !moved {
@@ -127,10 +149,9 @@ walk_keys :: proc(w: ^Walk, dir: c.int, rel: string, depth: int) -> Error {
 object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator) -> (page: List_Page, err: Error) {
 	s := sc.store
 	limit := effective_limit(req.max_keys)
-	if limit == 0 {
-		return {}, .None
-	}
-	bfd, e := walk_dirs(s.root_fd, []string{sc.bucket}, false)
+	// The bucket directory is validated first, so a denied, linked or non-directory bucket is
+	// an error even for max_keys = 0 (Rust `validate_root_dir` precedes pagination).
+	bfd, e := walk_dirs(s.root_fd, []string{sc.bucket}, false, true)
 	if e == .Not_Found {
 		return {}, .None
 	}
@@ -138,6 +159,9 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 		return {}, e
 	}
 	defer sys_close(bfd)
+	if limit == 0 {
+		return {}, .None
+	}
 
 	w := Walk {
 		prefix    = req.prefix,
@@ -153,12 +177,15 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 	if werr := walk_keys(&w, bfd, "", 0); werr != .None {
 		return {}, werr
 	}
-	sort_unique_keys(&w.keys)
+	sort_unique_keys(&w.keys, true, allocator)
 
 	cursor := pick_cursor(req.continuation_token, req.start_after)
 	lo, hi, truncated := page_bounds(w.keys[:], cursor, limit)
 
-	entries := make([dynamic]List_Entry, 0, hi - lo, allocator)
+	entries, merr := make([dynamic]List_Entry, 0, hi - lo, allocator)
+	if merr != .None {
+		return {}, .Out_Of_Memory
+	}
 	defer if err != .None {
 		for &en in entries {
 			delete(en.key, allocator)
@@ -175,13 +202,28 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 		if herr != .None || !found {
 			continue
 		}
-		append(&entries, List_Entry{key = strings.clone(key, allocator), meta = meta})
+		key_copy, kerr := clone_checked(key, allocator)
+		if kerr != .None {
+			object_meta_destroy(&meta, allocator)
+			return {}, kerr
+		}
+		if _, aerr := append(&entries, List_Entry{key = key_copy, meta = meta}); aerr != .None {
+			delete(key_copy, allocator)
+			object_meta_destroy(&meta, allocator)
+			return {}, .Out_Of_Memory
+		}
+	}
+	token: string
+	if truncated {
+		terr: Error
+		token, terr = clone_checked(w.keys[hi - 1], allocator)
+		if terr != .None {
+			return {}, terr
+		}
 	}
 	page.entries = entries[:]
 	page.truncated = truncated
-	if truncated {
-		page.next_token = strings.clone(w.keys[hi - 1], allocator)
-	}
+	page.next_token = token
 	return page, .None
 }
 
@@ -190,6 +232,17 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocator) -> (ids: []Object_Id, err: Error) {
 	out := make([dynamic]Object_Id, allocator)
 	token := ""
+	fail :: proc(acc: ^[dynamic]Object_Id, tok: string, al: runtime.Allocator, cause: Error) -> ([]Object_Id, Error) {
+		for id in acc {
+			delete(id.bucket, al)
+			delete(id.key, al)
+		}
+		delete(acc^)
+		if len(tok) > 0 {
+			delete(tok, al)
+		}
+		return nil, cause
+	}
 	for {
 		req := List_Request {
 			prefix             = prefix,
@@ -198,22 +251,30 @@ object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocato
 		}
 		page, perr := object_list(sc, req, allocator)
 		if perr != .None {
-			for id in out {
-				delete(id.bucket, allocator)
-				delete(id.key, allocator)
-			}
-			delete(out)
-			if len(token) > 0 {
-				delete(token, allocator)
-			}
-			return nil, perr
+			return fail(&out, token, allocator, perr)
 		}
 		for en in page.entries {
-			append(&out, Object_Id{bucket = strings.clone(sc.bucket, allocator), key = strings.clone(en.key, allocator)})
+			b, berr := clone_checked(sc.bucket, allocator)
+			k, kerr := clone_checked(en.key, allocator)
+			if berr != .None || kerr != .None {
+				delete(b, allocator)
+				delete(k, allocator)
+				list_page_destroy(&page, allocator)
+				return fail(&out, token, allocator, .Out_Of_Memory)
+			}
+			if _, aerr := append(&out, Object_Id{bucket = b, key = k}); aerr != .None {
+				delete(b, allocator)
+				delete(k, allocator)
+				list_page_destroy(&page, allocator)
+				return fail(&out, token, allocator, .Out_Of_Memory)
+			}
 		}
 		more := page.truncated
-		next := strings.clone(page.next_token, allocator)
+		next, nerr := clone_checked(page.next_token, allocator)
 		list_page_destroy(&page, allocator)
+		if nerr != .None {
+			return fail(&out, token, allocator, nerr)
+		}
 		if len(token) > 0 {
 			delete(token, allocator)
 		}

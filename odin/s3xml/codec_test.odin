@@ -17,13 +17,11 @@ expect_success :: proc(t: ^testing.T, o: Outcome, loc := #caller_location) -> bo
 	return o.kind == .Success
 }
 
-@(private = "file")
 expect_local :: proc(t: ^testing.T, o: Outcome, f: Failure, loc := #caller_location) {
 	testing.expect_value(t, o.kind, Outcome_Kind.Local_Failure, loc)
 	testing.expect_value(t, o.failure, f, loc)
 }
 
-@(private = "file")
 list_fails :: proc(t: ^testing.T, body: string, loc := #caller_location) {
 	r, o := parse_list_objects_v2(200, body)
 	defer destroy_list_objects_v2(&r)
@@ -32,7 +30,6 @@ list_fails :: proc(t: ^testing.T, body: string, loc := #caller_location) {
 }
 
 // probe parses a list body, releases any result and returns only the outcome.
-@(private = "file")
 probe :: proc(body: string) -> Outcome {
 	r, o := parse_list_objects_v2(200, body)
 	destroy_list_objects_v2(&r)
@@ -812,7 +809,6 @@ Fail_Allocator :: struct {
 	failed:  bool,
 }
 
-@(private = "file")
 fail_allocator_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,

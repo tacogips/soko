@@ -3,7 +3,7 @@ package sigv4
 // Independent differential, boundary, allocation and integration tests.
 //
 // The reference code below is deliberately written in a different style from
-// the package (string builders, split/join, insertion sort, strings.fields,
+// the package (string builders, split/join, insertion sort, ascii_fields,
 // core:time for dates, core:encoding/hex, a hand-built HMAC). It shares only
 // the SHA-256 primitive, which is pinned by FIPS/RFC vectors elsewhere. All
 // randomness is a fixed-seed generator, so every run is identical.
@@ -230,6 +230,29 @@ Ref_Result :: struct {
 	authorization: string,
 }
 
+// ascii_fields splits on runs of ASCII SP and HTAB only, like Rust
+// split_ascii_whitespace. Unicode spaces such as U+00A0 stay inside a field.
+@(private = "file")
+ascii_fields :: proc(s: string) -> []string {
+	out := make([dynamic]string, 0, 4, context.temp_allocator)
+	start := -1
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			if start >= 0 {
+				append(&out, s[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		append(&out, s[start:])
+	}
+	return out[:]
+}
+
 // ref_expected computes the whole signing result for a header-signed request.
 @(private = "file")
 ref_expected :: proc(
@@ -302,7 +325,7 @@ ref_expected :: proc(
 		vals := make([dynamic]string, 0, 2, context.temp_allocator)
 		for h in final {
 			if h.name == n {
-				append(&vals, strings.join(strings.fields(h.value, context.temp_allocator), " ", context.temp_allocator))
+				append(&vals, strings.join(ascii_fields(h.value), " ", context.temp_allocator))
 			}
 		}
 		fmt.sbprintf(&block, "%s:%s\n", n, strings.join(vals[:], ",", context.temp_allocator))
@@ -753,9 +776,32 @@ verify_signed_head :: proc(h: Signed_Head, method, authority, path, query: strin
 			return false
 		}
 	}
+	// Conversely, every signed name must be a header that is on the wire.
+	for n in names {
+		found := false
+		for hd in h.headers {
+			found ||= strings.to_lower(hd.name, context.temp_allocator) == n
+		}
+		if !found {
+			return false
+		}
+	}
 	dates := header_values(h, "x-amz-date")
 	hashes := header_values(h, "x-amz-content-sha256")
 	if len(dates) != 1 || len(hashes) != 1 {
+		return false
+	}
+	if len(dates[0]) != 16 {
+		return false
+	}
+	wanted_cred := fmt.aprintf(
+		"%s/%s/%s/s3/aws4_request",
+		creds.access_key_id,
+		dates[0][:8],
+		region,
+		allocator = context.temp_allocator,
+	)
+	if parts[0] != wanted_cred {
 		return false
 	}
 	// ref_expected normally installs the token from the credential. Verify
@@ -812,6 +858,48 @@ test_integration_sign_then_verify_and_tamper :: proc(t: ^testing.T) {
 				head.headers[i].name,
 			)
 		}
+
+		// Tamper with the Authorization field itself, and drop or add the token.
+		auth_value := header_values(head, "authorization")[0]
+		auth_tampers := [?][2]string {
+			{ACCESS_ID, "AKIAXXXXXXXXXXXXXXXX"},
+			{"/20130524/", "/20130523/"},
+			{"/us-east-1/", "/us-east-2/"},
+			{"/s3/aws4_request", "/s4/aws4_request"},
+			{"SignedHeaders=", "SignedHeaders=a;"},
+			{"Signature=", "Signature=0"},
+		}
+		for tp in auth_tampers {
+			mutated, _ := strings.replace(auth_value, tp[0], tp[1], 1, context.temp_allocator)
+			testing.expectf(t, mutated != auth_value, "tamper %q not applied", tp[0])
+			copy_hs := make([]Header, len(head.headers), context.temp_allocator)
+			copy(copy_hs, head.headers)
+			for &h in copy_hs {
+				if eq_fold(h.name, "authorization") {
+					h.value = mutated
+				}
+			}
+			testing.expectf(
+				t,
+				!verify_signed_head(Signed_Head{headers = copy_hs}, "PUT", auth, "/a//b/%7E/..", "z=1&a=%2F&a=2", creds, "us-east-1"),
+				"authorization tamper %q went undetected",
+				tp[0],
+			)
+		}
+		kept := make([dynamic]Header, 0, len(head.headers), context.temp_allocator)
+		for h in head.headers {
+			if !eq_fold(h.name, "x-amz-security-token") {
+				append(&kept, h)
+			}
+		}
+		if len(kept) != len(head.headers) {
+			testing.expect(t, !verify_signed_head(Signed_Head{headers = kept[:]}, "PUT", auth, "/a//b/%7E/..", "z=1&a=%2F&a=2", creds, "us-east-1"))
+		} else {
+			// No token was signed: a token the credentials lack must be refused.
+			with_token := creds
+			with_token.session_token = "unexpected"
+			testing.expect(t, !verify_signed_head(head, "PUT", auth, "/a//b/%7E/..", "z=1&a=%2F&a=2", with_token, "us-east-1"))
+		}
 		free_all(context.temp_allocator)
 	}
 }
@@ -853,6 +941,47 @@ verify_presigned :: proc(url: string, method: string, creds: Credentials, region
 	if len(ts) != 16 {
 		return false
 	}
+	// Every fixed parameter must be present exactly once with the value the
+	// credentials and region imply, in wire (percent-encoded) form.
+	cred_raw := fmt.aprintf("%s/%s/%s/s3/aws4_request", creds.access_key_id, ts[:8], region, allocator = context.temp_allocator)
+	want_params := make([dynamic][2]string, 0, 6, context.temp_allocator)
+	append(&want_params, [2]string{"X-Amz-Algorithm", "AWS4-HMAC-SHA256"})
+	append(&want_params, [2]string{"X-Amz-Credential", ref_encode(cred_raw, false)})
+	append(&want_params, [2]string{"X-Amz-SignedHeaders", "host"})
+	if token, has := creds.session_token.?; has {
+		append(&want_params, [2]string{"X-Amz-Security-Token", ref_encode(token, false)})
+	}
+	nparams := 0
+	for f in strings.split(unsigned, "&", context.temp_allocator) {
+		nparams += 1
+		eq := strings.index_byte(f, '=')
+		if eq < 0 {
+			return false
+		}
+		for w in want_params {
+			if f[:eq] == w[0] && f[eq + 1:] != w[1] {
+				return false
+			}
+		}
+		if f[:eq] == "X-Amz-Security-Token" && creds.session_token == nil {
+			return false
+		}
+	}
+	for w in want_params {
+		count := 0
+		for f in strings.split(unsigned, "&", context.temp_allocator) {
+			if strings.has_prefix(f, strings.concatenate({w[0], "="}, context.temp_allocator)) {
+				count += 1
+			}
+		}
+		if count != 1 {
+			return false
+		}
+	}
+	// Algorithm, Credential, Date, Expires, SignedHeaders (+ Security-Token).
+	if nparams != len(want_params) + 2 {
+		return false
+	}
 	canonical := fmt.aprintf(
 		"%s\n%s\n%s\nhost:%s\n\nhost\nUNSIGNED-PAYLOAD",
 		method,
@@ -886,9 +1015,172 @@ test_integration_presign_then_verify_and_tamper :: proc(t: ^testing.T) {
 			tampered, _ = strings.replace(tampered, "X-Amz-Expires=3601", "X-Amz-Expires=3600", 1, context.temp_allocator)
 			tampered, _ = strings.replace(tampered, "dir/", "dim/", 1, context.temp_allocator)
 			testing.expect(t, !verify_presigned(tampered, "GET", creds, "us-east-1"))
+
+			// Each security-relevant parameter, the host and the signature.
+			Tamper :: struct {
+				from, to: string,
+			}
+			tampers := [?]Tamper {
+				{"X-Amz-Algorithm=AWS4-HMAC-SHA256", "X-Amz-Algorithm=AWS4-HMAC-SHA257"},
+				{"%2Fus-east-1%2F", "%2Fus-east-2%2F"},
+				{ACCESS_ID, "AKIAXXXXXXXXXXXXXXXX"},
+				{"X-Amz-Date=20130524", "X-Amz-Date=20130523"},
+				{"X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=hosu"},
+				{"X-Amz-Security-Token=a%2B%2F%3D", "X-Amz-Security-Token=a%2B%2F%3E"},
+				{"X-Amz-Security-Token=", "X-Amz-Unrelated="},
+				{"localhost", "localhosu"},
+				{"&X-Amz-Signature=", "&X-Amz-Signature=0"},
+			}
+			for tp in tampers {
+				if !strings.contains(url, tp.from) {
+					// Token tampers only apply to the token-bearing iteration.
+					testing.expectf(t, creds.session_token == nil && strings.contains(tp.from, "Token"), "tamper %q missing from %q", tp.from, url)
+					continue
+				}
+				mutated, _ := strings.replace(url, tp.from, tp.to, 1, context.temp_allocator)
+				testing.expectf(t, !verify_presigned(mutated, "GET", creds, "us-east-1"), "tamper %q went undetected", tp.from)
+			}
+			// A token injected into a token-less URL must also be refused.
+			if creds.session_token == nil {
+				with_token, _ := strings.replace(url, "&X-Amz-Signature=", "&X-Amz-Security-Token=x&X-Amz-Signature=", 1, context.temp_allocator)
+				testing.expect(t, !verify_presigned(with_token, "GET", creds, "us-east-1"))
+			}
 			free_all(context.temp_allocator)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Lifetime: results must own their bytes. Inputs are zeroed and freed BEFORE
+// the results are inspected, so any aliasing shows up as corrupted output (or
+// a tracking-allocator fault).
+
+@(private = "file")
+scrub :: proc(s: string) {
+	if len(s) > 0 {
+		mem.zero_explicit(raw_data(s), len(s))
+	}
+	delete(s)
+}
+
+@(test)
+test_sign_result_survives_input_release :: proc(t: ^testing.T) {
+	for token in ([]Maybe(string){nil, "sess+/=ion"}) {
+		hs := make([]Header, 2)
+		hs[0] = Header{strings.clone("Range"), strings.clone("bytes=0-9")}
+		hs[1] = Header{strings.clone("X-Amz-Meta-Note"), strings.clone("  a   b\t")}
+		method := strings.clone("PUT")
+		uri := strings.clone("https://examplebucket.s3.amazonaws.com/a//b/%7E/..?z=1&a=%2F&a=2")
+		region := strings.clone("us-east-1")
+		key_id := strings.clone(ACCESS_ID)
+		secret := strings.clone(SECRET)
+		tok_copy: Maybe(string)
+		if tk, has := token.?; has {
+			tok_copy = strings.clone(tk)
+		}
+		body := make([]byte, 11)
+		copy(body, "hello\x00world")
+
+		creds := Credentials{access_key_id = key_id, secret_access_key = secret, session_token = tok_copy}
+		head, err := sign_request(Request{method, uri, hs}, creds, region, payload_body(body), T_2013_05_24)
+		testing.expect_value(t, err, Error.None)
+
+		// Release and scrub every input and scratch before inspecting.
+		for h in hs {
+			scrub(h.name)
+			scrub(h.value)
+		}
+		delete(hs)
+		scrub(method)
+		scrub(uri)
+		scrub(region)
+		scrub(key_id)
+		scrub(secret)
+		if tk, has := tok_copy.?; has {
+			scrub(tk)
+		}
+		mem.zero_explicit(raw_data(body), len(body))
+		delete(body)
+
+		testing.expect(
+			t,
+			verify_signed_head(head, "PUT", "examplebucket.s3.amazonaws.com", "/a//b/%7E/..", "z=1&a=%2F&a=2", test_creds(token), "us-east-1"),
+		)
+		signed_head_destroy(&head)
+		free_all(context.temp_allocator)
+	}
+}
+
+@(test)
+test_presign_result_survives_input_release :: proc(t: ^testing.T) {
+	for token in ([]Maybe(string){nil, "a+/="}) {
+		ep_url := strings.clone("http://localhost:9000/api///")
+		region := strings.clone("us-east-1")
+		bucket := strings.clone("examplebucket")
+		key := strings.clone("dir/é 雪/a%2Fb+c.txt")
+		method := strings.clone("GET")
+		key_id := strings.clone(ACCESS_ID)
+		secret := strings.clone(SECRET)
+		tok_copy: Maybe(string)
+		if tk, has := token.?; has {
+			tok_copy = strings.clone(tk)
+		}
+		creds := Credentials{access_key_id = key_id, secret_access_key = secret, session_token = tok_copy}
+		url, err := presign_url(Endpoint{ep_url, region, .Path_Style}, creds, method, bucket, key, 3600, T_2013_05_24)
+		testing.expect_value(t, err, Error.None)
+
+		scrub(ep_url)
+		scrub(region)
+		scrub(bucket)
+		scrub(key)
+		scrub(method)
+		scrub(key_id)
+		scrub(secret)
+		if tk, has := tok_copy.?; has {
+			scrub(tk)
+		}
+
+		testing.expect(t, verify_presigned(url, "GET", test_creds(token), "us-east-1"))
+		presigned_url_destroy(url)
+		free_all(context.temp_allocator)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases: endpoints, whitespace
+
+@(test)
+test_presign_endpoint_edge_cases :: proc(t: ^testing.T) {
+	creds := test_creds()
+	for bad in ([]string{"https://s3.example.com/api/%GG", "https://s3.example.com/?", "https://s3.example.com/?a=b", "ftp://s3.example.com"}) {
+		url, err := presign_url(Endpoint{bad, "us-east-1", .Path_Style}, creds, "GET", "examplebucket", "k", 60, T_2013_05_24)
+		testing.expectf(t, err != Error.None, "endpoint %q must be rejected", bad)
+		testing.expect_value(t, url, "")
+	}
+	url, err := presign_url(Endpoint{"HTTPS://s3.amazonaws.com", "us-east-1", .Path_Style}, creds, "GET", "examplebucket", "k", 60, T_2013_05_24)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, strings.has_prefix(url, "https://s3.amazonaws.com/examplebucket/k?"))
+	testing.expect(t, verify_presigned(url, "GET", creds, "us-east-1"))
+	presigned_url_destroy(url)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_sign_collapses_only_ascii_whitespace :: proc(t: ^testing.T) {
+	creds := test_creds()
+	// U+00A0 is two bytes; only SP and HTAB are collapsed, so it must survive.
+	hs := [?]Header{{"X-Amz-Meta-Note", "\t a   \t b  "}}
+	head, err := sign_request(
+		Request{"GET", "https://examplebucket.s3.amazonaws.com/k", hs[:]},
+		creds,
+		"us-east-1",
+		payload_unsigned(),
+		T_2013_05_24,
+	)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, verify_signed_head(head, "GET", "examplebucket.s3.amazonaws.com", "/k", "", creds, "us-east-1"))
+	signed_head_destroy(&head)
+	free_all(context.temp_allocator)
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,14 +1374,13 @@ test_boundary_error_strings_do_not_echo_inputs :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 // Allocation failure injection
 
-@(private = "file")
+@(private)
 Fail_Allocator :: struct {
 	backing:   mem.Allocator,
 	remaining: int,
 	failed:    bool,
 }
 
-@(private = "file")
 fail_allocator_proc :: proc(
 	allocator_data: rawptr,
 	mode: mem.Allocator_Mode,

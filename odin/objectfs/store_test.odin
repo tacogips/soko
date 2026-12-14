@@ -521,8 +521,15 @@ test_etag_boundary_at_4_mib :: proc(t: ^testing.T) {
 	fd, st, oerr := open_scoped_object(f.sc, "e/big.bin")
 	expect_err(t, oerr, .None, "open big")
 	if oerr == .None {
-		want := stat_etag(&st, context.temp_allocator)
-		testing.expect_value(t, want, rb.etag)
+		// Independent of the package: the text is formatted with `fmt` and hashed with the
+		// FIPS-vector-pinned sha256_hex; the tag is the first 32 hex digits.
+		text := fmt.tprintf("%d:%d:%d", st.ino, st.size, u64(st.mtim.sec) * 1_000_000_000 + u64(st.mtim.nsec))
+		full := sha256_hex(transmute([]u8)text, context.temp_allocator)
+		testing.expect_value(t, full[:32], rb.etag)
+		// and the package helper agrees with that independent value
+		helper, herr := stat_etag(&st, context.temp_allocator)
+		expect_err(t, herr, .None, "stat_etag")
+		testing.expect_value(t, helper, rb.etag)
 		sys_close(fd)
 	}
 
@@ -860,7 +867,7 @@ test_import_and_export_confinement :: proc(t: ^testing.T) {
 	_, merr := object_put_file(f.sc, "docs/imp.txt", f.io, "missing.bin", "")
 	expect_err(t, merr, .Not_Found, "import missing")
 	_, derr := object_put_file(f.sc, "docs/imp.txt", f.io, "adir", "")
-	expect_err(t, derr, .Not_Found, "import directory")
+	expect_err(t, derr, .Invalid_Input, "import directory is a bad source, not an absent object")
 	_, ierr := object_put_file(f.sc, "docs/imp.txt", f.io, "../escape", "")
 	expect_err(t, ierr, .Invalid_Input, "import traversal")
 	_, aerr := object_put_file(f.sc, "docs/imp.txt", f.io, "/etc/hosts", "")
@@ -1013,12 +1020,13 @@ test_cleanup_denial_is_reported_and_stage_stays_hidden :: proc(t: ^testing.T) {
 	f.store.fault = Fault {
 		point        = .Write,
 		remaining    = 1,
-		deny_cleanup = true,
+		deny_cleanup = 1,
 	}
-	err := put_err(f.sc, "docs/a.txt", bs("new"))
+	primary: Error
+	_, err := object_put_bytes(f.sc, "docs/a.txt", bs("new"), "", context.allocator, &primary)
 	f.store.fault = {}
 	expect_err(t, err, .Cleanup_Failed, "cleanup failure is reported")
-	testing.expect_value(t, f.store.last_failure, Error.Io)
+	testing.expect_value(t, primary, Error.Io)
 	testing.expect_value(t, count_stages(&f, "store/bukko-library/docs"), 1)
 	expect_get(t, f.sc, "docs/a.txt", bs("old"))
 	testing.expect_value(t, list_count(t, f.sc, ""), 1) // the remnant is hidden from listings
@@ -1090,17 +1098,16 @@ test_failed_exports_preserve_existing_destination :: proc(t: ^testing.T) {
 
 // The import path is swapped for a different file after the first chunk is read. The copy
 // uses one source handle, so the stored bytes, size and digest all describe the original.
-@(private = "file")
-g_swap_from: cstring
-@(private = "file")
-g_swap_to: cstring
-@(private = "file")
-g_swapped: bool
+Source_Swap_Ctx :: struct {
+	from, to: cstring,
+	swapped:  bool,
+}
 
 swap_source :: proc(user: rawptr) {
-	if !g_swapped {
-		g_swapped = true
-		t_rename(g_swap_from, g_swap_to)
+	c := cast(^Source_Swap_Ctx)user
+	if !c.swapped {
+		c.swapped = true
+		t_rename(c.from, c.to)
 	}
 }
 
@@ -1113,16 +1120,18 @@ test_import_uses_a_single_source_handle :: proc(t: ^testing.T) {
 	replacement := pattern(123456, 77)
 	testing.expect(t, write_plain(fx_path(&f, "io/src.bin"), original))
 	testing.expect(t, write_plain(fx_path(&f, "io/other.bin"), replacement))
-	g_swap_from = fx_cstr(&f, "io/other.bin")
-	g_swap_to = fx_cstr(&f, "io/src.bin")
-	g_swapped = false
+	swap := Source_Swap_Ctx {
+		from = fx_cstr(&f, "io/other.bin"),
+		to   = fx_cstr(&f, "io/src.bin"),
+	}
 	f.store.fault = Fault {
 		on_source_chunk = swap_source,
+		user            = &swap,
 	}
 	res, err := object_put_file(f.sc, "docs/swapped.bin", f.io, "src.bin", "")
 	f.store.fault = {}
 	expect_err(t, err, .None, "put_file")
-	testing.expect(t, g_swapped)
+	testing.expect(t, swap.swapped)
 	testing.expect_value(t, res.size, u64(len(original)))
 	testing.expect_value(t, res.sha256, sha256_hex(original, context.temp_allocator))
 	put_result_destroy(&res, context.allocator)
@@ -1304,11 +1313,12 @@ test_export_cleanup_failure_keeps_destination :: proc(t: ^testing.T) {
 	expect_err(t, put_err(f.sc, "docs/source", bs("new")), .None, "seed")
 	dest := fx_path(&f, "io/existing")
 	testing.expect(t, write_plain(dest, bs("old")))
-	f.store.fault = Fault{point = .Rename, remaining = 1, deny_cleanup = true}
-	_, err := object_export(f.sc, "docs/source", nil, f.io, "existing")
+	f.store.fault = Fault{point = .Rename, remaining = 1, deny_cleanup = 1}
+	primary: Error
+	_, err := object_export(f.sc, "docs/source", nil, f.io, "existing", context.allocator, &primary)
 	f.store.fault = {}
 	expect_err(t, err, .Cleanup_Failed, "export stage removal failed")
-	testing.expect_value(t, f.store.last_failure, Error.Io)
+	testing.expect_value(t, primary, Error.Io)
 	testing.expect(t, file_equals(dest, bs("old")))
 	testing.expect_value(t, count_stages(&f, "io"), 1)
 }

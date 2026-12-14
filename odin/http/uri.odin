@@ -136,6 +136,32 @@ valid_dns_name :: proc "contextless" (s: string) -> bool {
 	return label > 0 && s[len(s) - 1] != '-'
 }
 
+// A final label made only of decimal digits, or a 0x-prefixed hex number, is
+// how legacy resolvers spell an IPv4 address (`127.1`, `0x7f000001`). Such
+// hosts are never DNS names here.
+is_numeric_label :: proc "contextless" (l: string) -> bool {
+	if len(l) == 0 { return false }
+	digits := true
+	for i in 0 ..< len(l) {
+		if l[i] < '0' || l[i] > '9' { digits = false; break }
+	}
+	if digits { return true }
+	if len(l) > 2 && l[0] == '0' && (l[1] == 'x' || l[1] == 'X') {
+		for i in 2 ..< len(l) {
+			if !is_hex(l[i]) { return false }
+		}
+		return true
+	}
+	return false
+}
+
+last_label :: proc "contextless" (s: string) -> string {
+	for i := len(s) - 1; i >= 0; i -= 1 {
+		if s[i] == '.' { return s[i + 1:] }
+	}
+	return s
+}
+
 all_digits_and_dots :: proc "contextless" (s: string) -> bool {
 	for i in 0 ..< len(s) {
 		if s[i] != '.' && !(s[i] >= '0' && s[i] <= '9') { return false }
@@ -211,7 +237,7 @@ parse_uri :: proc(uri: string, allow_plain: bool) -> (t: Target, err: Error) {
 		} else {
 			t.host = auth
 		}
-		if all_digits_and_dots(t.host) {
+		if all_digits_and_dots(t.host) || is_numeric_label(last_label(t.host)) {
 			v4, ok := parse_ip4(t.host)
 			if !ok { return {}, .Invalid_Input }
 			t.kind = .Ip4
@@ -224,6 +250,7 @@ parse_uri :: proc(uri: string, allow_plain: bool) -> (t: Target, err: Error) {
 	}
 	if has_port {
 		if len(port_str) == 0 || len(port_str) > 5 { return {}, .Invalid_Input }
+		if len(port_str) > 1 && port_str[0] == '0' { return {}, .Invalid_Input } // no leading zeros
 		p, ok := parse_u64(port_str, 10)
 		if !ok || p < 1 || p > 65535 { return {}, .Invalid_Input }
 		t.port = u16(p)

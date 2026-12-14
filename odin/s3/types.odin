@@ -14,6 +14,7 @@
 package s3
 
 import "core:mem"
+import "core:time"
 
 // Bounds from design.md invariant 2 and the pagination section.
 MIN_BUCKET_LEN :: 3
@@ -155,16 +156,26 @@ Config :: struct {
 	addressing:         Addressing,
 	auth:               Auth_Mode,
 	credentials:        Credentials,
-	capabilities:       Capabilities, // zero value selects all
+	// nil selects every capability (the Rust builder default). An explicit
+	// empty set denies everything; it is never promoted.
+	capabilities:       Maybe(Capabilities),
 	allow_plain_http:   bool, // explicit test opt-in, loopback only
 	retries:            int, // retries after the first attempt; <0 selects default (use default_config)
 	max_upload_bytes:   u64, // zero selects the HTTP default (16 MiB)
 	scratch_dir:        string, // upload snapshot directory, "" selects /tmp
 	max_response_bytes: u64, // zero selects the HTTP default
-	max_pages:          int, // zero selects 1000
-	max_entries:        int, // zero selects 1_000_000
+	max_pages:          int, // zero selects 1000, negative is invalid
+	max_entries:        int, // zero selects 1_000_000, negative is invalid
 	max_decoded_bytes:  u64, // cumulative decoded list bytes, zero selects 64 MiB
 	max_token_bytes:    u64, // retained cursor bytes, zero selects 1 MiB
+	// Zero selects the HTTP defaults (10 s / 60 s / 60 s); negative is invalid.
+	connect_timeout:    time.Duration,
+	request_timeout:    time.Duration,
+	idle_timeout:       time.Duration,
+	// Extra trust anchors are not supported by ../http. A non-empty value is
+	// rejected with Unsupported instead of being ignored.
+	ca_cert_pem:        string,
+	ca_cert_path:       string,
 }
 
 ALL_CAPABILITIES :: Capabilities{.Read, .Write, .Delete, .List}

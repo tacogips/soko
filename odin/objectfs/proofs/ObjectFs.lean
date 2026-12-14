@@ -4,9 +4,13 @@ Standalone proofs for the pure algorithms of `odin/objectfs` (see `names.odin`).
 * No `sorry`, no admits, no new axioms, no runtime or FFI bindings.
 * Definitions are mathematical (unbounded `Nat`); the u64 side conditions are stated as
   explicit hypotheses and proved sufficient (`rangeSelect_fits_u64`).
-* Scope: arithmetic of ranges, slash decomposition/reconstruction of keys, and pagination
-  progress/losslessness over strictly ascending distinct keys. The OS behaviour, digest
-  implementations and allocation are NOT covered here; they are covered by native tests.
+* Scope: arithmetic of ranges, slash decomposition and (both directions of) reconstruction of
+  keys, the acceptance predicate of `split_slash`, `effective_limit` / `pick_cursor`, and
+  pagination progress/losslessness over strictly ascending distinct keys, including the
+  feed-back of the emitted continuation token (`token_feed`). The binary search inside
+  `page_bounds`, the OS behaviour, digest implementations and allocation are NOT covered
+  here; they are covered by native and differential tests (differential_test.odin compares
+  `page_bounds` with a linear-scan oracle over many sizes, limits and cursors).
 
 Check with `mise exec -- raven-lean prove odin/objectfs/proofs/ObjectFs.lean`
 (or `mise run verify:lean odin/objectfs/proofs/ObjectFs.lean`).
@@ -209,5 +213,172 @@ theorem drain_eq (limit : Nat) (hl : 0 < limit) :
         rw [List.length_drop]
         omega
       simp [drain, hnil, ih _ hlen]
+
+/-! ## Keys, round two: the right inverse and the validity predicate
+
+`joinAll` reconstructs a key from its components (`join1` on a nonempty list). Together with
+`split_join` this makes decomposition and reconstruction mutually inverse: every byte string
+splits, and re-joining the pieces returns the original bytes, so no information is lost by
+`split_slash`. `ValidSplit` is the exact acceptance condition of `split_slash` in `names.odin`:
+a nonempty input, no empty component (`i == start` is rejected) and at most `MAX_SEGMENTS`
+components. -/
+
+def joinAll : List (List Nat) → List Nat
+  | [] => []
+  | s :: rest => join1 s rest
+
+theorem joinAll_cons_cons (s t : List Nat) (ts : List (List Nat)) :
+    joinAll (s :: t :: ts) = s ++ 47 :: joinAll (t :: ts) := by
+  simp [joinAll, join1]
+
+theorem splitAux_ne_nil : ∀ (bs acc : List Nat), splitAux bs acc ≠ []
+  | [], acc => by simp [splitAux]
+  | b :: bs, acc => by
+    by_cases hb : b = 47
+    · simp [splitAux, hb]
+    · simpa [splitAux, hb] using splitAux_ne_nil bs (b :: acc)
+
+theorem joinAll_splitAux : ∀ (bs acc : List Nat), joinAll (splitAux bs acc) = acc.reverse ++ bs
+  | [], acc => by simp [splitAux, joinAll, join1]
+  | b :: bs, acc => by
+    by_cases hb : b = 47
+    · have e : splitAux (b :: bs) acc = acc.reverse :: splitAux bs [] := by
+        simp [splitAux, hb]
+      have ih := joinAll_splitAux bs []
+      rw [e]
+      cases hs : splitAux bs [] with
+      | nil => exact absurd hs (splitAux_ne_nil bs [])
+      | cons t ts =>
+        rw [hs] at ih
+        rw [joinAll_cons_cons, ih]
+        simp [hb]
+    · have e : splitAux (b :: bs) acc = splitAux bs (b :: acc) := by
+        simp [splitAux, hb]
+      rw [e]
+      simp [joinAll_splitAux bs (b :: acc)]
+
+/-- Right inverse: re-joining the components of any byte string returns the string. -/
+theorem joinAll_splitSlash (bs : List Nat) : joinAll (splitSlash bs) = bs := by
+  have := joinAll_splitAux bs []
+  simpa [splitSlash] using this
+
+/-- `split_slash` accepts exactly: a nonempty input, no empty component, at most `m` components
+(`m = MAX_SEGMENTS = 512` in the Odin code). -/
+abbrev ValidSplit (m : Nat) (bs : List Nat) (segs : List (List Nat)) : Prop :=
+  segs = splitSlash bs ∧ bs ≠ [] ∧ (∀ s ∈ segs, s ≠ []) ∧ segs.length ≤ m
+
+/-- An accepted key is reconstructed exactly from its components. -/
+theorem validSplit_join {m : Nat} {bs : List Nat} {segs : List (List Nat)}
+    (h : ValidSplit m bs segs) : joinAll segs = bs := by
+  obtain ⟨hs, _, _, _⟩ := h
+  rw [hs]
+  exact joinAll_splitSlash bs
+
+/-- The empty string is rejected. -/
+theorem validSplit_rejects_empty (m : Nat) (segs : List (List Nat)) : ¬ ValidSplit m [] segs := by
+  intro h
+  obtain ⟨_, hne, _, _⟩ := h
+  exact hne rfl
+
+/-- Any empty component (leading, trailing or doubled slash) is rejected. -/
+theorem validSplit_rejects_empty_component {m : Nat} {bs : List Nat} {segs : List (List Nat)}
+    (hempty : [] ∈ segs) : ¬ ValidSplit m bs segs := by
+  intro h
+  obtain ⟨_, _, hne, _⟩ := h
+  exact hne [] hempty rfl
+
+/-- A leading slash always produces an empty first component, hence is rejected. -/
+theorem validSplit_rejects_leading_slash (m : Nat) (rest : List Nat) (segs : List (List Nat)) :
+    ¬ ValidSplit m (47 :: rest) segs := by
+  intro h
+  obtain ⟨hs, _, hne, _⟩ := h
+  have e : splitSlash (47 :: rest) = [] :: splitAux rest [] := by
+    simp [splitSlash, splitAux]
+  rw [e] at hs
+  exact hne [] (by rw [hs]; simp) rfl
+
+/-- The decomposition of a key is unique: two accepted decompositions of one string agree. -/
+theorem validSplit_unique {m : Nat} {bs : List Nat} {a b : List (List Nat)}
+    (ha : ValidSplit m bs a) (hb : ValidSplit m bs b) : a = b := by
+  obtain ⟨ha1, _, _, _⟩ := ha
+  obtain ⟨hb1, _, _, _⟩ := hb
+  exact ha1.trans hb1.symm
+
+/-! ## Listing limit and cursor selection
+
+`effective_limit` and `pick_cursor` in `names.odin`. -/
+
+def effLimit : Option Nat → Nat
+  | none => 1000
+  | some n => if n < 1000 then n else 1000
+
+theorem effLimit_le (v : Option Nat) : effLimit v ≤ 1000 := by
+  cases v with
+  | none => simp [effLimit]
+  | some n =>
+    by_cases hn : n < 1000
+    · simp [effLimit, hn] <;> omega
+    · simp [effLimit, hn] <;> omega
+
+theorem effLimit_exact (n : Nat) (h : n ≤ 1000) : effLimit (some n) = n := by
+  by_cases hn : n < 1000
+  · simp [effLimit, hn]
+  · simp [effLimit, hn] <;> omega
+
+theorem effLimit_zero : effLimit (some 0) = 0 := effLimit_exact 0 (by omega)
+
+theorem effLimit_default : effLimit none = 1000 := by
+  simp [effLimit]
+
+/-- A request above the cap is served with exactly the cap. -/
+theorem effLimit_capped (n : Nat) (h : 1000 ≤ n) : effLimit (some n) = 1000 := by
+  have hn : ¬ n < 1000 := by omega
+  simp [effLimit, hn]
+
+/-- The cursor is the continuation token when it is nonempty, otherwise `start_after`. -/
+def pickCursor (token startAfter : List Nat) : List Nat :=
+  if token = [] then startAfter else token
+
+theorem pickCursor_token (token startAfter : List Nat) (h : token ≠ []) :
+    pickCursor token startAfter = token := by
+  simp [pickCursor, h]
+
+theorem pickCursor_empty (startAfter : List Nat) : pickCursor [] startAfter = startAfter := by
+  simp [pickCursor]
+
+/-! ## Feeding the emitted token back
+
+`page_continues` states what follows a page when the cursor is the page's last key *within the
+filtered list*. The listing actually returns the last key as `next_token` and the next call
+filters the *whole* list by that token. `after_after` and `token_feed` prove the two views
+agree, so draining by tokens loses and repeats nothing. -/
+
+theorem after_after (c m : Nat) (l : List Nat) (h : c ≤ m) : after m (after c l) = after m l := by
+  unfold after
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    by_cases hm : m < x
+    · have hc : c < x := by omega
+      simp [List.filter_cons, hm, hc, ih]
+    · by_cases hc : c < x <;> simp [List.filter_cons, hm, hc, ih]
+
+/-- If the keys after cursor `c` are `q ++ m :: r` (a page ending at token `m`, remainder `r`),
+then using `m` as the next cursor over the full list yields exactly the remainder `r`. -/
+theorem token_feed (c m : Nat) (q r l : List Nat) (hs : l.Pairwise (· < ·))
+    (hrest : after c l = q ++ m :: r) : after m l = r := by
+  have hsorted : (after c l).Pairwise (· < ·) := by
+    unfold after
+    exact List.Pairwise.filter _ hs
+  have hmem : m ∈ after c l := by
+    rw [hrest]
+    simp
+  have hc : c < m := by
+    unfold after at hmem
+    have h2 := (List.mem_filter.mp hmem).2
+    simpa using h2
+  rw [← after_after c m l (Nat.le_of_lt hc), hrest]
+  rw [hrest] at hsorted
+  exact page_continues q r m hsorted
 
 end ObjectFs

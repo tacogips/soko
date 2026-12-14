@@ -47,6 +47,46 @@ test_endpoint_rejections :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_round2_endpoint_ports_and_mapped_ipv6 :: proc(t: ^testing.T) {
+	// Every embedded dotted IPv4 tail is refused, as in ../http/uri.odin.
+	for url in ([]string{"https://[::ffff:127.0.0.1]", "https://[::ffff:1.2.3.4]:443", "http://[::1.2.3.4]", "http://[64:ff9b::1.2.3.4]"}) {
+		_, e := parse_endpoint(url)
+		testing.expectf(t, e == .Invalid_Endpoint, "%q -> %v", url, e)
+	}
+	// The hex spelling of the same address still parses and is not loopback.
+	p, e := parse_endpoint("https://[::ffff:7f00:1]")
+	testing.expect_value(t, e, Error.None)
+	testing.expect(t, !p.loopback)
+	// Leading-zero and zero ports are refused.
+	for url in ([]string{"https://store.test:0443", "https://store.test:00", "https://store.test:0", "http://127.0.0.1:080"}) {
+		_, e2 := parse_endpoint(url)
+		testing.expectf(t, e2 == .Invalid_Endpoint, "%q -> %v", url, e2)
+	}
+	p, e = parse_endpoint("https://store.test:443")
+	testing.expect_value(t, e, Error.None)
+	testing.expect_value(t, p.port, u16(443))
+}
+
+@(test)
+test_round2_guards :: proc(t: ^testing.T) {
+	// A negative entry bound must not wrap into an unbounded one.
+	w: Walk
+	testing.expect_value(t, walk_init(&w, Walk_Limits{max_pages = 1, max_entries = -1, max_decoded = 1, max_tokens = 1, per_response = 1}, nil, context.allocator), Error.Invalid_Input)
+	testing.expect_value(t, walk_init(&w, Walk_Limits{max_pages = 0}, nil, context.allocator), Error.Invalid_Input)
+	// The received-count arithmetic cannot wrap at the top of the u64 range.
+	testing.expect_value(t, validate_received(Chunk_Expectation{first = 0, last = max(u64)}, 0), Error.Invalid_Input)
+	testing.expect_value(t, validate_received(Chunk_Expectation{first = 2, last = 4}, 3), Error.None)
+	testing.expect_value(t, validate_received(Chunk_Expectation{first = 2, last = 4}, 2), Error.Invalid_Response)
+	// Destination paths are checked without I/O.
+	for d in ([]string{"", "/", "dir/", "a/.", ".", "..", "a/..", "x\x00y"}) {
+		testing.expectf(t, !valid_dest(d), "%q accepted", d)
+	}
+	for d in ([]string{"out", "./out", "/tmp/a/out", "a/b.bin"}) {
+		testing.expectf(t, valid_dest(d), "%q rejected", d)
+	}
+}
+
+@(test)
 test_trust_policy :: proc(t: ^testing.T) {
 	cases := []struct{ url: string, allow: bool, ok: bool }{
 		{"https://store.test", false, true},
@@ -298,7 +338,8 @@ test_status_mapping :: proc(t: ^testing.T) {
 	testing.expect_value(t, fallback_code(.Get_Object, 404), "NoSuchKey")
 	testing.expect_value(t, fallback_code(.Head_Bucket, 404), "NoSuchBucket")
 	testing.expect_value(t, fallback_code(.Get_Object, 412), "PreconditionFailed")
-	testing.expect_value(t, fallback_code(.Get_Object, 403), "UnknownError")
+	testing.expect_value(t, fallback_code(.Get_Object, 403), "AccessDenied")
+	testing.expect_value(t, fallback_code(.Get_Object, 304), "NotModified")
 	testing.expect_value(t, fallback_code(.Get_Object, 416), "UnknownError")
 }
 

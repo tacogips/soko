@@ -1,6 +1,6 @@
 # Signed S3 client for Bukko
 
-Design only. The invariants below were reviewed against the local contracts. Implementation and verification remain pending. Target macOS, Odin dev-2026-12, Odin core and OS APIs only. No curl, Rust runtime or external services.
+The invariants below were reviewed against the local contracts and are implemented; see `implementation.md` for status and `review.md` for the review findings. Target macOS, Odin dev-2026-12, Odin core and OS APIs only. No curl, Rust runtime or external services.
 
 ## Scope and ownership
 

@@ -113,15 +113,24 @@ md5_final :: proc(c: ^Md5_Context) -> (out: [16]u8) {
 
 HEX_DIGITS :: "0123456789abcdef"
 
-// Lowercase hex of `data` in memory owned by the caller.
-hex_lower :: proc(data: []u8, allocator: runtime.Allocator) -> string {
-	out := make([]u8, len(data) * 2, allocator)
+// Lowercase hex of `data` in memory owned by the caller; an allocation failure is returned.
+hex_lower_checked :: proc(data: []u8, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	out, aerr := make([]u8, len(data) * 2, allocator)
+	if aerr != .None {
+		return "", aerr
+	}
 	digits := HEX_DIGITS
 	for b, i in data {
 		out[i * 2] = digits[b >> 4]
 		out[i * 2 + 1] = digits[b & 0xf]
 	}
-	return string(out)
+	return string(out), .None
+}
+
+// Convenience form for tests and callers that cannot fail; empty on allocation failure.
+hex_lower :: proc(data: []u8, allocator: runtime.Allocator) -> string {
+	s, _ := hex_lower_checked(data, allocator)
+	return s
 }
 
 // Running MD5 and SHA-256 over the exact bytes successfully copied. `size` is the byte count;

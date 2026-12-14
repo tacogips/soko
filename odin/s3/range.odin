@@ -133,7 +133,7 @@ validate_range_head :: proc(status: int, h: []Header_Pair, e: Chunk_Expectation)
 
 // validate_received requires the exact decoded count.
 validate_received :: proc "contextless" (e: Chunk_Expectation, received: u64) -> Error {
-	if e.last < e.first { return .Invalid_Input }
+	if e.last < e.first || e.last == max(u64) { return .Invalid_Input }
 	if received != e.last - e.first + 1 { return .Invalid_Response }
 	return .None
 }

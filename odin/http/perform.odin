@@ -17,10 +17,14 @@ perform_with :: proc(
 	resp: Response,
 	fail: Failure,
 ) {
+	// Dialers allocate their connection state from the caller's allocator.
+	// (TLS worker threads always use a thread-safe allocator instead.)
+	context.allocator = allocator
 	r := req
 	target, terr := parse_uri(r.uri, r.allow_plain)
 	if terr != .None { return {}, Failure{err = terr, phase = .Validate} }
-	limits := normalize_limits(r.limits)
+	limits, lerr := normalize_limits(r.limits)
+	if lerr != .None { return {}, Failure{err = lerr, phase = .Validate} }
 	r.limits = limits
 	body_len := source_len(r.source)
 	if body_len > limits.max_upload { return {}, Failure{err = .Limit, phase = .Validate} }
@@ -34,7 +38,11 @@ perform_with :: proc(
 	defer delete(head_bytes, allocator)
 	if dialer.dial == nil { return {}, Failure{err = .Connect, phase = .Dial} }
 
-	conn, derr, dphase := dialer.dial(dialer.user, &target, limits)
+	// The connect budget (resolution, TCP and TLS) is nested inside the
+	// request budget, which runs from the start of this call.
+	dial_limits := limits
+	dial_limits.connect = min(limits.connect, limits.request)
+	conn, derr, dphase := dialer.dial(dialer.user, &target, dial_limits)
 	if derr != .None { return {}, Failure{err = derr, phase = dphase} }
 	defer if conn.close != nil { conn.close(conn.user) }
 	return exchange(&conn, &r, head_bytes, allocator)

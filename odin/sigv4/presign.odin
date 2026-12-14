@@ -131,6 +131,9 @@ presign_impl :: proc(
 		buf_put_byte(&host, '.')
 	}
 	buf_put_string(&host, parts.authority)
+	if host.err != .None {return "", host.err}
+	// Prefixing a bucket can exceed DNS bounds or invalidate an IP literal.
+	if !valid_authority(buf_string(&host)) {return "", .Invalid_Authority}
 
 	buf_put_string(&path, base)
 	buf_put_byte(&path, '/')

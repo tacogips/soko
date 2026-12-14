@@ -91,13 +91,21 @@ default_limits :: proc() -> Limits {
 	}
 }
 
-normalize_limits :: proc(l: Limits) -> Limits {
+// Zero durations select defaults. Negative durations are invalid input.
+normalize_limits :: proc(l: Limits) -> (Limits, Error) {
 	r := l
 	d := default_limits()
-	if r.connect <= 0 { r.connect = d.connect }
-	if r.request <= 0 { r.request = d.request }
-	if r.idle <= 0 { r.idle = r.request }
-	return r
+	if r.connect < 0 || r.request < 0 || r.idle < 0 { return r, .Invalid_Input }
+	if r.connect == 0 { r.connect = d.connect }
+	if r.request == 0 { r.request = d.request }
+	if r.idle == 0 { r.idle = r.request }
+	return r, .None
+}
+
+// now + d on the monotonic clock without signed overflow.
+deadline_add :: proc "contextless" (now: i64, d: time.Duration) -> (deadline: i64, ok: bool) {
+	if now < 0 || d < 0 || i64(d) > max(i64) - now { return 0, false }
+	return now + i64(d), true
 }
 
 // Region of an open regular file. The caller owns the descriptor.

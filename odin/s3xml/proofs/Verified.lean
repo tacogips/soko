@@ -76,6 +76,18 @@ theorem u16_bound_ok : 9 ≤ 65535 := by decide
 theorem u32_bound_ok : 9 ≤ 4294967295 := by decide
 theorem u64_bound_ok : 9 ≤ 18446744073709551615 := by decide
 
+/-! ### Numeric character reference guard (bases 10 and 16)
+
+`parser.odin decode_reference` guards `v > (0x10FFFF - d) / base` for base 10 and 16. -/
+
+theorem ref_guard_dec (a d : Nat) (hd : d < 10) :
+    a ≤ (0x10FFFF - d) / 10 ↔ 10 * a + d ≤ 0x10FFFF := by
+  omega
+
+theorem ref_guard_hex (a d : Nat) (hd : d < 16) :
+    a ≤ (0x10FFFF - d) / 16 ↔ 16 * a + d ≤ 0x10FFFF := by
+  omega
+
 /-! ## 3. Entity decoding inverts escaping -/
 
 /-- Spelling of the escape of one scalar: `& < > " '` by named reference, CR as `&#13;`. -/
@@ -138,6 +150,50 @@ theorem esc_roundtrip : ∀ s : List Nat, XmlDec (esc s) s
                 show XmlDec (escChar c ++ esc s) (c :: s)
                 rw [e]
                 exact XmlDec.lit h38 ih
+
+/-- The decoding relation is functional: a given spelling has exactly one decoded text,
+so the parser's deterministic single pass is the only possible reading. -/
+theorem xmlDec_unique {x t₁ t₂ : List Nat} (h₁ : XmlDec x t₁) (h₂ : XmlDec x t₂) :
+    t₁ = t₂ := by
+  induction h₁ generalizing t₂ with
+  | nil => cases h₂; rfl
+  | lit hc _ ih =>
+    cases h₂ with
+    | lit _ h => rw [ih h]
+    | amp _ => exact absurd rfl hc
+    | lt _ => exact absurd rfl hc
+    | gt _ => exact absurd rfl hc
+    | quot _ => exact absurd rfl hc
+    | apos _ => exact absurd rfl hc
+    | cr _ => exact absurd rfl hc
+  | amp _ ih =>
+    cases h₂ with
+    | lit hc _ => exact absurd rfl hc
+    | amp h => rw [ih h]
+  | lt _ ih =>
+    cases h₂ with
+    | lit hc _ => exact absurd rfl hc
+    | lt h => rw [ih h]
+  | gt _ ih =>
+    cases h₂ with
+    | lit hc _ => exact absurd rfl hc
+    | gt h => rw [ih h]
+  | quot _ ih =>
+    cases h₂ with
+    | lit hc _ => exact absurd rfl hc
+    | quot h => rw [ih h]
+  | apos _ ih =>
+    cases h₂ with
+    | lit hc _ => exact absurd rfl hc
+    | apos h => rw [ih h]
+  | cr _ ih =>
+    cases h₂ with
+    | lit hc _ => exact absurd rfl hc
+    | cr h => rw [ih h]
+
+/-- Escaping then decoding yields only the original text. -/
+theorem esc_decode_unique {s t : List Nat} (h : XmlDec (esc s) t) : t = s :=
+  xmlDec_unique h (esc_roundtrip s)
 
 /-- The six reference spellings are pairwise prefix-free, so the decoder's choice at
 `&` is unique. -/

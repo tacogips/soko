@@ -27,6 +27,7 @@ Endpoint_Parts :: struct {
 
 parse_u16_port :: proc "contextless" (s: string) -> (p: u16, ok: bool) {
 	if len(s) == 0 || len(s) > 5 { return 0, false }
+	if len(s) > 1 && s[0] == '0' { return 0, false } // no leading zeros
 	v := 0
 	for c in transmute([]u8)s {
 		if c < '0' || c > '9' { return 0, false }
@@ -108,8 +109,9 @@ groups_of :: proc "contextless" (part: string, allow_v4: bool, out: ^[8]u16, n: 
 	return true
 }
 
-// parse_ipv6 parses the text between brackets. Zones and mapped-v4 mixtures
-// beyond the standard dotted tail are rejected.
+// parse_ipv6 parses the text between brackets. Zones and every embedded dotted
+// IPv4 tail (including mapped ::ffff:a.b.c.d) are rejected, matching
+// ../http/uri.odin which refuses them on every request.
 parse_ipv6 :: proc "contextless" (s: string) -> (g: [8]u16, ok: bool) {
 	if len(s) < 2 { return {}, false }
 	dbl := -1
@@ -124,13 +126,13 @@ parse_ipv6 :: proc "contextless" (s: string) -> (g: [8]u16, ok: bool) {
 	}
 	if dbl < 0 {
 		n := 0
-		if !groups_of(s, true, &g, &n) || n != 8 { return {}, false }
+		if !groups_of(s, false, &g, &n) || n != 8 { return {}, false }
 		return g, true
 	}
 	hd, tl: [8]u16
 	hn, tn: int
 	if !groups_of(s[:dbl], false, &hd, &hn) { return {}, false }
-	if !groups_of(s[dbl + 2:], true, &tl, &tn) { return {}, false }
+	if !groups_of(s[dbl + 2:], false, &tl, &tn) { return {}, false }
 	if hn + tn > 7 { return {}, false }
 	for i in 0 ..< hn { g[i] = hd[i] }
 	for i in 0 ..< tn { g[8 - tn + i] = tl[i] }
@@ -423,8 +425,12 @@ build_target :: proc(
 		// The bucket may contain dots: validate the combined label set (host
 		// without port) before building the authority.
 		if len(bucket) + 1 + len(p.host) > 253 { return {}, .Invalid_Endpoint }
-		combined := strings.concatenate({bucket, ".", p.host}, context.temp_allocator)
-		if !valid_dns_name(combined) { return {}, .Invalid_Endpoint }
+		cbuf: [253]u8 // length bounded by the check above
+		n := copy(cbuf[:], transmute([]u8)bucket)
+		cbuf[n] = '.'
+		n += 1
+		n += copy(cbuf[n:], transmute([]u8)p.host)
+		if !valid_dns_name(string(cbuf[:n])) { return {}, .Invalid_Endpoint }
 		sigv4.buf_put_string(&host_b, bucket)
 		sigv4.buf_put_byte(&host_b, '.')
 		sigv4.buf_put_string(&host_b, p.authority)

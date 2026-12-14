@@ -1,6 +1,6 @@
 # S3 client XML codec
 
-Design review against the local Rust contracts. Implementation, proofs, model checks and fixture runs are pending.
+The implemented contract and verification scope are documented in [implementation.md](implementation.md).
 
 ## Scope and ownership
 

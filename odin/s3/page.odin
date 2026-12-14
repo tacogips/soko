@@ -53,10 +53,12 @@ default_walk_limits :: proc "contextless" (c: Config) -> Walk_Limits {
 // against the token budget and participates in cycle detection.
 walk_init :: proc(w: ^Walk, limits: Walk_Limits, initial: Maybe(string), allocator: mem.Allocator) -> Error {
 	w^ = {}
-	if limits.max_pages <= 0 { return .Invalid_Input }
+	if limits.max_pages <= 0 || limits.max_entries < 0 { return .Invalid_Input }
 	w.limits = limits
 	w.allocator = allocator
-	w.seen = make([dynamic]string, 0, 4, allocator)
+	seen, merr := make([dynamic]string, 0, 4, allocator)
+	if merr != nil { w^ = {}; return .Allocation }
+	w.seen = seen
 	if tok, ok := initial.?; ok {
 		if e := walk_remember(w, tok); e != .None {
 			walk_destroy(w)

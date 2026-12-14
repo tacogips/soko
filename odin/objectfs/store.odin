@@ -14,6 +14,7 @@ package objectfs
 
 import "base:runtime"
 import "core:c"
+import "core:crypto/sha2"
 import "core:strings"
 import "core:sync"
 
@@ -50,7 +51,7 @@ Fault :: struct {
 	short_write_max: int, // when > 0 each write call transfers at most this many bytes
 	eintr_writes:    int, // leading write attempts that behave as EINTR
 	zero_write_once: bool, // one write that reports zero progress
-	deny_cleanup:    bool, // the next stage cleanup fails and leaves the stage in place
+	deny_cleanup:    int, // number of upcoming stage cleanups that fail and leave the stage in place
 	collide_name:    string, // staging name (STAGE_NAME_LEN bytes) returned first
 	collide_times:   int,
 	on_source_chunk: proc(user: rawptr), // called after each chunk is read from a put_file source
@@ -63,7 +64,7 @@ Store :: struct {
 	default_bucket: string,
 	allocator:      runtime.Allocator,
 	mu:             sync.Mutex, // serializes directory creation and commit/unlink steps
-	last_failure:   Error, // primary error when Cleanup_Failed replaces it
+	fault_mu:       sync.Mutex, // guards the counters inside `fault` (test-only state)
 	fault:          Fault,
 }
 
@@ -222,6 +223,7 @@ open_dir_at :: proc(parent: c.int, name: string) -> (fd: c.int, err: Error) {
 	if !ok {
 		return -1, .Invalid_Input
 	}
+	attempts := 0
 	for {
 		fd = sys_openat(parent, cs, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 		if fd >= 0 {
@@ -236,6 +238,12 @@ open_dir_at :: proc(parent: c.int, name: string) -> (fd: c.int, err: Error) {
 			if serr == .None {
 				if is_lnk(st) {
 					return -1, .Access_Denied
+				}
+				if is_dir(st) && attempts < 3 {
+					// The entry became a directory between the failed open and the check
+					// (a link was replaced concurrently): open it again.
+					attempts += 1
+					continue
 				}
 				return -1, .Not_Directory
 			}
@@ -281,8 +289,10 @@ each_entry :: proc(dir: c.int, ctx: rawptr, visit: Name_Visitor) -> Error {
 		return .Io
 	}
 	defer sys_closedir(dp) // also closes d
-	clear_errno()
 	for {
+		// readdir signals both end-of-stream and failure with nil; errno tells them apart, so it
+		// is cleared right before each call (a visitor that allocates may leave it set).
+		clear_errno()
 		ent := sys_readdir(dp)
 		if ent == nil {
 			break
@@ -365,8 +375,12 @@ mkdir_at :: proc(parent: c.int, name: string) -> (created: bool, err: Error) {
 // creating missing directories with mkdirat and reopening them with the same flags. Existing
 // components must be spelled exactly. Returns an owned descriptor (never `start` itself).
 // Callers that create hold Store.mu.
+//
+// A non-directory component is Access_Denied when `create` or `required` is set (the root, the
+// bucket and every component the caller needs to exist: Rust `ensure_plain_dir`), and
+// Not_Found otherwise (the parent segments of a key inside a bucket: absence of the object).
 @(private)
-walk_dirs :: proc(start: c.int, comps: []string, create: bool) -> (fd: c.int, err: Error) {
+walk_dirs :: proc(start: c.int, comps: []string, create: bool, required := false) -> (fd: c.int, err: Error) {
 	cur, derr := reopen_dir(start)
 	if derr != .None {
 		return -1, derr
@@ -385,7 +399,7 @@ walk_dirs :: proc(start: c.int, comps: []string, create: bool) -> (fd: c.int, er
 		}
 		if e == .Not_Directory {
 			sys_close(cur)
-			if create {
+			if create || required {
 				return -1, .Access_Denied
 			}
 			return -1, .Not_Found
@@ -414,13 +428,13 @@ walk_dirs :: proc(start: c.int, comps: []string, create: bool) -> (fd: c.int, er
 // Opens an existing regular file for reading. The same descriptor serves metadata, hashing and
 // data. Directory => Not_Found; link/special => Access_Denied; never blocks on FIFOs.
 @(private)
-open_object :: proc(parent: c.int, name: string) -> (fd: c.int, st: Stat, err: Error) {
+open_object :: proc(parent: c.int, name: string, dir_err := Error.Not_Found) -> (fd: c.int, st: Stat, err: Error) {
 	lst, lerr := lstat_at(parent, name)
 	if lerr != .None {
 		return -1, st, lerr
 	}
 	if is_dir(lst) {
-		return -1, st, .Not_Found
+		return -1, st, dir_err
 	}
 	if !is_reg(lst) {
 		return -1, st, .Access_Denied
@@ -455,11 +469,15 @@ open_object :: proc(parent: c.int, name: string) -> (fd: c.int, st: Stat, err: E
 	}
 	if is_dir(st) {
 		sys_close(fd)
-		return -1, st, .Not_Found
+		return -1, st, dir_err
 	}
 	if !is_reg(st) {
 		sys_close(fd)
 		return -1, st, .Access_Denied
+	}
+	if st.size < 0 {
+		sys_close(fd) // every later u64(st.size) conversion relies on this check
+		return -1, st, .Io
 	}
 	return fd, st, .None
 }
@@ -470,6 +488,8 @@ open_object :: proc(parent: c.int, name: string) -> (fd: c.int, st: Stat, err: E
 
 @(private)
 fault_fires :: proc(s: ^Store, p: Fault_Point) -> bool {
+	sync.mutex_lock(&s.fault_mu)
+	defer sync.mutex_unlock(&s.fault_mu)
 	f := &s.fault
 	if f.point != p || f.remaining <= 0 {
 		return false
@@ -480,6 +500,47 @@ fault_fires :: proc(s: ^Store, p: Fault_Point) -> bool {
 	}
 	f.remaining -= 1
 	return true
+}
+
+// Consumes one pending cleanup denial.
+@(private)
+fault_deny_cleanup :: proc(s: ^Store) -> bool {
+	sync.mutex_lock(&s.fault_mu)
+	defer sync.mutex_unlock(&s.fault_mu)
+	if s.fault.deny_cleanup > 0 {
+		s.fault.deny_cleanup -= 1
+		return true
+	}
+	return false
+}
+
+// Consumes the leading write faults: (interrupted attempt, zero-progress write, size cap).
+@(private)
+fault_write_step :: proc(s: ^Store) -> (eintr: bool, zero: bool, max_n: int) {
+	sync.mutex_lock(&s.fault_mu)
+	defer sync.mutex_unlock(&s.fault_mu)
+	max_n = s.fault.short_write_max
+	if s.fault.eintr_writes > 0 {
+		s.fault.eintr_writes -= 1
+		return true, false, max_n
+	}
+	if s.fault.zero_write_once {
+		s.fault.zero_write_once = false
+		return false, true, max_n
+	}
+	return false, false, max_n
+}
+
+@(private)
+fault_collide :: proc(s: ^Store, out: []u8) -> bool {
+	sync.mutex_lock(&s.fault_mu)
+	defer sync.mutex_unlock(&s.fault_mu)
+	if s.fault.collide_times > 0 && len(s.fault.collide_name) == STAGE_NAME_LEN {
+		s.fault.collide_times -= 1
+		copy(out, s.fault.collide_name)
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------------------
@@ -534,11 +595,11 @@ store_open :: proc(
 	if !split_rel(root_rel, &segs) {
 		return nil, .Invalid_Input
 	}
-	rfd, e := walk_dirs(base.fd, segs.items[:segs.n], !read_only)
+	rfd, e := walk_dirs(base.fd, segs.items[:segs.n], !read_only, true)
 	if e != .None {
 		return nil, e
 	}
-	bfd, e2 := walk_dirs(rfd, []string{default_bucket}, !read_only)
+	bfd, e2 := walk_dirs(rfd, []string{default_bucket}, !read_only, true)
 	if e2 != .None {
 		sys_close(rfd)
 		return nil, e2
@@ -549,10 +610,16 @@ store_open :: proc(
 		sys_close(rfd)
 		return nil, .Out_Of_Memory
 	}
+	name, cerr := clone_checked(default_bucket, allocator)
+	if cerr != .None {
+		free(p, allocator)
+		sys_close(rfd)
+		return nil, cerr
+	}
 	p.root_fd = rfd
 	p.read_only = read_only
 	p.allocator = allocator
-	p.default_bucket = strings.clone(default_bucket, allocator)
+	p.default_bucket = name
 	return p, .None
 }
 
@@ -619,13 +686,42 @@ pread_full :: proc(s: ^Store, fd: c.int, dst: []u8, pos: u64) -> Error {
 	return .None
 }
 
+// Copies `s` into memory owned by the caller; allocation failure is reported, never ignored.
 @(private)
-stat_etag :: proc(st: ^Stat, allocator: runtime.Allocator) -> string {
-	src := stat_etag_source(st.ino, u64(st.size), st.mtim.sec, st.mtim.nsec, allocator)
-	defer delete(src, allocator)
-	full := sha256_hex(transmute([]u8)src, allocator)
-	defer delete(full, allocator)
-	return strings.clone(full[:32], allocator)
+clone_checked :: proc(s: string, allocator: runtime.Allocator) -> (out: string, err: Error) {
+	c, aerr := strings.clone(s, allocator)
+	if aerr != .None {
+		return "", .Out_Of_Memory
+	}
+	return c, .None
+}
+
+@(private)
+hex_checked :: proc(data: []u8, allocator: runtime.Allocator) -> (out: string, err: Error) {
+	h, aerr := hex_lower_checked(data, allocator)
+	if aerr != .None {
+		return "", .Out_Of_Memory
+	}
+	return h, .None
+}
+
+// Stat-derived ETag of a large object. Everything but the result is on the stack.
+@(private)
+stat_etag :: proc(st: ^Stat, allocator: runtime.Allocator) -> (etag: string, err: Error) {
+	src: [STAT_SOURCE_MAX]u8
+	n := stat_etag_source_into(src[:], st.ino, u64(st.size), st.mtim.sec, st.mtim.nsec)
+	sum: [32]u8
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, src[:n])
+	sha2.final(&ctx, sum[:])
+	full: [64]u8
+	digits := HEX_DIGITS
+	for b, i in sum {
+		full[i * 2] = digits[b >> 4]
+		full[i * 2 + 1] = digits[b & 0xf]
+	}
+	return clone_checked(string(full[:32]), allocator)
 }
 
 // ETag of an open regular file: MD5 of the whole object through 4 MiB, otherwise the
@@ -633,9 +729,12 @@ stat_etag :: proc(st: ^Stat, allocator: runtime.Allocator) -> string {
 @(private)
 etag_of_open :: proc(s: ^Store, fd: c.int, st: ^Stat, allocator: runtime.Allocator) -> (etag: string, err: Error) {
 	if u64(st.size) > MD5_ETAG_MAX_BYTES {
-		return stat_etag(st, allocator), .None
+		return stat_etag(st, allocator)
 	}
-	buf := make([]u8, TRANSFER_CHUNK, allocator)
+	buf, aerr := make([]u8, TRANSFER_CHUNK, allocator)
+	if aerr != .None {
+		return "", .Out_Of_Memory
+	}
 	defer delete(buf, allocator)
 	ctx: Md5_Context
 	md5_init(&ctx)
@@ -652,7 +751,7 @@ etag_of_open :: proc(s: ^Store, fd: c.int, st: ^Stat, allocator: runtime.Allocat
 		pos += u64(n)
 	}
 	sum := md5_final(&ctx)
-	return hex_lower(sum[:], allocator), .None
+	return hex_checked(sum[:], allocator)
 }
 
 @(private)
@@ -670,9 +769,14 @@ build_meta :: proc(
 	if e != .None {
 		return {}, e
 	}
+	ct, cerr := clone_checked(content_type, allocator)
+	if cerr != .None {
+		delete(etag, allocator)
+		return {}, cerr
+	}
 	meta.size = u64(st.size)
 	meta.etag = etag
-	meta.content_type = strings.clone(content_type, allocator)
+	meta.content_type = ct
 	meta.last_modified = last_modified_seconds(st.mtim.sec)
 	return meta, .None
 }
@@ -689,7 +793,7 @@ open_scoped_object :: proc(sc: Scope, key: string) -> (fd: c.int, st: Stat, err:
 		return -1, st, .Invalid_Input
 	}
 	s := sc.store
-	bfd, e := walk_dirs(s.root_fd, []string{sc.bucket}, false)
+	bfd, e := walk_dirs(s.root_fd, []string{sc.bucket}, false, true)
 	if e != .None {
 		return -1, st, e
 	}
@@ -757,8 +861,9 @@ object_get :: proc(
 	}
 	buf: []u8
 	if length > 0 {
-		buf = make([]u8, int(length), allocator)
-		if buf == nil {
+		aerr: runtime.Allocator_Error
+		buf, aerr = make([]u8, int(length), allocator)
+		if aerr != .None {
 			object_meta_destroy(&m, allocator)
 			return {}, nil, .Out_Of_Memory
 		}
@@ -841,7 +946,11 @@ object_stream :: proc(
 	if merr != .None {
 		return {}, merr
 	}
-	buf := make([]u8, TRANSFER_CHUNK, allocator)
+	buf, aerr := make([]u8, TRANSFER_CHUNK, allocator)
+	if aerr != .None {
+		object_meta_destroy(&m, allocator)
+		return {}, .Out_Of_Memory
+	}
 	defer delete(buf, allocator)
 	ctx := Stream_Ctx {
 		sink = sink,
@@ -852,6 +961,39 @@ object_stream :: proc(
 		return {}, serr
 	}
 	return m, .None
+}
+
+@(private)
+Remnant_Ctx :: struct {
+	n: int,
+}
+
+@(private)
+remnant_visit :: proc(ctx: rawptr, name: string) -> bool {
+	rc := cast(^Remnant_Ctx)ctx
+	if is_reserved_name(name) {
+		rc.n += 1
+	}
+	return false
+}
+
+// Diagnostics for replay and operators: the number of hidden staging entries (`.soko-tmp-*`,
+// left behind only when Cleanup_Failed was reported) directly inside the bucket directory.
+// An absent bucket has none; a denied or non-directory bucket is an error.
+object_bucket_remnants :: proc(sc: Scope) -> (n: int, err: Error) {
+	bfd, e := walk_dirs(sc.store.root_fd, []string{sc.bucket}, false, true)
+	if e == .Not_Found {
+		return 0, .None
+	}
+	if e != .None {
+		return 0, e
+	}
+	defer sys_close(bfd)
+	rc := Remnant_Ctx{}
+	if ee := each_entry(bfd, &rc, remnant_visit); ee != .None {
+		return 0, ee
+	}
+	return rc.n, .None
 }
 
 // ---------------------------------------------------------------------------------------
@@ -869,7 +1011,7 @@ object_delete :: proc(sc: Scope, key: string) -> Error {
 	if validate_key(key, &segs) != .None {
 		return .Invalid_Input
 	}
-	bfd, e := walk_dirs(s.root_fd, []string{sc.bucket}, false)
+	bfd, e := walk_dirs(s.root_fd, []string{sc.bucket}, false, true)
 	if e == .Not_Found {
 		return .None
 	}
@@ -953,9 +1095,8 @@ create_stage :: proc(s: ^Store, parent: c.int) -> (st: Stage, err: Error) {
 	st.fd = -1
 	st.parent = parent
 	for _ in 0 ..< 64 {
-		if s.fault.collide_times > 0 && len(s.fault.collide_name) == STAGE_NAME_LEN {
-			s.fault.collide_times -= 1
-			copy(st.name[:STAGE_NAME_LEN], s.fault.collide_name)
+		if fault_collide(s, st.name[:STAGE_NAME_LEN]) {
+			// the injected name was used
 		} else {
 			rnd: [8]u8
 			sys_arc4random_buf(&rnd[0], 8)
@@ -992,8 +1133,7 @@ cleanup_stage :: proc(s: ^Store, st: ^Stage) -> Error {
 		sys_close(st.fd)
 		st.fd = -1
 	}
-	if s.fault.deny_cleanup {
-		s.fault.deny_cleanup = false
+	if fault_deny_cleanup(s) {
 		return .Cleanup_Failed // injected denial: the stage stays behind and is reported
 	}
 	for {
@@ -1019,15 +1159,14 @@ write_all :: proc(s: ^Store, fd: c.int, data: []u8) -> Error {
 	off := 0
 	for off < len(data) {
 		n := len(data) - off
-		if s.fault.short_write_max > 0 && n > s.fault.short_write_max {
-			n = s.fault.short_write_max
+		eintr, zero, max_n := fault_write_step(s)
+		if max_n > 0 && n > max_n {
+			n = max_n
 		}
-		if s.fault.eintr_writes > 0 {
-			s.fault.eintr_writes -= 1
+		if eintr {
 			continue // behaves as an interrupted call that is retried
 		}
-		if s.fault.zero_write_once {
-			s.fault.zero_write_once = false
+		if zero {
 			return .Io // zero progress
 		}
 		if fault_fires(s, .Write) {
@@ -1056,11 +1195,18 @@ finish_stage :: proc(s: ^Store, st: ^Stage, out: ^Stat) -> Error {
 	if fault_fires(s, .Sync) {
 		return .Io
 	}
-	if sys_fsync(st.fd) != 0 {
-		return map_errno(last_errno())
+	for sys_fsync(st.fd) != 0 {
+		if e := last_errno(); e != EINTR {
+			return map_errno(e)
+		}
 	}
-	if sys_fstat(st.fd, out) != 0 {
-		return map_errno(last_errno())
+	for sys_fstat(st.fd, out) != 0 {
+		if e := last_errno(); e != EINTR {
+			return map_errno(e)
+		}
+	}
+	if out.size < 0 {
+		return .Io
 	}
 	fd := st.fd
 	st.fd = -1
@@ -1163,11 +1309,15 @@ put_internal :: proc(
 	use_fd: bool,
 	content_type: string,
 	allocator: runtime.Allocator,
+	primary: ^Error,
 ) -> (
 	res: Put_Result,
 	err: Error,
 ) {
 	s := sc.store
+	if primary != nil {
+		primary^ = .None
+	}
 	if s.read_only {
 		return {}, .Read_Only
 	}
@@ -1194,17 +1344,21 @@ put_internal :: proc(
 	res, err = write_stage(sc, key, name, data, src_fd, use_fd, content_type, allocator, &stage)
 	if err != .None {
 		put_result_destroy(&res, allocator)
-		return {}, abort_stage(s, &stage, err)
+		return {}, abort_stage(s, &stage, err, primary)
 	}
 	return res, .None
 }
 
 // Resolve cleanup before returning. A deferred assignment cannot change a
-// previously evaluated return value.
+// previously evaluated return value. When the stage cannot be removed the call reports
+// Cleanup_Failed and stores its own primary error through the caller supplied `primary`
+// (per-call state: concurrent callers on one Store never share it).
 @(private)
-abort_stage :: proc(s: ^Store, stage: ^Stage, cause: Error) -> Error {
+abort_stage :: proc(s: ^Store, stage: ^Stage, cause: Error, primary: ^Error) -> Error {
 	if cleanup_stage(s, stage) != .None {
-		s.last_failure = cause
+		if primary != nil {
+			primary^ = cause
+		}
 		return .Cleanup_Failed
 	}
 	return cause
@@ -1219,8 +1373,9 @@ write_stage :: proc(
 	parent := stage.parent
 	buf: []u8
 	if use_fd {
-		buf = make([]u8, TRANSFER_CHUNK, allocator)
-		if buf == nil {
+		aerr: runtime.Allocator_Error
+		buf, aerr = make([]u8, TRANSFER_CHUNK, allocator)
+		if aerr != .None {
 			return {}, .Out_Of_Memory
 		}
 	}
@@ -1277,17 +1432,31 @@ write_stage :: proc(
 		return {}, .Io
 	}
 
-	// Prepare every owned result before the publication point.
+	// Prepare every owned result before the publication point. Any allocation failure fails
+	// the operation here, so nothing is published with missing metadata; the caller releases
+	// the partial result and the stage.
 	sums := digests_final(&dg)
-	res.id.bucket = strings.clone(sc.bucket, allocator)
-	res.id.key = strings.clone(key, allocator)
 	res.size = dg.size
-	res.sha256 = hex_lower(sums.sha[:], allocator)
-	res.content_type = strings.clone(effective_content_type(content_type), allocator)
+	perr: Error
+	if res.id.bucket, perr = clone_checked(sc.bucket, allocator); perr != .None {
+		return res, perr
+	}
+	if res.id.key, perr = clone_checked(key, allocator); perr != .None {
+		return res, perr
+	}
+	if res.sha256, perr = hex_checked(sums.sha[:], allocator); perr != .None {
+		return res, perr
+	}
+	if res.content_type, perr = clone_checked(effective_content_type(content_type), allocator); perr != .None {
+		return res, perr
+	}
 	if dg.size <= MD5_ETAG_MAX_BYTES {
-		res.etag = hex_lower(sums.md5[:], allocator)
+		res.etag, perr = hex_checked(sums.md5[:], allocator)
 	} else {
-		res.etag = stat_etag(&sst, allocator)
+		res.etag, perr = stat_etag(&sst, allocator)
+	}
+	if perr != .None {
+		return res, perr
 	}
 
 	if cerr := commit_stage(s, stage, parent, name); cerr != .None {
@@ -1297,17 +1466,23 @@ write_stage :: proc(
 }
 
 // Stores `data` under `key`. The ETag is the whole-object MD5 up to 4 MiB.
+//
+// `primary` (optional, owned by the caller, one per call) receives the error that caused the
+// failure when the call returns Cleanup_Failed, i.e. when the operation's own staging file could
+// not be removed; otherwise it is set to None. The same holds for object_put_file and
+// object_export. It is never shared through the Store, so concurrent callers cannot clobber it.
 object_put_bytes :: proc(
 	sc: Scope,
 	key: string,
 	data: []u8,
 	content_type: string,
 	allocator := context.allocator,
+	primary: ^Error = nil,
 ) -> (
 	res: Put_Result,
 	err: Error,
 ) {
-	return put_internal(sc, key, data, -1, false, content_type, allocator)
+	return put_internal(sc, key, data, -1, false, content_type, allocator, primary)
 }
 
 // Stores the regular file at `src_rel` below the trusted `src_dir`, streamed in 64 KiB chunks
@@ -1319,10 +1494,14 @@ object_put_file :: proc(
 	src_rel: string,
 	content_type: string,
 	allocator := context.allocator,
+	primary: ^Error = nil,
 ) -> (
 	res: Put_Result,
 	err: Error,
 ) {
+	if primary != nil {
+		primary^ = .None
+	}
 	if sc.store.read_only {
 		return {}, .Read_Only
 	}
@@ -1338,13 +1517,15 @@ object_put_file :: proc(
 	if e != .None {
 		return {}, e
 	}
-	fd, _, oerr := open_object(pfd, segs.items[segs.n - 1])
+	// A directory is a bad import source (Rust: "source path is not a regular file"), not an
+	// absent object.
+	fd, _, oerr := open_object(pfd, segs.items[segs.n - 1], .Invalid_Input)
 	sys_close(pfd)
 	if oerr != .None {
 		return {}, oerr
 	}
 	defer sys_close(fd)
-	return put_internal(sc, key, nil, fd, true, content_type, allocator)
+	return put_internal(sc, key, nil, fd, true, content_type, allocator, primary)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1373,11 +1554,15 @@ object_export :: proc(
 	dest_dir: Trusted_Dir,
 	dest_rel: string,
 	allocator := context.allocator,
+	primary: ^Error = nil,
 ) -> (
 	meta: Object_Meta,
 	err: Error,
 ) {
 	s := sc.store
+	if primary != nil {
+		primary^ = .None
+	}
 	dsegs: Segments
 	if !split_rel(dest_rel, &dsegs) || dsegs.n == 0 {
 		return {}, .Invalid_Input
@@ -1425,7 +1610,7 @@ object_export :: proc(
 		return {}, serr
 	}
 	if export_err := export_stage(s, &stage, fd, offset, length, dname, allocator); export_err != .None {
-		return {}, abort_stage(s, &stage, export_err)
+		return {}, abort_stage(s, &stage, export_err, primary)
 	}
 	return m, .None
 }
@@ -1435,7 +1620,10 @@ export_stage :: proc(
 	s: ^Store, stage: ^Stage, fd: c.int, offset, length: u64, dname: string, allocator: runtime.Allocator,
 ) -> Error {
 	parent := stage.parent
-	buf := make([]u8, TRANSFER_CHUNK, allocator)
+	buf, aerr := make([]u8, TRANSFER_CHUNK, allocator)
+	if aerr != .None {
+		return .Out_Of_Memory
+	}
 	defer delete(buf, allocator)
 	ec := Export_Ctx {
 		s  = s,

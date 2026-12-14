@@ -360,4 +360,15 @@ theorem canonPath_idem (p : List Nat)
   rw [h1, h2]
   try rfl
 
+-- canonical_path_into supplies the root only when the input path is empty.
+def requestPath (p : List Nat) : List Nat :=
+  canonPath (if p.isEmpty then [47] else p)
+
+theorem requestPath_root : requestPath [] = [47] := by decide
+theorem requestPath_cons (b : Nat) (bs : List Nat) :
+    requestPath (b :: bs) = canonPath (b :: bs) := by rfl
+
+theorem dot_preserved : canonSeg [46] = [46] := by decide
+theorem parent_preserved : canonSeg [46, 46] = [46, 46] := by decide
+
 end SigV4

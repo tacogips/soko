@@ -70,7 +70,8 @@ parse_head_bytes :: proc(raw: []u8, a: mem.Allocator) -> (h: Head, err: Error) {
 		if status_line[12] != ' ' { return {}, .Invalid_Framing }
 		if !valid_field_value(status_line[13:]) { return {}, .Invalid_Framing }
 	}
-	fields := make([dynamic]Field, 0, 16, a)
+	fields, ferr := make([dynamic]Field, 0, 16, a)
+	if ferr != nil { return {}, .Allocation }
 	for {
 		line, lok := next_line(text, &pos)
 		if !lok { delete(fields); return {}, .Invalid_Framing }
@@ -87,7 +88,13 @@ parse_head_bytes :: proc(raw: []u8, a: mem.Allocator) -> (h: Head, err: Error) {
 		_, e := append(&fields, Field{name = line[:colon], value = line[colon + 1:]})
 		if e != nil { delete(fields); return {}, .Allocation }
 	}
-	return Head{status = st, raw = raw, fields = fields[:]}, .None
+	// Exact-sized slice: head_destroy frees len*size bytes, which must equal
+	// what was allocated (a dynamic array's capacity may be larger).
+	exact, eerr := make([]Field, len(fields), a)
+	if eerr != nil { delete(fields); return {}, .Allocation }
+	copy(exact, fields[:])
+	delete(fields)
+	return Head{status = st, raw = raw, fields = exact}, .None
 }
 
 // Frames the response per RFC 9112 subset (design.md invariant 3).
@@ -169,13 +176,21 @@ Decoder :: struct {
 	err:            Error,
 }
 
-decoder_init :: proc(d: ^Decoder, is_head: bool, meta_limit: u64, a: mem.Allocator) {
+decoder_init :: proc(d: ^Decoder, is_head: bool, meta_limit: u64, a: mem.Allocator) -> Error {
 	d^ = {}
 	d.allocator = a
 	d.is_head = is_head
 	d.meta_limit = meta_limit
-	d.head_buf = make([dynamic]u8, 0, 512, a)
-	d.line = make([dynamic]u8, 0, 128, a)
+	err: mem.Allocator_Error
+	d.head_buf, err = make([dynamic]u8, 0, 512, a)
+	if err != nil { return .Allocation }
+	d.line, err = make([dynamic]u8, 0, 128, a)
+	if err != nil {
+		delete(d.head_buf)
+		d.head_buf = nil
+		return .Allocation
+	}
+	return .None
 }
 
 decoder_destroy :: proc(d: ^Decoder) {
@@ -284,16 +299,26 @@ feed_head :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step, data:
 		if n == 2 { return consumed, fail(d, .Invalid_Framing), nil } // blank first line
 		if n < 4 || d.head_buf[n - 4] != '\r' || d.head_buf[n - 3] != '\n' { continue }
 		// Complete head.
-		raw := d.head_buf[:]
+		// The head owns an exactly sized copy so head_destroy frees exactly
+		// what was allocated; head_buf stays decoder-owned and reusable.
+		raw, rerr := make([]u8, len(d.head_buf), d.allocator)
+		if rerr != nil { return consumed, fail(d, .Allocation), nil }
+		copy(raw, d.head_buf[:])
 		h, perr := parse_head_bytes(raw, d.allocator)
-		if perr != .None { return consumed, fail(d, perr), nil }
+		if perr != .None {
+			delete(raw, d.allocator)
+			return consumed, fail(d, perr), nil
+		}
 		if h.status < 200 {
-			if h.status == 101 { delete(h.fields, d.allocator); return consumed, fail(d, .Unsupported_Framing), nil }
+			if h.status == 101 {
+				head_destroy(&h, d.allocator)
+				return consumed, fail(d, .Unsupported_Framing), nil
+			}
 			if head_count(&h, "content-length") > 0 || head_count(&h, "transfer-encoding") > 0 {
-				delete(h.fields, d.allocator)
+				head_destroy(&h, d.allocator)
 				return consumed, fail(d, .Invalid_Framing), nil
 			}
-			delete(h.fields, d.allocator)
+			head_destroy(&h, d.allocator)
 			d.interim += 1
 			if d.interim > MAX_INTERIM { return consumed, fail(d, .Limit), nil }
 			clear(&d.head_buf)
@@ -301,11 +326,10 @@ feed_head :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step, data:
 		}
 		plan, ferr := decide_framing(&h, d.is_head)
 		if ferr != .None {
-			delete(h.fields, d.allocator)
+			head_destroy(&h, d.allocator)
 			return consumed, fail(d, ferr), nil
 		}
-		// Move the buffer into the head; the decoder no longer owns it.
-		d.head_buf = make([dynamic]u8, 0, 0, d.allocator)
+		clear(&d.head_buf)
 		d.head = h
 		d.plan = plan
 		d.phase = .Gate

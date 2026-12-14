@@ -1,5 +1,6 @@
 package http
 
+import "base:runtime"
 import "core:mem"
 
 eq_fold :: proc "contextless" (a, b: string) -> bool {
@@ -71,22 +72,29 @@ build_request_head :: proc(
 	if host_count != 1 || cl_count > 1 { return nil, .Invalid_Input }
 	need_cl := cl_count == 0 && (body_len > 0 || method == .PUT || method == .POST)
 
-	buf := make([dynamic]u8, 0, 512, allocator)
-	ok := true
-	put :: proc(b: ^[dynamic]u8, s: string, ok: ^bool) {
-		if len(b^) + len(s) > MAX_HEAD_BYTES { ok^ = false; return }
-		_, e := append(b, ..transmute([]u8)s)
-		if e != nil { ok^ = false }
-	}
-	put(&buf, method_name(method), &ok)
-	put(&buf, " ", &ok)
-	put(&buf, t.origin, &ok)
-	put(&buf, " HTTP/1.1\r\n", &ok)
+	// Outbound bounds mirror the inbound ones: 64 KiB head, 8 KiB line
+	// (including CRLF), 128 fields (including the two generated ones).
+	generated := 1 + (need_cl ? 1 : 0)
+	if len(headers) + generated > MAX_FIELDS { return nil, .Limit }
+	// "<METHOD> <target> HTTP/1.1\r\n"
+	if len(method_name(method)) + 1 + len(t.origin) + len(" HTTP/1.1\r\n") > MAX_LINE_BYTES { return nil, .Limit }
 	for f in headers {
-		put(&buf, f.name, &ok)
-		put(&buf, ": ", &ok)
-		put(&buf, f.value, &ok)
-		put(&buf, "\r\n", &ok)
+		if len(f.name) + 2 + len(f.value) + 2 > MAX_LINE_BYTES { return nil, .Limit }
+	}
+
+	b: Head_Builder
+	merr: runtime.Allocator_Error
+	b.buf, merr = make([dynamic]u8, 0, 512, allocator)
+	if merr != nil { return nil, .Allocation }
+	head_put(&b, method_name(method))
+	head_put(&b, " ")
+	head_put(&b, t.origin)
+	head_put(&b, " HTTP/1.1\r\n")
+	for f in headers {
+		head_put(&b, f.name)
+		head_put(&b, ": ")
+		head_put(&b, f.value)
+		head_put(&b, "\r\n")
 	}
 	if need_cl {
 		digits: [20]u8
@@ -94,15 +102,30 @@ build_request_head :: proc(
 		v := body_len
 		if v == 0 { digits[0] = '0'; n = 1 }
 		for v > 0 { digits[n] = u8('0' + v % 10); n += 1; v /= 10 }
-		put(&buf, "Content-Length: ", &ok)
-		for i := n - 1; i >= 0; i -= 1 { put(&buf, string(digits[i:i + 1]), &ok) }
-		put(&buf, "\r\n", &ok)
+		head_put(&b, "Content-Length: ")
+		for i := n - 1; i >= 0; i -= 1 { head_put(&b, string(digits[i:i + 1])) }
+		head_put(&b, "\r\n")
 	}
-	put(&buf, "Connection: close\r\n\r\n", &ok)
-	if !ok {
-		delete(buf)
-		// Distinguish oversize from allocation failure conservatively as Limit.
-		return nil, .Limit
-	}
-	return buf[:], .None
+	head_put(&b, "Connection: close\r\n\r\n")
+	defer delete(b.buf)
+	if b.err != .None { return nil, b.err }
+	// Hand out an exactly sized slice so `delete(head, allocator)` frees the
+	// same byte count that was allocated.
+	out, oerr := make([]u8, len(b.buf), allocator)
+	if oerr != nil { return nil, .Allocation }
+	copy(out, b.buf[:])
+	return out, .None
+}
+
+@(private = "file")
+Head_Builder :: struct {
+	buf: [dynamic]u8,
+	err: Error,
+}
+
+@(private = "file")
+head_put :: proc(b: ^Head_Builder, s: string) {
+	if b.err != .None { return }
+	if len(b.buf) + len(s) > MAX_HEAD_BYTES { b.err = .Limit; return }
+	if _, e := append(&b.buf, ..transmute([]u8)s); e != nil { b.err = .Allocation }
 }

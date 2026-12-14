@@ -267,7 +267,8 @@ canonical_query_into :: proc(
 				return store.err
 			}
 			if omit_signature && string(store.data[sp.ns:sp.ne]) == "X-Amz-Signature" {
-				resize(&store.data, sp.ns)
+				// Shrinking in place cannot allocate, so the result is always nil.
+				_ = resize(&store.data, sp.ns)
 				continue
 			}
 			if _, e := append(&spans, sp); e != nil {

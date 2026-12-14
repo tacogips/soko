@@ -2,6 +2,7 @@ package http
 
 import "core:fmt"
 import "core:net"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
@@ -128,28 +129,45 @@ test_request_rejections :: proc(t: ^testing.T) {
 // ----------------------------------------------------------- fake streams --
 
 Fake :: struct {
-	pieces:  [][]u8,
-	idx:     int,
-	then:    Io_Status, // status once pieces are exhausted
-	out:     [dynamic]u8,
-	dials:   int,
-	closes:  int,
-	max_wr:  int, // short writes when > 0
-	clock:   i64,
+	piece_offset: int,
+	armed_until: i64,
+	pieces:    [][]u8,
+	idx:       int,
+	then:      Io_Status, // status once pieces are exhausted
+	out:       [dynamic]u8,
+	dials:     int,
+	closes:    int,
+	max_wr:    int, // short writes when > 0
+	clock:     i64,
+	read_adv:  i64, // clock advance per read call
+	write_adv: i64, // clock advance per write call
+	hook:      proc(f: ^Fake), // runs once, before the first write
+	hooked:    bool,
+	fd:        i32, // for hooks
 }
 
 fake_read :: proc(user: rawptr, buf: []u8) -> (int, Io_Status) {
 	f := (^Fake)(user)
+	f.clock += f.read_adv
 	for f.idx < len(f.pieces) && len(f.pieces[f.idx]) == 0 { f.idx += 1 }
 	if f.idx >= len(f.pieces) { return 0, f.then }
-	p := f.pieces[f.idx]
-	f.idx += 1
+	p := f.pieces[f.idx][f.piece_offset:]
 	n := copy(buf, p)
+	f.piece_offset += n
+	if n == len(p) {
+		f.idx += 1
+		f.piece_offset = 0
+	}
 	return n, .Ok
 }
 
 fake_write :: proc(user: rawptr, buf: []u8) -> (int, Io_Status) {
 	f := (^Fake)(user)
+	f.clock += f.write_adv
+	if f.hook != nil && !f.hooked {
+		f.hooked = true
+		f.hook(f)
+	}
 	n := len(buf)
 	if f.max_wr > 0 && n > f.max_wr { n = f.max_wr }
 	append(&f.out, ..buf[:n])
@@ -166,10 +184,15 @@ fake_now :: proc(user: rawptr) -> i64 {
 	return f.clock
 }
 
+fake_arm :: proc(user: rawptr, deadline: i64) {
+	f := (^Fake)(user)
+	f.armed_until = deadline
+}
+
 fake_dial :: proc(user: rawptr, tg: ^Target, l: Limits) -> (Conn, Error, Phase) {
 	f := (^Fake)(user)
 	f.dials += 1
-	return Conn{user = f, read = fake_read, write = fake_write, close = fake_close, now = fake_now}, .None, .Dial
+	return Conn{user = f, read = fake_read, write = fake_write, close = fake_close, now = fake_now, set_deadline = fake_arm}, .None, .Dial
 }
 
 split_every :: proc(data: []u8, k: int) -> [][]u8 {
@@ -425,14 +448,126 @@ test_deadline_and_idle :: proc(t: ^testing.T) {
 	_, fail := run_fake(&f, plain_req())
 	testing.expect_value(t, fail.err, Error.Timeout)
 	delete(f.out)
-	// Clock already past the deadline: timeout before any read.
+	// The request budget expires before the first byte is sent: the clock
+	// advances on every write, so the very first wait is already past it.
 	req := plain_req()
-	req.limits.request = 1 // 1ns
-	f2 := Fake{then = .Eof, clock = 0}
-	f2.clock = 0
+	req.limits.request = 5 // ns
+	f2 := Fake{then = .Eof, write_adv = 10}
 	_, fail2 := run_fake(&f2, req)
-	testing.expect(t, fail2.err == .Timeout || fail2.err == .Truncated)
+	// Head write happens at clock 0 (< 5), then the clock reaches 10.
+	testing.expect_value(t, fail2.err, Error.Timeout)
+	testing.expect_value(t, f2.closes, 1)
 	delete(f2.out)
+
+	// A stalled upload hits the request deadline in the Send phase.
+	body := make([]u8, 70000)
+	defer delete(body)
+	ureq := plain_req(.PUT)
+	ureq.source = body
+	ureq.limits.request = 500
+	f3 := Fake{then = .Eof, max_wr = 1000, write_adv = 10}
+	_, fail3 := run_fake(&f3, ureq)
+	testing.expect_value(t, fail3.err, Error.Timeout)
+	testing.expect_value(t, fail3.phase, Phase.Send)
+	delete(f3.out)
+}
+
+@(test)
+test_head_deadline_is_not_extended_by_trickle :: proc(t: ^testing.T) {
+	// One head byte per read, 60ns each: the 100ns request budget runs out in
+	// the Head phase even though every read makes progress.
+	m := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	pieces := split_every(transmute([]u8)m, 1)
+	defer delete(pieces)
+	req := plain_req()
+	req.limits.request = 100
+	f := Fake{pieces = pieces, then = .Eof, read_adv = 60}
+	_, fail := run_fake(&f, req)
+	testing.expect_value(t, fail.err, Error.Timeout)
+	testing.expect_value(t, fail.phase, Phase.Head)
+	delete(f.out)
+}
+
+@(test)
+test_idle_resets_only_on_payload :: proc(t: ^testing.T) {
+	// Payload progress every 60ns with a 100ns idle budget never times out.
+	m := "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef"
+	pieces := split_every(transmute([]u8)m, 1)
+	defer delete(pieces)
+	req := plain_req()
+	req.limits.request = 100000
+	req.limits.idle = 100
+	f := Fake{pieces = pieces, then = .Eof, read_adv = 60}
+	resp, fail := run_fake(&f, req)
+	testing.expect_value(t, fail.err, Error.None)
+	testing.expect_value(t, string(resp.body), "abcdef")
+	// The last byte must rearm the guard before completion, even without another read.
+	testing.expect_value(t, f.armed_until, f.clock + 100)
+	response_destroy(&resp)
+	delete(f.out)
+
+	// Chunk-size metadata trickle does not reset it.
+	head := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+	meta := "00000000000000000000000000000000000001\r\nx\r\n0\r\n\r\n"
+	both := strings.concatenate({head, meta}, context.temp_allocator)
+	p2 := split_every(transmute([]u8)both, 1)
+	defer delete(p2)
+	// The head costs 60ns per byte too, but only the request budget applies
+	// there; the idle budget starts at the final head.
+	f2 := Fake{pieces = p2, then = .Eof, read_adv = 60}
+	req2 := plain_req()
+	req2.limits.request = 100000
+	req2.limits.idle = 100
+	_, fail2 := run_fake(&f2, req2)
+	testing.expect_value(t, fail2.err, Error.Timeout)
+	testing.expect_value(t, fail2.phase, Phase.Body)
+	delete(f2.out)
+
+	// Trailer trickle does not reset it either: the head and the zero chunk
+	// arrive together, then the trailer line dribbles in one byte per read.
+	lead := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+	trailer := "X-A: 1111111111111111\r\n\r\n"
+	p3 := make([dynamic][]u8)
+	defer delete(p3)
+	append(&p3, transmute([]u8)lead)
+	rest := split_every(transmute([]u8)trailer, 1)
+	defer delete(rest)
+	append(&p3, ..rest)
+	f3 := Fake{pieces = p3[:], then = .Eof, read_adv = 30}
+	_, fail3 := run_fake(&f3, req2)
+	testing.expect_value(t, fail3.err, Error.Timeout)
+	testing.expect_value(t, fail3.phase, Phase.Body)
+	delete(f3.out)
+}
+
+@(test)
+test_duration_validation :: proc(t: ^testing.T) {
+	for i in 0 ..< 3 {
+		req := plain_req()
+		switch i {
+		case 0: req.limits.connect = -1
+		case 1: req.limits.request = -1
+		case 2: req.limits.idle = -5
+		}
+		f := Fake{then = .Eof}
+		_, fail := run_fake(&f, req)
+		testing.expect_value(t, fail.err, Error.Invalid_Input)
+		testing.expect_value(t, fail.phase, Phase.Validate)
+		testing.expect_value(t, f.dials, 0)
+	}
+	// Deadline arithmetic that would overflow i64 is rejected, not wrapped.
+	req := plain_req()
+	req.limits.request = 100
+	f := Fake{then = .Eof, clock = max(i64) - 5}
+	_, fail := run_fake(&f, req)
+	testing.expect_value(t, fail.err, Error.Invalid_Input)
+	delete(f.out)
+	_, ok := deadline_add(max(i64), 1)
+	testing.expect(t, !ok)
+	d, ok2 := deadline_add(10, 5)
+	testing.expect(t, ok2 && d == 15)
+	_, ok3 := deadline_add(10, -1)
+	testing.expect(t, !ok3)
 }
 
 @(test)
@@ -579,15 +714,22 @@ test_model_exhaustive_safety :: proc(t: ^testing.T) {
 	defer delete(seen)
 	frontier := make([dynamic]Mstate)
 	defer delete(frontier)
-	append(&frontier, Mstate{})
-	seen[Mstate{}] = true
-	reached_done := false
+	// The cap is chosen at init: zero up to the maximum are all explored.
+	for cap in 0 ..= M_MAX_CAP {
+		init_state := Mstate{cap = cap}
+		append(&frontier, init_state)
+		seen[init_state] = true
+	}
+	reached_fixed, reached_chunked, reached_zero_cap_done, reached_close_after_open := false, false, false, false
 	for len(frontier) > 0 {
 		s := pop(&frontier)
 		testing.expect(t, m_safe(s), "unsafe state reachable")
-		if s.phase == .Done { reached_done = true }
+		if s.phase == .Done && s.chunked { reached_chunked = true }
+		if s.phase == .Done && !s.chunked && s.committed > 0 { reached_fixed = true }
+		if s.phase == .Done && s.cap == 0 { reached_zero_cap_done = true }
+		if s.phase == .Failed && s.opened == 1 && s.closed == 1 { reached_close_after_open = true }
 		for op in Mop {
-			for arg in 0 ..= M_CAP + 1 {
+			for arg in 0 ..= M_MAX_CAP + 1 {
 				for bl in ([]bool{false, true}) {
 					ns, ok := m_step(s, op, arg, bl)
 					if ok && ns not_in seen {
@@ -598,8 +740,8 @@ test_model_exhaustive_safety :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	testing.expect(t, reached_done)
-	testing.expect(t, len(seen) < 100000)
+	testing.expect(t, reached_fixed && reached_chunked && reached_zero_cap_done && reached_close_after_open)
+	testing.expect(t, len(seen) < 1000000)
 }
 
 // -------------------------------------------------------- loopback sockets --
