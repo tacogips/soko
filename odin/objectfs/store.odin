@@ -462,8 +462,11 @@ open_object :: proc(parent: c.int, name: string, dir_err := Error.Not_Found) -> 
 		}
 		return -1, st, map_errno(e)
 	}
-	if sys_fstat(fd, &st) != 0 {
+	for sys_fstat(fd, &st) != 0 {
 		e := last_errno()
+		if e == EINTR {
+			continue
+		}
 		sys_close(fd)
 		return -1, st, map_errno(e)
 	}

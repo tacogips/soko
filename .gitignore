@@ -62,3 +62,5 @@ mise.local.toml
 
 # Built SolidJS console assets
 /console/dist/
+
+/.raven/

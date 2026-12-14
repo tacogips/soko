@@ -360,8 +360,8 @@ theorem after_after (c m : Nat) (l : List Nat) (h : c ≤ m) : after m (after c 
   | cons x xs ih =>
     by_cases hm : m < x
     · have hc : c < x := by omega
-      simp [List.filter_cons, hm, hc, ih]
-    · by_cases hc : c < x <;> simp [List.filter_cons, hm, hc, ih]
+      simp [hm, hc, ih]
+    · by_cases hc : c < x <;> simp [hm, hc, ih]
 
 /-- If the keys after cursor `c` are `q ++ m :: r` (a page ending at token `m`, remainder `r`),
 then using `m` as the next cursor over the full list yields exactly the remainder `r`. -/

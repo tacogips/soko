@@ -456,6 +456,44 @@ test_allocation_failure_reads_release_everything :: proc(t: ^testing.T) {
 	alloc_sweep(t, &f, "list_ids", op_list_ids, unchanged_state_ok)
 }
 
+// store_open: every allocation failure closes the descriptors it opened and returns nothing.
+op_store_open :: proc(f: ^Fixture, al: runtime.Allocator) -> Error {
+	s, err := store_open(f.base, fx_path(f, "store"), BUCKET, false, al)
+	if err == .None {
+		if s == nil {
+			return .Io
+		}
+		store_close(s)
+	} else if s != nil {
+		return .Io
+	}
+	return err
+}
+
+// Objects above the 4 MiB MD5 limit take the stat-derived ETag path.
+op_head_big :: proc(f: ^Fixture, al: runtime.Allocator) -> Error {
+	meta, found, err := object_head(f.sc, "k/big.bin", al)
+	if err == .None {
+		if !found || len(meta.etag) != 32 || meta.size != u64(MD5_ETAG_MAX_BYTES) + 1 {
+			err = .Io
+		}
+		object_meta_destroy(&meta, al)
+	}
+	return err
+}
+
+@(test)
+test_allocation_failure_store_open_and_large_object_etag :: proc(t: ^testing.T) {
+	f := alloc_fixture(t, "oom-open-big")
+	defer fixture_end(&f)
+	alloc_sweep(t, &f, "store_open", op_store_open, unchanged_state_ok)
+
+	big := make([]u8, int(MD5_ETAG_MAX_BYTES) + 1)
+	defer delete(big)
+	testing.expect(t, write_plain(fx_path(&f, "store/" + BUCKET + "/k/big.bin"), big))
+	alloc_sweep(t, &f, "head_big", op_head_big, unchanged_state_ok)
+}
+
 @(test)
 test_allocation_failure_export_keeps_the_old_destination :: proc(t: ^testing.T) {
 	f := alloc_fixture(t, "oom-export")
