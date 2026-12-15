@@ -146,8 +146,8 @@ run = [
   ".raven/raven lean prove odin/sigv4/proofs/Encoding.lean",
   ".raven/raven lean prove odin/sigv4/proofs/Sort.lean",
   ".raven/raven quint check odin/sigv4/model/sigv4.qnt",
-  "quint test odin/sigv4/model/sigv4.qnt",
-  "quint run odin/sigv4/model/sigv4.qnt --invariant=inv_all --max-samples=1000 --max-steps=60 --seed=12345",
+  "quint test odin/sigv4/model/sigv4.qnt --backend rust",
+  "quint run odin/sigv4/model/sigv4.qnt --invariant=inv_all --max-samples=1000 --max-steps=60 --seed=12345 --backend rust",
   "RAVEN_RUNNER=odin/sigv4/replay .raven/raven quint test odin/sigv4/model/sigv4.qnt inv_all 100 60 12345",
 ]
 
@@ -165,7 +165,7 @@ run = [
   "mkdir -p .raven/http",
   ".raven/raven lean prove vendor/odin-http-client/odin/http/proofs/Verified.lean",
   ".raven/raven quint check vendor/odin-http-client/odin/http/specs/http.qnt",
-  "quint run vendor/odin-http-client/odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json'",
+  "quint run vendor/odin-http-client/odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json' --backend rust",
   "odin test vendor/odin-http-client/odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
 ]
 
@@ -175,7 +175,7 @@ run = [
   "mkdir -p .raven/s3xml-itf",
   ".raven/raven lean prove odin/s3xml/proofs/Verified.lean",
   ".raven/raven quint check odin/s3xml/parser.qnt",
-  "quint run odin/s3xml/parser.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/s3xml-itf/trace_{seq}.itf.json'",
+  "quint run odin/s3xml/parser.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/s3xml-itf/trace_{seq}.itf.json' --backend rust",
   "odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:XML_ITF_COUNT=100 -out:.raven/xml-tests",
 ]
 
@@ -200,13 +200,13 @@ run = [
   ".raven/raven lean prove odin/s3/proofs/Verified.lean",
   ".raven/raven lean prove odin/objectfs/proofs/ObjectFs.lean",
   ".raven/raven quint check odin/objectfs/model/objectfs.qnt",
-  "quint run odin/objectfs/model/objectfs.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345",
+  "quint run odin/objectfs/model/objectfs.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --backend rust",
   "odin test odin/objectfs/replay -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-replay-tests",
   "odin build odin/objectfs/replay -vet -vet-packages:main -out:.raven/objectfs-replay-fixtures",
   ".raven/objectfs-replay-fixtures odin/objectfs/replay/traces/*.itf.json",
   "RAVEN_RUNNER=odin/objectfs/replay .raven/raven quint test odin/objectfs/model/objectfs.qnt safe 100 60 12345",
   ".raven/raven quint check odin/s3/specs/s3.qnt",
-  "quint run odin/s3/specs/s3.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345",
+  "quint run odin/s3/specs/s3.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --backend rust",
 ]
 
 [tasks."build:tls"]
