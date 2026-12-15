@@ -1,11 +1,13 @@
 """Run the Odin compiler with a per-package output directory."""
 
 import argparse
-from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+
+from odin_paths import scratch_dir
 
 
 def main():
@@ -26,17 +28,17 @@ def main():
         parser.error(f"Expected an Odin package directory or .odin file: {package}")
 
     package_name = package.stem if is_source_file else package.name
-    package_hash = sha256(os.fsencode(package)).hexdigest()[:12]
-    build_root = Path(os.environ.get("ODIN_BUILD_ROOT") or Path.home() / ".builds" / "odin")
-    output_dir = build_root.expanduser().resolve() / f"{package_name}-{package_hash}"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    scratch = scratch_dir(package)
+    output_dir = scratch.parent
     output_name = package_name if args.command == "build" else f"{package_name}-{args.command}"
 
     command = ["odin", args.command, str(package), f"-out:{output_dir / output_name}"]
     if is_source_file:
         command.append("-file")
     print(f"Odin output directory: {output_dir}", flush=True)
-    return subprocess.run([*command, *args.flags, *argv[separator:]]).returncode
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="run-") as work:
+        env = dict(os.environ, TMPDIR=work + os.sep, TMP=work, TEMP=work)
+        return subprocess.run([*command, *args.flags, *argv[separator:]], env=env).returncode
 
 
 if __name__ == "__main__":

@@ -14,10 +14,10 @@ For Odin package boundaries and dependency checks, use the
 
 ## Temporary files
 
-Use `ODIN_BUILD_ROOT` or `$HOME/.builds/odin/<project>` for Odin intermediates.
-For an isolated test home, create a private directory with an absolute
-template under that root, e.g. `mktemp -d "$root/tmp/run.XXXXXXXX"` after
-`mkdir -p "$root/tmp"`. Resolve the root before changing HOME. Point TMPDIR,
-TMP and TEMP into the run directory and clean up only that run on exit.
-Never use the home directory itself as a temporary directory prefix.
-Keep Raven traces and verification binaries under `.raven`.
+Resolve `root=$(python3 -B scripts/odin_paths.py)` before changing HOME.
+This creates `$ODIN_BUILD_ROOT/<checkout>-<hash>/tmp`, where ODIN_BUILD_ROOT
+defaults to `$HOME/.builds/odin`. The hash is the first 12 hexadecimal digits
+of SHA-256 of the canonical absolute checkout path. Never hardcode a checkout
+name in the build root. For isolated runs use `mktemp -d "$root/run.XXXXXXXX"`.
+Point TMPDIR, TMP and TEMP at that private run directory and clean up only
+that run on exit. Keep Raven traces and verification binaries under `.raven`.
