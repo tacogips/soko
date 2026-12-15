@@ -25,7 +25,7 @@ def run() -> None:
         h.run(["odin", "build", "tests/itf", f"-out:{check}"])
         h.run(
             [
-                "quint", "run", "specs/itf_showcase.qnt", "--backend", "typescript",
+                "quint", "run", "specs/itf_showcase.qnt", "--backend", "rust",
                 "--init", "init", "--step", "step_", "--invariant", "bounded",
                 "--max-samples", "8", "--n-traces", "8", "--max-steps", "5", "--seed", "11",
                 "--out-itf", f"{h.dir}/{{seq}}.itf.json", "--verbosity", "1",

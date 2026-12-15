@@ -83,14 +83,14 @@ def run() -> None:
         print("== real Quint traces replay on the clean implementations ==", flush=True)
         h.run(
             [
-                "quint", "run", "specs/counter.qnt", "--backend", "typescript", "--invariant", "safe",
+                "quint", "run", "specs/counter.qnt", "--backend", "rust", "--invariant", "safe",
                 "--max-samples", "30", "--n-traces", "30", "--max-steps", "20", "--seed", "7",
                 "--out-itf", f"{d}/counter_{{seq}}.itf.json", "--verbosity", "1",
             ]
         )  # fmt: skip
         h.run(
             [
-                "quint", "run", "specs/kv_lease.qnt", "--backend", "typescript", "--invariant", "safe",
+                "quint", "run", "specs/kv_lease.qnt", "--backend", "rust", "--invariant", "safe",
                 "--max-samples", "60", "--n-traces", "60", "--max-steps", "14", "--seed", "7",
                 "--out-itf", f"{d}/kv_{{seq}}.itf.json", "--verbosity", "1",
             ]
