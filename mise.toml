@@ -1,12 +1,19 @@
 [tools]
 python = "3.13.18"
 odin = "dev-2026-12"
-node = "24.22.1"
 java = "temurin-21.0.13.1+2.0.LTS"
-"npm:@informalsystems/quint" = "0.35.0"
 
-[settings]
-npm.package_manager = "npm"
+[tools."github:quint-co/quint"]
+version = "0.35.0"
+format = "raw"
+bin = "quint"
+
+[tools."github:quint-co/quint".platforms]
+macos-x64 = { asset_pattern = "quint-macos-amd64" }
+macos-arm64 = { asset_pattern = "quint-macos-arm64" }
+linux-x64 = { asset_pattern = "quint-linux-amd64" }
+linux-arm64 = { asset_pattern = "quint-linux-arm64" }
+windows-x64 = { asset_pattern = "quint-pc-amd64.exe", bin = "quint.exe" }
 [tools."github:leanprover/lean4"]
 version = "4.36.0"
 strip_components = 1
@@ -211,7 +218,7 @@ run = [
   "odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-replay-tests",
   "odin build odin/s3/replay -vet -vet-packages:main -out:.raven/s3-replay-fixtures",
   ".raven/s3-replay-fixtures odin/s3/replay/traces/bytes_retry.itf.json odin/s3/replay/traces/file_orphan.itf.json odin/s3/replay/traces/list_cycle.itf.json",
-  "quint test odin/s3/specs/s3.qnt --backend typescript --out-itf '.raven/s3-{test}.itf.json'",
+  "quint test odin/s3/specs/s3.qnt --backend rust --out-itf '.raven/s3-{test}.itf.json'",
   ".raven/s3-replay-fixtures .raven/s3-publishedTest.itf.json .raven/s3-exhaustedTest.itf.json .raven/s3-rejectedTest.itf.json .raven/s3-cycleTest.itf.json .raven/s3-orphanedTest.itf.json .raven/s3-listSuccessTest.itf.json .raven/s3-bytesSuccessTest.itf.json .raven/s3-deniedTest.itf.json",
   "RAVEN_RUNNER=odin/s3/replay .raven/raven quint test odin/s3/specs/s3.qnt safe 100 60 12345",
 ]
@@ -225,7 +232,7 @@ run = [
   '''set -eu
   traces=$(mktemp -d .raven/multipart.XXXXXXXX)
   odin build odin/s3/multipart/replay -vet -vet-packages:main -out:"$traces/replay"
-  quint test odin/s3/multipart/upload.qnt --match '_run$' --backend typescript --seed=12345 --out-itf "$traces/{test}.itf.json"
+  quint test odin/s3/multipart/upload.qnt --match '_run$' --backend rust --seed=12345 --out-itf "$traces/{test}.itf.json"
   set -- "$traces"/*_run.itf.json
   test "$#" -ge 13
   "$traces/replay" "$@"
