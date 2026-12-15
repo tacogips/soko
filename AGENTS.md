@@ -11,3 +11,13 @@ Homebrew, tap formula updates and installation checks.
 
 For Odin package boundaries and dependency checks, use the
 [odin-package-design skill](.agents/skills/odin-package-design/SKILL.md).
+
+## Temporary files
+
+Use `ODIN_BUILD_ROOT` or `$HOME/.builds/odin/<project>` for Odin intermediates.
+For an isolated test home, create a private directory with an absolute
+template under that root, e.g. `mktemp -d "$root/tmp/run.XXXXXXXX"` after
+`mkdir -p "$root/tmp"`. Resolve the root before changing HOME. Point TMPDIR,
+TMP and TEMP into the run directory and clean up only that run on exit.
+Never use the home directory itself as a temporary directory prefix.
+Keep Raven traces and verification binaries under `.raven`.
