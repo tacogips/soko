@@ -4,7 +4,7 @@ import "core:crypto/cert_store"
 import "core:fmt"
 import "core:os"
 import "core:time"
-import http "../../odin/http"
+import http "../../vendor/odin-http-client/odin/http"
 
 // Usage: tls-client <authority> <test-ca.pem> <mode>
 // Every mode is exercised against a loopback peer started by check.py. The

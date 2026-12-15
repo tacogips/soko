@@ -2,7 +2,7 @@ package s3
 
 import "core:mem"
 import "core:unicode/utf8"
-import "../http"
+import "../../vendor/odin-http-client/odin/http"
 import "../s3xml"
 import "../sigv4"
 

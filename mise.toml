@@ -156,10 +156,10 @@ run = [
 depends = ["build:port-raven", "build:tls"]
 run = [
   "mkdir -p .raven/http",
-  ".raven/raven lean prove odin/http/proofs/Verified.lean",
-  ".raven/raven quint check odin/http/specs/http.qnt",
-  "quint run odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json'",
-  "odin test odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
+  ".raven/raven lean prove vendor/odin-http-client/odin/http/proofs/Verified.lean",
+  ".raven/raven quint check vendor/odin-http-client/odin/http/specs/http.qnt",
+  "quint run vendor/odin-http-client/odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json'",
+  "odin test vendor/odin-http-client/odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
 ]
 
 [tasks."test:s3xml"]
@@ -203,7 +203,7 @@ run = [
 ]
 
 [tasks."build:tls"]
-run = "python scripts/prepare_tls.py"
+run = "python vendor/odin-http-client/scripts/prepare_tls.py"
 
 [tasks."test:s3-replay"]
 depends = ["build:port-raven", "build:tls"]
@@ -237,7 +237,7 @@ run = [
 run = '''
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python "$deps" odin/objectfs --forbid odin/s3 --forbid odin/http
-python "$deps" odin/sigv4 --forbid odin/http --forbid odin/s3
-python "$deps" odin/s3 --require odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
+python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 '''

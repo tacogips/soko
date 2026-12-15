@@ -5,7 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import "../http"
+import "../../vendor/odin-http-client/odin/http"
 import "../s3xml"
 import "../sigv4"
 

@@ -11,7 +11,7 @@ a library that operates on a trusted directory. It does not bind a port.
   DELETE, file transfers, byte ranges and paged ListObjectsV2.
 - [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
   bucket, stages replacements next to their destination and lists by prefix.
-- [sigv4](odin/sigv4), [http](odin/http) and [s3xml](odin/s3xml) provide
+- [sigv4](odin/sigv4), [http](vendor/odin-http-client/odin/http) and [s3xml](odin/s3xml) provide
   signing, transport and message codecs.
 
 See [the storage round trip](tests/storage/main.odin) for an integration
@@ -22,10 +22,11 @@ transfers and cancellation during DNS or connection setup remain unverified.
 
 ## Build the HTTP and S3 packages
 
+Initialize dependencies with `git submodule update --init --recursive`.
 Run `mise run build:tls` before invoking Odin directly. When using Soko
-as a submodule, run `python3 vendor/soko/scripts/prepare_tls.py` with Odin
+as a submodule, run `python3 vendor/soko/vendor/odin-http-client/scripts/prepare_tls.py` with Odin
 dev-2026-12 on PATH. The script copies the compiler's core TLS sources
-under Soko's `.raven/tls` and checks both record I/O loops for zero progress.
+under the HTTP client's `.raven/tls` and checks both record I/O loops for zero progress.
 This prevents a macOS TCP FIN during a partial record from spinning forever.
 The script leaves the installed compiler unchanged and stops if either loop
 changes. The generated package is linked into the application.

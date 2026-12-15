@@ -17,7 +17,7 @@ separately with the repository TLS tests.
 ```sh
 mise run build:tls
 deps=.agents/skills/odin-package-design/scripts/deps.py
-mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid odin/http
-mise exec -- python "$deps" odin/sigv4 --forbid odin/http --forbid odin/s3
-mise exec -- python "$deps" odin/s3 --require odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
+mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 ```

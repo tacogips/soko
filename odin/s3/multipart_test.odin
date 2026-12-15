@@ -11,7 +11,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import "../http"
+import "../../vendor/odin-http-client/odin/http"
 import "../sigv4"
 
 // Offline tests of the multipart upload (odin/s3/multipart/tests.md). The
@@ -1232,6 +1232,7 @@ verify_signature :: proc(t: ^testing.T, r: Req, secret, region, access: string) 
 	case .HEAD: method = "HEAD"
 	case .PUT: method = "PUT"
 	case .POST: method = "POST"
+	case .PATCH: method = "PATCH"
 	case .DELETE: method = "DELETE"
 	}
 	payload := field_of(r.fields, "x-amz-content-sha256")
