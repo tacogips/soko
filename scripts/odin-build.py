@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from odin_paths import scratch_dir
+from odin_paths import build_dir
 
 
 def main():
@@ -28,15 +28,14 @@ def main():
         parser.error(f"Expected an Odin package directory or .odin file: {package}")
 
     package_name = package.stem if is_source_file else package.name
-    scratch = scratch_dir(package)
-    output_dir = scratch.parent
+    output_dir = build_dir(package)
     output_name = package_name if args.command == "build" else f"{package_name}-{args.command}"
 
     command = ["odin", args.command, str(package), f"-out:{output_dir / output_name}"]
     if is_source_file:
         command.append("-file")
     print(f"Odin output directory: {output_dir}", flush=True)
-    with tempfile.TemporaryDirectory(dir=scratch, prefix="run-") as work:
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix="run-") as work:
         env = dict(os.environ, TMPDIR=work + os.sep, TMP=work, TEMP=work)
         return subprocess.run([*command, *args.flags, *argv[separator:]], env=env).returncode
 
