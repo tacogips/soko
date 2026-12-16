@@ -1,3 +1,0 @@
-interface:
-  display_name: "supply-chain-secure-install"
-  short_description: "Review Cargo dependencies and build-time code"

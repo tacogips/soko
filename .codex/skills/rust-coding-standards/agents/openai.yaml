@@ -1,3 +1,0 @@
-interface:
-  display_name: "rust-coding-standards"
-  short_description: "Apply stable Rust conventions and project constraints"

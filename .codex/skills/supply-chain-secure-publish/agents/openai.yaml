@@ -1,3 +1,0 @@
-interface:
-  display_name: "supply-chain-secure-publish"
-  short_description: "Verify crates.io packages and release permissions"

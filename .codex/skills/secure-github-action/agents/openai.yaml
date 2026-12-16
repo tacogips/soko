@@ -1,3 +1,0 @@
-interface:
-  display_name: "secure-github-action"
-  short_description: "Review GitHub Actions permissions and dependency pins"
