@@ -1,8 +1,8 @@
 {
   "agentSandbox": "workspace-write",
   "id": "implement",
-  "executionBackend": "claude-code-agent",
-  "model": "sonnet",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.1-terra",
   "promptTemplateFile": "prompts/implement.md",
   "variables": {}
 }
