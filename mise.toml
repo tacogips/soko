@@ -211,7 +211,10 @@ run = [
 ]
 
 [tasks."build:tls"]
-run = "python vendor/odin-http-client/scripts/prepare_tls.py"
+run = [
+  "python -B cli/build_paths.py --project vendor/odin-http-client",
+  "python -B vendor/odin-http-client/scripts/prepare_tls.py",
+]
 
 [tasks."test:s3-replay"]
 depends = ["build:port-raven", "build:tls"]
