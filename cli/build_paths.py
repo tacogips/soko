@@ -1,4 +1,6 @@
 """Set up per-checkout storage without changing Raven's relative paths."""
+from __future__ import annotations
+
 import argparse
 import errno
 import hashlib
@@ -6,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -15,6 +18,18 @@ def checkout_dir(project: Path, root: Path) -> Path:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", project.name)[:64].strip(".-") or "project"
     digest = hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
     return root.expanduser().resolve() / f"{slug}-{digest}"
+
+
+def copy_artifact(source, destination):
+    # Confinement tests leave named pipes. Never open one during migration.
+    mode = os.lstat(source).st_mode
+    if stat.S_ISFIFO(mode):
+        os.mkfifo(destination, stat.S_IMODE(mode))
+        shutil.copystat(source, destination)
+        return destination
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"cannot migrate active socket or device: {source}")
+    return shutil.copy2(source, destination)
 
 
 def link_output(path: Path, target: Path, migrate: bool) -> None:
@@ -46,7 +61,7 @@ def link_output(path: Path, target: Path, migrate: bool) -> None:
             # a cross-volume copy fails or the destination cannot be published.
             with tempfile.TemporaryDirectory(dir=target.parent, prefix=".copy-") as tmp:
                 staged = Path(tmp) / "output"
-                shutil.copytree(path, staged, symlinks=True)
+                shutil.copytree(path, staged, symlinks=True, copy_function=copy_artifact)
                 staged.rename(target)
             backup = Path(tempfile.mkdtemp(dir=path.parent, prefix=".move-"))
             original = backup / "output"
@@ -73,23 +88,61 @@ def link_output(path: Path, target: Path, migrate: bool) -> None:
             raise
 
 
-def prepare(project: Path, root: Path, migrate: bool = False) -> None:
+def configured_dir(project: Path) -> Path:
+    """Resolve the user policy without loading code or settings from the workspace."""
+    override = os.environ.get("RAVEN_BUILD_ROOT")
+    if override:
+        return checkout_dir(project, Path(override))
+    home = Path.home()
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "raven/config.toml"
+    fallback = checkout_dir(project, home / ".builds/raven")
+    if not config.is_file():
+        return fallback
+    import tomllib
+    with config.open("rb") as stream:
+        build = tomllib.load(stream).get("build", {})
+    if not isinstance(build, dict):
+        raise ValueError(f"{config}: expected a [build] table")
+    if "build-dir" not in build:
+        return fallback
+    pattern = build["build-dir"]
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError(f"{config}: expected a nonempty build.build-dir string")
+    name, digest = fallback.name.rsplit("-", 1)
+    # Only the leaf is templated. A parent alone retains automatic isolation.
+    path = Path(pattern).expanduser()
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"{config}: build-dir must be absolute or start with ~/")
+    if not any(c in pattern for c in "{}"):
+        return checkout_dir(project, path)
+    leaf = path.name.replace("{workspace-name}", name).replace("{workspace-path-hash}", digest)
+    if ("{workspace-path-hash}" not in path.name or any(c in str(path.parent / leaf) for c in "{}")):
+        raise ValueError(f"{config}: use a workspace-path-hash in the final directory name")
+    return path.parent.resolve() / leaf
+
+
+def prepare(project: Path, root: Path | None = None, migrate: bool = False) -> None:
     project = project.resolve(strict=True)
-    target = checkout_dir(project, root)
+    target = checkout_dir(project, root) if root is not None else configured_dir(project)
     for name in (".raven", "_apalache-out"):
         if target.is_relative_to(project / name):
             raise ValueError(f"invalid build root {root}")
     link_output(project / ".raven", target, migrate)
     if (project / ".raven").is_symlink():
-        link_output(project / "_apalache-out", target / "_apalache-out", migrate)
+        link_output(project / "_apalache-out", (project / ".raven").resolve() / "_apalache-out", migrate)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--migrate", action="store_true", help="move existing outputs while no builds are running")
+    parser.add_argument("--project", type=Path, help="checkout containing .raven")
+    parser.add_argument("--print-path", action="store_true", help="print the configured destination without writing")
     args = parser.parse_args()
-    root = Path(os.environ.get("RAVEN_BUILD_ROOT") or Path.home() / ".builds" / "raven")
     try:
-        prepare(Path(__file__).resolve().parents[1], root, args.migrate)
-    except (OSError, ValueError) as error:
+        project = args.project if args.project is not None else Path(__file__).resolve().parents[1]
+        if args.print_path:
+            print(configured_dir(project))
+        else:
+            prepare(project, migrate=args.migrate)
+    except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"Raven output setup failed: {error}\n")

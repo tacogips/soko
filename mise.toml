@@ -103,7 +103,7 @@ run = "python cli/build_paths.py --migrate"
 [tasks."build:cli"]
 depends = ["builds:prepare"]
 description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
-sources = ["cli/*.odin"]
+sources = ["cli/*.odin", "cli/build_paths.py"]
 outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = [
   "odin build cli -out:cli/raven-boot",
@@ -116,6 +116,7 @@ depends = ["build:cli"]
 run = "bin/raven ir build-worker"
 
 [tasks."build:port-raven"]
+depends = ["builds:prepare"]
 description = "Build the pinned verifier for Soko packages"
 run = [
   "mkdir -p .raven",
@@ -131,7 +132,7 @@ description = "Check loopback S3 transport fixture with synthetic credentials"
 run = "python -B tests/signing/loopback.py"
 
 [tasks."parity:signing"]
-depends = ["oracle:signing"]
+depends = ["builds:prepare", "oracle:signing"]
 run = [
   "odin run tests/signing -vet -out:.raven/signing-test",
   "odin build tests/signing -vet -o:speed -out:.raven/signing-speed",
@@ -241,6 +242,7 @@ run = [
 ]
 
 [tasks."verify:packages"]
+depends = ["builds:prepare"]
 run = '''
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py

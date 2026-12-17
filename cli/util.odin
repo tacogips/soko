@@ -255,6 +255,13 @@ mkdir_p :: proc(path: string) -> bool {
 	if os.is_directory(path) {
 		return true
 	}
+	// Resolve storage only when a validated command actually needs output.
+	root := absolute(".raven")
+	dest := absolute(path)
+	if dest == root || strings.has_prefix(dest, fmt.tprintf("%s/", root)) {
+		if !os.is_dir(".raven") && build_paths("prepare") != 0 {return false}
+		if dest == root {return os.is_dir(".raven")}
+	}
 	return os.make_directory_all(path) == nil
 }
 

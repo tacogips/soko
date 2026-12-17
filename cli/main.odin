@@ -18,6 +18,7 @@ import "core:strings"
 ROOT_USAGE :: `raven verify | quint --help | lean --help | ir --help
 raven install [DIR]     copy this binary to DIR/raven (default bin) and link the aliases there
 raven self-link [DIR]   create raven-ir, raven-lean, raven-quint next to the binary (or in DIR)
+raven builds path|prepare|migrate   manage the current checkout’s verification output
 raven version`
 
 VERSION :: "raven-cli 1"
@@ -31,6 +32,23 @@ alias_tool :: proc(name: string) -> (tool: string, ok: bool) {
 	if n == "raven-lean" {return "lean", true}
 	if n == "raven-quint" {return "quint", true}
 	return "", false
+}
+
+// Share the bootstrap path resolver with mise. Isolated Python never imports
+// modules from the caller's checkout. Existing builds need no helper process.
+build_paths :: proc(action: string) -> int {
+	script :: #load("build_paths.py", string)
+	// macOS can put its pre-tomllib /usr/bin/python3 ahead of mise.
+	python, found := find_tool("python3.13")
+	if !found {python = "python3"}
+	args := []string{python, "-I", "-B", "-c", script, "--project", ".", ""}
+	switch action {
+	case "path": args[7] = "--print-path"
+	case "prepare": return run(args[:7])
+	case "migrate": args[7] = "--migrate"
+	case: return fail(EXIT_USAGE, "expected builds path, prepare or migrate")
+	}
+	return run(args)
 }
 
 run_tool :: proc(tool: string, args: []string) -> int {
@@ -137,6 +155,9 @@ dispatch :: proc(argv: []string) -> int {
 		return 0
 	case "ir", "lean", "quint":
 		return run_tool(sub, args[1:])
+	case "builds":
+		if len(args) != 2 {return fail(EXIT_USAGE, "expected builds path, prepare or migrate")}
+		return build_paths(args[1])
 	case "verify":
 		return cmd_verify()
 	case "self-link":
