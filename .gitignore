@@ -18,3 +18,5 @@ mise.local.toml
 .DS_Store
 __pycache__/
 *.pyc
+
+/ODIN-HANDOFF-*.md
