@@ -99,11 +99,23 @@ class SignedListTests(unittest.TestCase):
         self.assertEqual(self.page(query), ([r[0] for r in rows], None, 'false', '3', '3'))
         for _, target, data in rows: self.assertEqual(self.request('GET', BUCKET + '/' + target), (200, data))
         self.assertEqual(self.request('DELETE', BUCKET + '/' + rows[0][1])[0], 204)
-        self.assertEqual(self.request('GET', BUCKET + '/' + rows[0][1])[0], 404)
+        status, missing = self.request('GET', BUCKET + '/' + rows[0][1])
+        self.assertEqual(status, 404)
+        self.assertEqual(ET.fromstring(missing).findtext('Code'), 'NoSuchKey')
+        self.assertEqual(self.server.objects, {k: v for k, _, v in rows[1:]})
         for _, target, data in rows[1:]: self.assertEqual(self.request('GET', BUCKET + '/' + target), (200, data))
         self.assertEqual(self.page(query)[0], [r[0] for r in rows[1:]])
         for _, target, _ in rows[1:]: self.assertEqual(self.request('DELETE', BUCKET + '/' + target)[0], 204)
         self.assertEqual(self.page(query)[0], [])
         self.assertEqual(self.server.objects, {})
+        expected = [('PUT', BUCKET + '/' + r[1], '') for r in reversed(rows)]
+        expected += [('GET', BUCKET, query)]
+        expected += [('GET', BUCKET + '/' + r[1], '') for r in rows]
+        expected += [('DELETE', BUCKET + '/' + rows[0][1], ''), ('GET', BUCKET + '/' + rows[0][1], '')]
+        expected += [('GET', BUCKET + '/' + r[1], '') for r in rows[1:]]
+        expected += [('GET', BUCKET, query)]
+        expected += [('DELETE', BUCKET + '/' + r[1], '') for r in rows[1:]]
+        expected += [('GET', BUCKET, query)]
+        self.assertEqual(self.server.events, expected)
 
 if __name__ == '__main__': unittest.main()
