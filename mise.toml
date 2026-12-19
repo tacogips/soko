@@ -129,7 +129,7 @@ run = "python tests/signing/check.py"
 
 [tasks."test:fixture"]
 description = "Check loopback S3 transport fixture with synthetic credentials"
-run = "python -B tests/signing/loopback.py"
+run = ["python -B tests/signing/test_list_pages.py", "python -B tests/signing/loopback.py"]
 
 [tasks."parity:signing"]
 depends = ["builds:prepare", "oracle:signing"]

@@ -74,21 +74,40 @@ class Objects(BaseHTTPRequestHandler):
             return self.respond(200)
         if path == BUCKET and self.command == "GET":
             args = parse_qs(query, keep_blank_values=True)
-            if args.get("list-type") != ["2"]:
+            if (args.get("list-type") != ["2"] or any(len(v) != 1 for v in args.values())
+                    or "delimiter" in args):
                 return self.respond(400)
+            raw_limit = args.get("max-keys", ["1000"])[0]
+            if not re.fullmatch(r"[0-9]+", raw_limit):
+                return self.respond(400)
+            limit = min(int(raw_limit), 1000)
             prefix = args.get("prefix", [""])[0]
-            keys = sorted(k for k in db if k.startswith(prefix))
             token = args.get("continuation-token")
-            if token not in (None, [CURSOR]):
-                return self.respond(400)
-            more = token is None and len(keys) > 1
-            page = keys[1:] if token else keys[:1]
+            if token is not None:
+                scope = self.server.cursors.get(token[0])
+                if scope is None or scope[:3] != (BUCKET, prefix, limit):
+                    return self.respond(400)
+                lower = scope[3]
+            else:
+                lower = args.get("start-after", [None])[0]
+            keys = sorted((k for k in db if k.startswith(prefix)
+                           and (lower is None or k.encode() > lower.encode())),
+                          key=lambda k: k.encode())
+            cap = min(limit, self.server.page_cap) if self.server.page_cap else limit
+            page = keys[:cap]
+            more = bool(page) and len(keys) > len(page)
+            next_token = None
+            if more:
+                self.server.cursor_counter += 1
+                next_token = (CURSOR if self.server.page_cap and self.server.cursor_counter == 1
+                              else f"cursor-%2F-{self.server.cursor_counter}")
+                self.server.cursors[next_token] = (BUCKET, prefix, limit, page[-1])
             xml = ('<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
                    f'<Name>{BUCKET[1:]}</Name><Prefix>{escape(prefix)}</Prefix>'
-                   f'<KeyCount>{len(page)}</KeyCount><MaxKeys>1000</MaxKeys>'
+                   f'<KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>'
                    f'<IsTruncated>{str(more).lower()}</IsTruncated>')
             if more:
-                xml += f"<NextContinuationToken>{escape(CURSOR)}</NextContinuationToken>"
+                xml += f"<NextContinuationToken>{escape(next_token)}</NextContinuationToken>"
             for key in page:
                 xml += (f"<Contents><Key>{escape(key)}</Key><Size>{len(db[key])}</Size>"
                         '<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"test"</ETag></Contents>')
@@ -121,10 +140,13 @@ class Objects(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def server():
+def server(page_cap=None):
     with HTTPServer(("127.0.0.1", 0), Objects) as srv:
         srv.objects = {}
         srv.events = []
+        srv.cursors = {}
+        srv.cursor_counter = 0
+        srv.page_cap = page_cap
         worker = Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
         worker.start()
         try:
@@ -135,7 +157,7 @@ def server():
 
 
 def self_test():
-    with server() as srv:
+    with server(page_cap=1) as srv:
         def request(method, path, body=b"", corrupt=False):
             con = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
             digest = sha256(body).hexdigest()
@@ -165,7 +187,7 @@ def self_test():
 
 
 def exercise(binary, storage=False):
-    with server() as srv:
+    with server(page_cap=1) as srv:
         with tempfile.TemporaryDirectory(dir=".raven") as root:
             from pathlib import Path
             (Path(root) / "store").mkdir()

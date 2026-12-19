@@ -3,6 +3,26 @@ package s3xml
 import "core:strings"
 import "core:testing"
 
+@(test)
+list_url_fields_decode_once_with_late_encoding :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	expected_values := [?]string{"%2F", "/", " ", "+", "x&y"}
+	for encoded, i in ([?]string{"%252F", "%2F", "+", "%2B", "x&amp;y"}) {
+		expected := expected_values[i]
+		xml := strings.concatenate({"<ListBucketResult><Name>b</Name><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><ContinuationToken>", encoded, "</ContinuationToken><NextContinuationToken>", encoded, "</NextContinuationToken><Contents><Key>", encoded, "</Key><LastModified>d</LastModified><ETag>e</ETag><Size>1</Size></Contents><EncodingType>url</EncodingType></ListBucketResult>"}, context.temp_allocator)
+		r, o := parse_list_objects_v2(200, xml)
+		if o.kind == .Success {
+			ct, _ := r.continuation_token.?
+			nt, _ := r.next_continuation_token.?
+			testing.expect_value(t, ct, expected)
+			testing.expect_value(t, nt, expected)
+			testing.expect_value(t, r.contents[0].key, expected)
+		} else {testing.expect(t, false, "list parse succeeds")}
+		destroy_outcome(&o)
+		destroy_list_objects_v2(&r)
+	}
+}
+
 // Bukko paginated_list_prefix (s3_soko.rs): seven keys under documents/h/pages/
 // plus attachments/x.png, pages of three. The codec decodes every page
 // independently; only this test plays the caller that follows tokens on
