@@ -31,7 +31,7 @@ foreign tlibc {
 }
 
 T_O_TRUNC :: c.int(0x400)
-FIXTURE_ROOT :: ".raven/objectfs-fixtures" // distinct from the -out:.raven/objectfs-tests binary
+FIXTURE_ROOT :: "objectfs-fixtures" // distinct from the -out:.raven/objectfs-tests binary
 BUCKET :: "bukko-library"
 
 Fixture :: struct {
@@ -43,7 +43,13 @@ Fixture :: struct {
 	sc:    Scope,
 }
 
+// Pin the configured Raven directory once. Store-relative paths still
+// reject every symlink below the trusted base. OS probes use the cwd.
 fx_path :: proc(f: ^Fixture, rel: string) -> string {
+	return fmt.tprintf(".raven/%s", fx_rel(f, rel))
+}
+
+fx_rel :: proc(f: ^Fixture, rel: string) -> string {
 	return fmt.tprintf("%s/%s/%s", FIXTURE_ROOT, f.name, rel)
 }
 
@@ -108,7 +114,7 @@ mkdirs :: proc(base: Trusted_Dir, rel: string) -> bool {
 
 fixture_open_store :: proc(f: ^Fixture, read_only: bool) -> Error {
 	err: Error
-	f.store, err = store_open(f.base, fx_path(f, "store"), BUCKET, read_only)
+	f.store, err = store_open(f.base, fx_rel(f, "store"), BUCKET, read_only)
 	if err == .None {
 		f.sc = store_default_scope(f.store)
 	}
@@ -119,11 +125,11 @@ fixture_begin :: proc(t: ^testing.T, name: string, read_only := false) -> (f: Fi
 	f.t = t
 	f.name = name
 	err: Error
-	f.base, err = trusted_dir_open(".")
+	f.base, err = trusted_dir_open(".raven")
 	testing.expect_value(t, err, Error.None)
 	reset_tree(f.base, fmt.tprintf("%s/%s", FIXTURE_ROOT, name))
 	for sub in ([]string{"store", "io", "outside"}) {
-		testing.expect(t, mkdirs(f.base, fx_path(&f, sub)))
+		testing.expect(t, mkdirs(f.base, fx_rel(&f, sub)))
 	}
 	f.io, err = trusted_dir_open(fx_path(&f, "io"))
 	testing.expect_value(t, err, Error.None)
@@ -284,7 +290,7 @@ test_seeded_layout_and_scopes :: proc(t: ^testing.T) {
 	defer fixture_end(&f)
 
 	// A seeded, already prefixed key is read in place: exact bytes, prefix never duplicated.
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "store/bukko-library/documents/aa")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "store/bukko-library/documents/aa")))
 	seeded := bs("%PDF-seeded")
 	testing.expect(t, write_plain(fx_path(&f, "store/bukko-library/documents/aa/source.pdf"), seeded))
 	fixture_reopen(&f, false)
@@ -438,7 +444,7 @@ test_read_only_mode :: proc(t: ^testing.T) {
 	_ = res
 
 	// A read-only store never creates its directories.
-	_, rerr := store_open(f.base, fx_path(&f, "nowhere"), BUCKET, true)
+	_, rerr := store_open(f.base, fx_rel(&f, "nowhere"), BUCKET, true)
 	expect_err(t, rerr, .Not_Found, "read-only open of a missing root")
 	_, aerr := open_dir_at(f.store.root_fd, "never-bucket")
 	expect_err(t, aerr, .Not_Found, "no bucket created")
@@ -697,7 +703,7 @@ test_pagination_over_1105_keys :: proc(t: ^testing.T) {
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("%s/.soko-tmp-0123456789abcdef", pages_dir)), bs("stage")))
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("%s/back\\slash", pages_dir)), bs("bad")))
 	testing.expect_value(t, t_symlink("000000.png", fx_cstr(&f, fmt.tprintf("%s/link.png", pages_dir))), c.int(0))
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "store/bukko-library/documents/h/.soko-tmp-subtree")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "store/bukko-library/documents/h/.soko-tmp-subtree")))
 	testing.expect(t, write_plain(fx_path(&f, "store/bukko-library/documents/h/.soko-tmp-subtree/hidden.png"), bs("h")))
 
 	testing.expect_value(t, list_count(t, f.sc, "documents/h/"), 1105)
@@ -837,9 +843,9 @@ test_symlinks_and_special_files_are_rejected :: proc(t: ^testing.T) {
 
 	// A linked root, or a linked root ancestor, is refused at open.
 	testing.expect_value(t, t_symlink("outside", fx_cstr(&f, "linkroot")), c.int(0))
-	_, rerr := store_open(f.base, fx_path(&f, "linkroot"), BUCKET)
+	_, rerr := store_open(f.base, fx_rel(&f, "linkroot"), BUCKET)
 	expect_err(t, rerr, .Access_Denied, "linked root")
-	_, aerr := store_open(f.base, fx_path(&f, "linkroot/sub"), BUCKET)
+	_, aerr := store_open(f.base, fx_rel(&f, "linkroot/sub"), BUCKET)
 	expect_err(t, aerr, .Access_Denied, "linked root ancestor")
 	_, ok2 := read_plain(fx_path(&f, "outside/sub"))
 	testing.expect(t, !ok2)
@@ -856,7 +862,7 @@ test_import_and_export_confinement :: proc(t: ^testing.T) {
 	testing.expect_value(t, t_symlink("../outside", fx_cstr(&f, "io/linkdir")), c.int(0))
 	testing.expect_value(t, t_symlink("../outside/secret.txt", fx_cstr(&f, "io/destlink")), c.int(0))
 	testing.expect_value(t, t_mkfifo(fx_cstr(&f, "io/fifo"), 0o600), c.int(0))
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "io/adir")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "io/adir")))
 	expect_err(t, put_err(f.sc, "docs/a.txt", bs("object")), .None, "seed")
 
 	// Imports: linked file, linked directory, FIFO (must not block), missing, directory.
@@ -1063,7 +1069,7 @@ test_failed_exports_preserve_existing_destination :: proc(t: ^testing.T) {
 
 	data := pattern(150000, 2)
 	expect_err(t, put_err(f.sc, "docs/a.bin", data), .None, "seed")
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "io/nested")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "io/nested")))
 	keep := bs("keep-me")
 	testing.expect(t, write_plain(fx_path(&f, "io/nested/out.bin"), keep))
 

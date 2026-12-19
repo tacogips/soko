@@ -16,7 +16,7 @@ test_integration_session_across_reopen_and_modes :: proc(t: ^testing.T) {
 	f := fixture_begin(t, "integration-session")
 	defer fixture_end(&f)
 
-	root := fx_path(&f, "deep/er/root")
+	root := fx_rel(&f, "deep/er/root")
 	layout := "deep/er/root/bukko-library"
 	st, err := store_open(f.base, root, BUCKET)
 	expect_err(t, err, .None, "open creates a missing nested root")
@@ -27,7 +27,7 @@ test_integration_session_across_reopen_and_modes :: proc(t: ^testing.T) {
 
 	// Import from a nested trusted location; the blank type is kept as binary, the explicit one trimmed.
 	report := pattern(90000, 21)
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "io/in")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "io/in")))
 	testing.expect(t, write_plain(fx_path(&f, "io/in/report.PDF"), report))
 	pres, perr := object_put_file(sc, "documents/aa/report.PDF", f.io, "in/report.PDF", "")
 	expect_err(t, perr, .None, "put file")
@@ -122,47 +122,47 @@ test_integration_store_open_edge_cases :: proc(t: ^testing.T) {
 		expect_err(t, err, .Invalid_Input, fmt.tprintf("root %q", rel))
 	}
 	for bucket in ([]string{"", "ab", "Upper", "1.2.3.4", "a..b", "-lead", "trail-", "under_score"}) {
-		_, err := store_open(f.base, fx_path(&f, "newroot"), bucket)
+		_, err := store_open(f.base, fx_rel(&f, "newroot"), bucket)
 		expect_err(t, err, .Invalid_Input, fmt.tprintf("bucket %q", bucket))
 	}
 	_, newroot_err := trusted_dir_open(fx_path(&f, "newroot"))
 	testing.expect(t, newroot_err != .None) // validation failed before any directory was made
 
 	// Read-only mode requires everything to exist and creates nothing.
-	_, rerr := store_open(f.base, fx_path(&f, "newroot"), BUCKET, true)
+	_, rerr := store_open(f.base, fx_rel(&f, "newroot"), BUCKET, true)
 	expect_err(t, rerr, .Not_Found, "read-only missing root")
 	_, newroot_err2 := trusted_dir_open(fx_path(&f, "newroot"))
 	testing.expect(t, newroot_err2 != .None)
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "emptyroot")))
-	_, berr := store_open(f.base, fx_path(&f, "emptyroot"), BUCKET, true)
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "emptyroot")))
+	_, berr := store_open(f.base, fx_rel(&f, "emptyroot"), BUCKET, true)
 	expect_err(t, berr, .Not_Found, "read-only missing bucket")
 	testing.expect_value(t, len(dir_names(fx_path(&f, "emptyroot"))), 0)
 
 	// A regular file in the root path is not a directory to descend through or replace.
 	testing.expect(t, write_plain(fx_path(&f, "plainfile"), bs("x")))
-	_, werr := store_open(f.base, fx_path(&f, "plainfile/root"), BUCKET)
+	_, werr := store_open(f.base, fx_rel(&f, "plainfile/root"), BUCKET)
 	expect_err(t, werr, .Access_Denied, "root below a regular file")
-	_, wrerr := store_open(f.base, fx_path(&f, "plainfile/root"), BUCKET, true)
+	_, wrerr := store_open(f.base, fx_rel(&f, "plainfile/root"), BUCKET, true)
 	expect_err(t, wrerr, .Access_Denied, "read-only root below a regular file is not absence")
 	testing.expect(t, file_equals(fx_path(&f, "plainfile"), bs("x")))
 
 	// A dangling link at the root is refused and its target is not created.
 	testing.expect_value(t, t_symlink("nowhere", fx_cstr(&f, "dangling")), c.int(0))
-	_, derr := store_open(f.base, fx_path(&f, "dangling"), BUCKET)
+	_, derr := store_open(f.base, fx_rel(&f, "dangling"), BUCKET)
 	testing.expect(t, derr != .None)
 	_, target_err := trusted_dir_open(fx_path(&f, "nowhere"))
 	testing.expect(t, target_err != .None)
 
 	// A bucket entry that is a regular file is refused for the default bucket.
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "badbucket")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "badbucket")))
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("badbucket/%s", BUCKET)), bs("x")))
-	_, ferr := store_open(f.base, fx_path(&f, "badbucket"), BUCKET)
+	_, ferr := store_open(f.base, fx_rel(&f, "badbucket"), BUCKET)
 	expect_err(t, ferr, .Access_Denied, "default bucket is a file")
 
 	// Closing nothing is allowed, and a store can be reopened after close.
 	store_close(nil)
 	for _ in 0 ..< 5 {
-		s, err := store_open(f.base, fx_path(&f, "reopen"), BUCKET)
+		s, err := store_open(f.base, fx_rel(&f, "reopen"), BUCKET)
 		expect_err(t, err, .None, "reopen")
 		store_close(s)
 	}

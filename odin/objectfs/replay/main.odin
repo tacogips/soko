@@ -40,7 +40,7 @@ import fs ".."
 
 BUCKETS := [2]string{"bucket-a", "bucket-b"}
 DESTS := [2]string{"d1", "d2"}
-RUN_ROOT :: ".raven/objectfs-replay"
+RUN_ROOT :: "objectfs-replay"
 
 Expected :: struct {
 	committed:  map[string]string, // "bucket|key" -> contents
@@ -65,7 +65,7 @@ Actual :: struct {
 
 Run :: struct {
 	label:     string,
-	dir:       string, // "<RUN_ROOT>/run-<n>-<i>", relative to the working directory
+	dir:       string, // "<RUN_ROOT>/run-<n>-<i>", relative to the pinned Raven directory
 	base:      fs.Trusted_Dir,
 	store:     ^fs.Store,
 	read_only: bool,
@@ -278,7 +278,7 @@ export_rel :: proc(r: ^Run, dest: string) -> string {
 }
 
 read_export :: proc(r: ^Run, dest: string) -> (contents: string, present: bool) {
-	data, err := os.read_entire_file(export_rel(r, dest), context.temp_allocator)
+	data, err := os.read_entire_file(fmt.tprintf(".raven/%s", export_rel(r, dest)), context.temp_allocator)
 	if err != nil {
 		return "", false
 	}
@@ -574,9 +574,9 @@ replay_trace :: proc(path: string, index: int) -> (code: int) {
 		label = path,
 		dir   = run_dir,
 	}
-	base, berr := fs.trusted_dir_open(".")
+	base, berr := fs.trusted_dir_open(".raven")
 	if berr != .None {
-		fmt.eprintfln("cannot open the working directory: %v", berr)
+		fmt.eprintfln("cannot open the Raven output directory: %v", berr)
 		return 2
 	}
 	r.base = base
@@ -632,11 +632,11 @@ replay_trace :: proc(path: string, index: int) -> (code: int) {
 			compare_state(&r, &e, &a, before)
 		}
 		if r.failed {
-			fmt.eprintfln("FAIL %s at state %d (op %s); store kept in %s", path, i, e.op, r.dir)
+			fmt.eprintfln("FAIL %s at state %d (op %s); store kept in .raven/%s", path, i, e.op, r.dir)
 			return 1
 		}
 	}
-	fmt.printfln("ok   %s: %d states replayed against %s", path, len(states), r.dir)
+	fmt.printfln("ok   %s: %d states replayed against .raven/%s", path, len(states), r.dir)
 	return 0
 }
 

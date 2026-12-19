@@ -47,7 +47,7 @@ test_regular_file_at_bucket_is_access_denied_on_every_path :: proc(t: ^testing.T
 	// A regular file where the *default* bucket should be: both open modes agree.
 	testing.expect(t, write_plain(fx_path(&f, "store/file-default"), bs("x")))
 	for ro in ([]bool{false, true}) {
-		_, oerr := store_open(f.base, fx_path(&f, "store"), "file-default", ro)
+		_, oerr := store_open(f.base, fx_rel(&f, "store"), "file-default", ro)
 		expect_err(t, oerr, .Access_Denied, fmt.tprintf("open default bucket is a file (read_only=%v)", ro))
 	}
 
@@ -87,7 +87,7 @@ test_list_max_keys_zero_validates_the_bucket :: proc(t: ^testing.T) {
 	expect_err(t, lerr, .Access_Denied, "symlinked bucket")
 
 	// A permission-denied bucket is refused.
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "store/denied-bkt")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "store/denied-bkt")))
 	denied_path := fx_cstr(&f, "store/denied-bkt")
 	testing.expect_value(t, t_chmod(denied_path, 0), c.int(0))
 	defer t_chmod(denied_path, 0o755)
@@ -458,7 +458,7 @@ test_allocation_failure_reads_release_everything :: proc(t: ^testing.T) {
 
 // store_open: every allocation failure closes the descriptors it opened and returns nothing.
 op_store_open :: proc(f: ^Fixture, al: runtime.Allocator) -> Error {
-	s, err := store_open(f.base, fx_path(f, "store"), BUCKET, false, al)
+	s, err := store_open(f.base, fx_rel(f, "store"), BUCKET, false, al)
 	if err == .None {
 		if s == nil {
 			return .Io

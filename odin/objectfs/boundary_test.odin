@@ -286,7 +286,7 @@ test_boundary_key_length_limits_at_the_store :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------------------
 
 seed_plain_keys :: proc(f: ^Fixture, dir_rel: string, n: int) {
-	testing.expect(f.t, mkdirs(f.base, fx_path(f, fmt.tprintf("store/bukko-library/%s", dir_rel))))
+	testing.expect(f.t, mkdirs(f.base, fx_rel(f, fmt.tprintf("store/bukko-library/%s", dir_rel))))
 	for i in 0 ..< n {
 		testing.expect(f.t, write_plain(fx_path(f, fmt.tprintf("store/bukko-library/%s/%04d.txt", dir_rel, i)), bs("x")))
 	}
@@ -396,9 +396,9 @@ test_boundary_listing_skips_foreign_entries_but_keeps_dot_names :: proc(t: ^test
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("%s/docs/.soko-tmp-0123456789abcdef", base)), bs("stage")))
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("%s/docs/back\\slash", base)), bs("x")))
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("%s/docs/ctl\x01name", base)), bs("x")))
-	testing.expect(t, mkdirs(f.base, fx_path(&f, fmt.tprintf("%s/.soko-tmp-dir", base))))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, fmt.tprintf("%s/.soko-tmp-dir", base))))
 	testing.expect(t, write_plain(fx_path(&f, fmt.tprintf("%s/.soko-tmp-dir/inner.txt", base)), bs("x")))
-	testing.expect(t, mkdirs(f.base, fx_path(&f, fmt.tprintf("%s/emptydir/nested", base))))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, fmt.tprintf("%s/emptydir/nested", base))))
 
 	keys, trunc, _ := list_keys(t, f.sc, List_Request{})
 	testing.expect(t, strings_equal(keys, []string{"docs/..x", "docs/.hidden", "docs/real.txt"}) && !trunc)
@@ -427,7 +427,7 @@ test_boundary_nested_import_export_paths_and_malformed_locations :: proc(t: ^tes
 	defer fixture_end(&f)
 
 	data := pattern(70001, 3)
-	testing.expect(t, mkdirs(f.base, fx_path(&f, "io/in/deep")))
+	testing.expect(t, mkdirs(f.base, fx_rel(&f, "io/in/deep")))
 	testing.expect(t, write_plain(fx_path(&f, "io/in/deep/file.txt"), data))
 
 	res, err := object_put_file(f.sc, "docs/imported.txt", f.io, "in/deep/file.txt", "")
