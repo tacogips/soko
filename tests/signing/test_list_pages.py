@@ -70,6 +70,25 @@ class SignedListTests(unittest.TestCase):
         self.server.cursors.clear()
         self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=' + quote(first[1], safe=''))[0], 400)
 
+    def test_oversized_decimal_limit(self):
+        self.assertEqual(self.page('list-type=2&max-keys=' + '9' * 4301)[4], '1000')
+        self.assertEqual(self.page('list-type=2&max-keys=' + '0' * 4301 + '2')[4], '2')
+
+    def test_interleaved_cursor_scopes(self):
+        self.server.objects.update({f'{prefix}/{i}': b'x' for prefix in ('p', 'q') for i in range(4)})
+        p = 'list-type=2&prefix=p%2F&max-keys=2'
+        q = 'list-type=2&prefix=q%2F&max-keys=2'
+        p_token = self.page(p)[1]
+        q_token = self.page(q)[1]
+        p_resume = '&continuation-token=' + quote(p_token, safe='')
+        q_resume = '&continuation-token=' + quote(q_token, safe='')
+        self.assertEqual(self.request('GET', BUCKET + '?' + q + p_resume)[0], 400)
+        self.assertEqual(self.page(p + p_resume + '&start-after=p%2F9')[0], ['p/2', 'p/3'])
+        self.assertEqual(self.page(q + q_resume)[0], ['q/2', 'q/3'])
+        self.assertEqual(self.page(p + p_resume)[0], ['p/2', 'p/3'])
+        self.setUp()
+        self.assertEqual(self.request('GET', BUCKET + '?' + p + p_resume)[0], 400)
+
     def test_encoded_key_lifecycle(self):
         rows = [('p/a%2Fb', 'p/a%252Fb', b'P'), ('p/a/b', 'p/a/b', b'SS'),
                 ('p/東 +&%?#', 'p/%E6%9D%B1%20%2B%26%25%3F%23', b'UUU')]

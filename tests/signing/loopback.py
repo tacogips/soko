@@ -80,7 +80,8 @@ class Objects(BaseHTTPRequestHandler):
             raw_limit = args.get("max-keys", ["1000"])[0]
             if not re.fullmatch(r"[0-9]+", raw_limit):
                 return self.respond(400)
-            limit = min(int(raw_limit), 1000)
+            significant = raw_limit.lstrip('0') or '0'
+            limit = 1000 if len(significant) > 4 else min(int(significant), 1000)
             prefix = args.get("prefix", [""])[0]
             token = args.get("continuation-token")
             if token is not None:
