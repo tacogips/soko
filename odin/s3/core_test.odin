@@ -588,6 +588,31 @@ test_walk_termination_and_cycles :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_walk_composed_decoded_boundaries :: proc(t: ^testing.T) {
+	for cap in ([2]u64{71, 70}) {
+		limits := Walk_Limits{max_pages = 3, max_entries = 10, max_decoded = cap, max_tokens = 10, per_response = 243}
+		w: Walk
+		testing.expect_value(t, walk_init(&w, limits, nil, context.temp_allocator), Error.None)
+		_, e := walk_accept(&w, 1, 11, true, "A")
+		testing.expect_value(t, e, Error.None)
+		_, e = walk_accept(&w, 1, 60, false, nil)
+		if cap == 71 {
+			testing.expect_value(t, e, Error.None)
+		} else {
+			testing.expect_value(t, e, Error.Page_Budget)
+		}
+		walk_destroy(&w)
+	}
+	limits := Walk_Limits{max_pages = 3, max_entries = 10, max_decoded = 11, max_tokens = 10, per_response = 243}
+	w: Walk
+	testing.expect_value(t, walk_init(&w, limits, nil, context.temp_allocator), Error.None)
+	_, e := walk_accept(&w, 1, 11, true, "A")
+	testing.expect_value(t, e, Error.None)
+	testing.expect_value(t, walk_response_cap(&w), u64(0))
+	walk_destroy(&w)
+}
+
+@(test)
 test_walk_budget_boundaries :: proc(t: ^testing.T) {
 	a := context.temp_allocator
 	// Entries: exactly at the cap succeeds, one over fails.

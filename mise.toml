@@ -129,7 +129,7 @@ run = "python tests/signing/check.py"
 
 [tasks."test:fixture"]
 description = "Check loopback S3 transport fixture with synthetic credentials"
-run = "python -B tests/signing/loopback.py"
+run = ["python -B tests/signing/test_list_pages.py", "python -B tests/signing/loopback.py"]
 
 [tasks."parity:signing"]
 depends = ["builds:prepare", "oracle:signing"]
@@ -185,6 +185,7 @@ depends = ["build:port-raven", "build:tls"]
 run = [
   "odin test odin/objectfs -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/objectfs-native",
   "odin test odin/s3 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/s3-native",
+  "odin test tests/storage -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/storage-parity",
   "odin build tests/storage -vet -out:.raven/storage-check",
   "python -B tests/signing/loopback.py .raven/storage-check --storage",
   "odin build odin/s3/smoke -vet -out:.raven/s3-smoke",

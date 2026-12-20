@@ -452,6 +452,58 @@ page_xml :: proc(key, token: string, truncated: bool, size: int) -> string {
 }
 
 @(test)
+test_list_opaque_encoded_tokens :: proc(t: ^testing.T) {
+	cases := []struct { token, encoding, query: string }{
+		{"%2F", "", "%252F"},
+		{"%252F", "<EncodingType>url</EncodingType>", "%252F"},
+		{"%2F", "<EncodingType>url</EncodingType>", "%2F"},
+	}
+	for tc in cases {
+		first, _ := strings.replace_all(page_xml("a", tc.token, true, 0), "</ListBucketResult>", strings.concatenate({tc.encoding, "</ListBucketResult>"}, context.temp_allocator), context.temp_allocator)
+		s := Script{steps = []Step{ok_step(200, nil, first), ok_step(200, nil, page_xml("b", "", false, 0))}}
+		c := new_client(t, &s, test_config())
+		l, e := list_all(&c, "example-bucket")
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, len(s.captured), 2)
+		if len(s.captured) == 2 {
+			expected := strings.concatenate({"http://127.0.0.1:9/example-bucket?list-type=2&continuation-token=", tc.query, "&max-keys=1000"}, context.temp_allocator)
+			testing.expect_value(t, s.captured[1].uri, expected)
+		}
+		listing_destroy(&l, c.allocator)
+		client_destroy(&c)
+	}
+}
+
+@(test)
+test_list_entry_budget_cleanup :: proc(t: ^testing.T) {
+	// Both object entries and common prefixes consume the shared entry budget.
+	for common in ([]bool{false, true}) {
+		second := page_xml("b", "", false, 0)
+		if common {
+			second = `<ListBucketResult><Name>example-bucket</Name><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>b/</Prefix></CommonPrefixes></ListBucketResult>`
+		}
+		for limit in ([]int{1, 2}) {
+			cfg := test_config()
+			cfg.max_entries = limit
+			s := Script{steps = []Step{ok_step(200, nil, page_xml("a", "A", true, 0)), ok_step(200, nil, second)}}
+			c := new_client(t, &s, cfg)
+			l, e := list_all(&c, "example-bucket")
+			if limit == 1 {
+				testing.expect_value(t, e, Error.Page_Budget)
+				testing.expect_value(t, l.pages, 0)
+				testing.expect_value(t, len(l.objects), 0)
+			} else {
+				testing.expect_value(t, e, Error.None)
+				testing.expect_value(t, l.pages, 2)
+			}
+			testing.expect_value(t, len(s.captured), 2)
+			listing_destroy(&l, c.allocator)
+			client_destroy(&c)
+		}
+	}
+}
+
+@(test)
 test_list_two_pages :: proc(t: ^testing.T) {
 	s := Script{steps = []Step{
 		ok_step(200, nil, page_xml("a", "page+/=&amp;", true, 0)),
@@ -1187,4 +1239,121 @@ test_client_allocation_faults :: proc(t: ^testing.T) {
 		}
 		client_destroy(&c)
 	}
+}
+
+@(test)
+test_list_later_page_failure_cleanup :: proc(t: ^testing.T) {
+	cases := []struct { second: string, want: Error }{
+		{page_xml("b", "", true, 0), .Page_Missing_Token},
+		{`<ListBucketResult>`, .Invalid_Response},
+	}
+	for tc in cases {
+		s := Script{steps = []Step{
+			ok_step(200, nil, page_xml("a", "A", true, 1)),
+			ok_step(200, nil, tc.second),
+		}}
+		c := new_client(t, &s, test_config())
+		l, e := list_all(&c, "example-bucket")
+		testing.expect_value(t, e, tc.want)
+		testing.expect_value(t, len(s.captured), 2)
+		testing.expect_value(t, len(l.objects), 0)
+		testing.expect_value(t, l.pages, 0)
+		listing_destroy(&l, c.allocator)
+		client_destroy(&c)
+	}
+}
+
+@(test)
+test_list_nonadjacent_token_cycle_cleanup :: proc(t: ^testing.T) {
+	s := Script{steps = []Step{
+		ok_step(200, nil, page_xml("a", "A", true, 1)),
+		ok_step(200, nil, page_xml("b", "B", true, 1)),
+		ok_step(200, nil, page_xml("c", "A", true, 1)),
+	}}
+	c := new_client(t, &s, test_config())
+	l, e := list_all(&c, "example-bucket")
+	testing.expect_value(t, e, Error.Page_Cycle)
+	testing.expect_value(t, len(s.captured), 3)
+	testing.expect_value(t, len(l.objects), 0)
+	testing.expect_value(t, l.pages, 0)
+	listing_destroy(&l, c.allocator)
+	client_destroy(&c)
+}
+
+@(test)
+test_list_empty_truncated_page_then_final_stray_token :: proc(t: ^testing.T) {
+	s := Script{steps = []Step{
+		ok_step(200, nil, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>example-bucket</Name><Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>A</NextContinuationToken></ListBucketResult>`),
+		ok_step(200, nil, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>example-bucket</Name><Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><NextContinuationToken>ignored</NextContinuationToken></ListBucketResult>`),
+	}}
+	c := new_client(t, &s, test_config())
+	defer client_destroy(&c)
+	l, e := list_all(&c, "example-bucket")
+	defer listing_destroy(&l, c.allocator)
+	testing.expect_value(t, e, Error.None)
+	testing.expect_value(t, len(s.captured), 2)
+	testing.expect_value(t, l.pages, 2)
+	testing.expect_value(t, len(l.objects), 0)
+}
+
+@(test)
+test_list_explicit_empty_token_after_accepted_page :: proc(t: ^testing.T) {
+	s := Script{steps = []Step{
+		ok_step(200, nil, page_xml("a", "A", true, 1)),
+		ok_step(200, nil, `<ListBucketResult><Name>example-bucket</Name><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken><Contents><Key>b</Key><LastModified>d</LastModified><ETag>e</ETag><Size>1</Size></Contents></ListBucketResult>`),
+	}}
+	c := new_client(t, &s, test_config())
+	defer client_destroy(&c)
+	l, e := list_all(&c, "example-bucket")
+	defer listing_destroy(&l, c.allocator)
+	testing.expect_value(t, e, Error.Page_Missing_Token)
+	testing.expect_value(t, len(s.captured), 2)
+	testing.expect_value(t, l.pages, 0)
+	testing.expect(t, l.objects == nil && l.prefixes == nil)
+}
+
+@(test)
+test_list_composed_budget_boundaries :: proc(t: ^testing.T) {
+ p := `<ListBucketResult><Name>b</Name><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>A</NextContinuationToken><Contents><Key>a</Key><LastModified>d</LastModified><ETag>e</ETag><Size>1</Size></Contents></ListBucketResult>`
+ q := `<ListBucketResult><Name>b</Name><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</Key><LastModified>d</LastModified><ETag>e</ETag><Size>1</Size></Contents></ListBucketResult>`
+ r := `<ListBucketResult><Name>b</Name><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>B</NextContinuationToken><Contents><Key>b</Key><LastModified>d</LastModified><ETag>e</ETag><Size>1</Size></Contents></ListBucketResult>`
+ testing.expect_value(t, len(p), 241)
+ testing.expect_value(t, len(q), 243)
+ testing.expect_value(t, len(r), 241)
+ backing_lengths := [?]int{11, 60, 11}
+ for body, i in ([?]string{p, q, r}) {
+  parsed, outcome := s3xml.parse_list_objects_v2(200, body)
+  testing.expect(t, outcome.kind == .Success)
+  testing.expect_value(t, len(parsed.backing), backing_lengths[i])
+  s3xml.destroy_outcome(&outcome)
+  s3xml.destroy_list_objects_v2(&parsed)
+ }
+ for mode in 0..<8 {
+  cfg := test_config()
+  steps := []Step{ok_step(200, nil, p), ok_step(200, nil, q)}
+  expected := Error.None
+  calls := 2
+  switch mode {
+  case 0: cfg.max_response_bytes = 243
+  case 1: cfg.max_response_bytes = 242; expected = .Limit
+  case 2: cfg.max_decoded_bytes = 254
+  case 3: cfg.max_decoded_bytes = 253; expected = .Limit
+  case 4: cfg.max_pages = 2; cfg.max_token_bytes = 1
+  case 5: cfg.max_pages = 2; steps = []Step{ok_step(200, nil, p), ok_step(200, nil, r), ok_step(200, nil, q)}; expected = .Page_Budget
+  case 6: cfg.max_pages = 3; cfg.max_token_bytes = 2; steps = []Step{ok_step(200, nil, p), ok_step(200, nil, r), ok_step(200, nil, q)}; calls = 3
+  case 7: cfg.max_pages = 3; cfg.max_token_bytes = 1; steps = []Step{ok_step(200, nil, p), ok_step(200, nil, r), ok_step(200, nil, q)}; expected = .Page_Budget
+  }
+  s := Script{steps = steps}
+  c := new_client(t, &s, cfg)
+  l, e := list_all(&c, "example-bucket")
+  testing.expect_value(t, e, expected)
+  testing.expect_value(t, len(s.captured), calls)
+  if expected != .None {
+   testing.expect_value(t, l.pages, 0)
+   testing.expect_value(t, len(l.objects), 0)
+   testing.expect_value(t, len(l.prefixes), 0)
+  }
+  listing_destroy(&l, c.allocator)
+  client_destroy(&c)
+ }
 }
