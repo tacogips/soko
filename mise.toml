@@ -103,11 +103,11 @@ run = "python cli/build_paths.py --migrate"
 [tasks."build:cli"]
 depends = ["builds:prepare"]
 description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
-sources = ["cli/*.odin", "cli/build_paths.py"]
+sources = ["vendor/raven/cli/*.odin", "vendor/raven/ir/args/*.odin", "vendor/raven/cli/run_dir.py", "vendor/raven/cli/raven-builds.md", "cli/build_paths.py"]
 outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = [
-  "odin build cli -out:cli/raven-boot",
-  "cli/raven-boot install bin",
+  "odin build cli -out:.raven/raven-boot",
+  ".raven/raven-boot install bin",
 ]
 
 [tasks."build:ir"]
@@ -229,12 +229,13 @@ run = [
 
 [tasks."test:multipart"]
 depends = ["build:port-raven"]
+shell = ".raven/raven builds run -- sh -e -c"
 run = [
   ".raven/raven lean prove odin/s3/multipart/Upload.lean",
   "odin test odin/s3/multipart/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/multipart-replay-tests",
   ".raven/raven quint check odin/s3/multipart/upload.qnt",
   '''set -eu
-  traces=$(mktemp -d .raven/multipart.XXXXXXXX)
+  traces="$RAVEN_RUN_DIR"
   odin build odin/s3/multipart/replay -vet -vet-packages:main -out:"$traces/replay"
   quint test odin/s3/multipart/upload.qnt --match '_run$' --backend rust --seed=12345 --out-itf "$traces/{test}.itf.json"
   set -- "$traces"/*_run.itf.json

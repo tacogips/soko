@@ -59,18 +59,26 @@ mise PATH. Prefix commands with `mise exec --` outside an activated shell.
 
 ## Build output
 
-`mise run build:cli` and tasks that depend on it prepare two local links.
-`.raven` points to `~/.builds/raven/<directory>-<hash>/` and
+For a fresh checkout, `mise run build:cli` and tasks that depend on it prepare
+two local links. `.raven` points to `~/.builds/raven/<directory>-<hash>/` and
 `_apalache-out` points to its `_apalache-out` subdirectory. The hash is
 the first 16 hex digits of SHA-256 of the canonical checkout path. Same-name
 clones and worktrees have distinct paths. Switching branches in place
 reuses the same directory. Set `RAVEN_BUILD_ROOT` before the first run to
 choose another parent. The CLI binaries stay in ignored `bin/`.
+Without an explicit storage policy, an existing local `.raven` directory is
+preserved and preparation does not create the paired `_apalache-out` link.
 
-Existing directories and custom links are preserved during normal builds.
-Stop verification jobs before using `mise run builds:migrate` to move
-existing local output. Migration refuses to combine two nonempty output
-trees. The Lean-specific `RAVEN_LEAN_OUT` and `RAVEN_LEAN_OLEAN` settings
+The CLI sources follow the pinned Raven submodule. Initialize submodules
+before building. With explicit storage settings, a local output directory
+or a mismatched link stops the build. Compare `raven home` with
+`raven builds path` and stop writers before `mise run builds:migrate`.
+Migration refuses to combine two nonempty output trees.
+
+Use `raven builds run -- PROGRAM [ARG...]` for disposable test output.
+Write temporary files to the child process’s `RAVEN_RUN_DIR`. Raven keeps
+failed runs and removes this directory on success. Keep durable reports
+outside the run directory. See `raven skill prompt` for usage. The Lean-specific `RAVEN_LEAN_OUT` and `RAVEN_LEAN_OLEAN` settings
 still override their respective defaults.
 
 ## Odin build output
