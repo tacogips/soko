@@ -6,6 +6,7 @@ import "core:mem"
 import "core:strings"
 import "../../vendor/odin-http-client/odin/http"
 import "../../odin/s3"
+import s3xml "../../odin/s3xml"
 import "core:slice"
 import "core:testing"
 import fs "../../odin/objectfs"
@@ -178,6 +179,8 @@ test_s3_encoded_key_lifecycle :: proc(t: ^testing.T) {
 
 PARITY_KEYS :: [8]string{"attachments/x.png", "documents/h/pages/000000.png", "documents/h/pages/000001.png", "documents/h/pages/000002.png", "documents/h/pages/000003.png", "documents/h/pages/000004.png", "documents/h/pages/000005.png", "documents/h/pages/000006.png"}
 PARITY_SIZES :: [8]int{8, 1, 2, 3, 4, 5, 6, 7}
+PARITY_PAGE_SIZE :: 3
+PARITY_PREFIX :: "documents/h/"
 Parity_Transport :: struct {t: ^testing.T, prefix: string, calls: int}
 parity_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
  s := (^Parity_Transport)(user)
@@ -185,14 +188,15 @@ parity_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
  page := s.calls
  s.calls += 1
  if !testing.expect(s.t, page < 3) {return {}, http.Failure{err = .Timeout}}
+ if !testing.expect(s.t, s.prefix == "" || s.prefix == PARITY_PREFIX) {return {}, http.Failure{err = .Head_Rejected}}
  prefix_query := s.prefix == "" ? "" : "&prefix=documents%2Fh%2F"
  token_query := page == 0 ? "" : (page == 1 ? "&continuation-token=cursor%2B1" : "&continuation-token=cursor%2F2")
  target := fmt.tprintf("http://127.0.0.1:9/example-bucket?list-type=2%s%s&max-keys=3", prefix_query, token_query)
  if !testing.expect_value(s.t, req.method, http.Method.GET) {return {}, http.Failure{err = .Timeout}}
  if !testing.expect_value(s.t, req.uri, target) {return {}, http.Failure{err = .Timeout}}
- start := (s.prefix == "" ? 0 : 1) + page * 3
- end := min(start+3, 8)
- truncated := end < 8
+ start := (s.prefix == "" ? 0 : 1) + page * PARITY_PAGE_SIZE
+ end := min(start + PARITY_PAGE_SIZE, len(keys))
+ truncated := end < len(keys)
  body := fmt.tprintf("<ListBucketResult><Name>example-bucket</Name><MaxKeys>3</MaxKeys><IsTruncated>%s</IsTruncated>", truncated ? "true" : "false")
  for i in start..<end {body = strings.concatenate({body, fmt.tprintf("<Contents><Key>%s</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>test</ETag><Size>%d</Size></Contents>", keys[i], sizes[i])}, context.temp_allocator)}
  if truncated {body = strings.concatenate({body, page == 0 ? "<NextContinuationToken>cursor+1</NextContinuationToken>" : "<NextContinuationToken>cursor/2</NextContinuationToken>"}, context.temp_allocator)}
@@ -209,7 +213,6 @@ parity_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
  return resp, {}
 }
 
-import s3xml "../../odin/s3xml"
 
 @(test)
 test_ordered_list_parity :: proc(t: ^testing.T) {
@@ -225,7 +228,7 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
  if !testing.expect_value(t, se, fs.Error.None) {return}
  defer fs.store_close(store)
  scope := fs.store_default_scope(store)
- for i := 7; i >= 0; i -= 1 {
+ for i := len(keys) - 1; i >= 0; i -= 1 {
   data := make([]u8, sizes[i], context.temp_allocator)
   put, pe := fs.object_put_bytes(scope, keys[i], data, "text/plain")
   testing.expect_value(t, pe, fs.Error.None)
@@ -241,17 +244,17 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
  client: s3.Client
  if !testing.expect_value(t, s3.client_init(&client, cfg, s3.Hooks{user = &transport, clock = clock_fixture, transport = parity_transport}), s3.Error.None) {return}
  defer s3.client_destroy(&client)
- for prefix in ([]string{"", "documents/h/"}) {
+ for prefix in ([]string{"", PARITY_PREFIX}) {
   transport.prefix = prefix
   transport.calls = 0
   start := prefix == "" ? 0 : 1
   local_token, remote_token := "", ""
   for page in 0..<3 {
-   offset := start + page*3
-   count := min(3, 8-offset)
-   local, le := fs.object_list(scope, fs.List_Request{prefix = prefix, max_keys = u32(3), continuation_token = local_token})
+   offset := start + page * PARITY_PAGE_SIZE
+   count := min(PARITY_PAGE_SIZE, len(keys) - offset)
+   local, le := fs.object_list(scope, fs.List_Request{prefix = prefix, max_keys = u32(PARITY_PAGE_SIZE), continuation_token = local_token})
    testing.expect_value(t, le, fs.Error.None)
-   query := s3.Page_Query{max_keys = u32(3)}
+   query := s3.Page_Query{max_keys = u32(PARITY_PAGE_SIZE)}
    if prefix != "" {query.prefix = prefix}
    if remote_token != "" {query.continuation_token = remote_token}
    remote, re := s3.list_page(&client, BUCKET, query)
@@ -276,17 +279,17 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
   }
   testing.expect_value(t, transport.calls, 3)
   transport.calls = 0
-  all, ae := s3.list_all(&client, BUCKET, s3.List_Options{prefix = prefix, max_keys = 3})
+  all, ae := s3.list_all(&client, BUCKET, s3.List_Options{prefix = prefix, max_keys = PARITY_PAGE_SIZE})
   testing.expect_value(t, ae, s3.Error.None)
   testing.expect_value(t, all.pages, 3)
-  testing.expect_value(t, len(all.objects), 8-start)
-  for row, i in all.objects {if i+start < 8 {testing.expect_value(t, row.key, keys[i+start]); testing.expect_value(t, row.size, u64(sizes[i+start]))}}
+  testing.expect_value(t, len(all.objects), len(keys) - start)
+  for row, i in all.objects {if i+start < len(keys) {testing.expect_value(t, row.key, keys[i+start]); testing.expect_value(t, row.size, u64(sizes[i+start]))}}
   s3.listing_destroy(&all, context.allocator)
   testing.expect_value(t, transport.calls, 3)
   ids, ie := fs.object_list_ids(scope, prefix)
   testing.expect_value(t, ie, fs.Error.None)
-  testing.expect_value(t, len(ids), 8-start)
-  for id, i in ids {if i+start < 8 {testing.expect_value(t, id.key, keys[i+start])}}
+  testing.expect_value(t, len(ids), len(keys) - start)
+  for id, i in ids {if i+start < len(keys) {testing.expect_value(t, id.key, keys[i+start])}}
   fs.object_ids_destroy(ids, context.allocator)
  }
 }

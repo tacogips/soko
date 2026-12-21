@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, quote, unquote
 from xml.sax.saxutils import escape
 
 from check import authorization
@@ -17,6 +17,8 @@ from check import authorization
 REGION = "ap-northeast-1"
 TOKEN = "opaque/+=="
 CURSOR = "page+/=&"
+# Exercise reserved characters and an already escaped slash on separate listings.
+LIST_CURSORS = (CURSOR, "cursor-%2F-2")
 BUCKET = "/example-bucket"
 
 
@@ -100,8 +102,7 @@ class Objects(BaseHTTPRequestHandler):
             next_token = None
             if more:
                 self.server.cursor_counter += 1
-                next_token = (CURSOR if self.server.page_cap and self.server.cursor_counter == 1
-                              else f"cursor-%2F-{self.server.cursor_counter}")
+                next_token = next(self.server.tokens, f"cursor-%2F-{self.server.cursor_counter}")
                 self.server.cursors[next_token] = (BUCKET, prefix, limit, page[-1])
             xml = ('<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
                    f'<Name>{BUCKET[1:]}</Name><Prefix>{escape(prefix)}</Prefix>'
@@ -141,12 +142,13 @@ class Objects(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def server(page_cap=None):
+def server(page_cap=None, tokens=()):
     with HTTPServer(("127.0.0.1", 0), Objects) as srv:
         srv.objects = {}
         srv.events = []
         srv.cursors = {}
         srv.cursor_counter = 0
+        srv.tokens = iter(tokens)
         srv.page_cap = page_cap
         worker = Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
         worker.start()
@@ -158,7 +160,7 @@ def server(page_cap=None):
 
 
 def self_test():
-    with server(page_cap=1) as srv:
+    with server(page_cap=1, tokens=LIST_CURSORS) as srv:
         def request(method, path, body=b"", corrupt=False):
             con = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
             digest = sha256(body).hexdigest()
@@ -188,7 +190,7 @@ def self_test():
 
 
 def exercise(binary, storage=False):
-    with server(page_cap=1) as srv:
+    with server(page_cap=1, tokens=LIST_CURSORS) as srv:
         with tempfile.TemporaryDirectory(dir=".raven") as root:
             from pathlib import Path
             (Path(root) / "store").mkdir()
@@ -198,10 +200,9 @@ def exercise(binary, storage=False):
         list_queries = [query for method, path, query in srv.events
                         if method == "GET" and path == BUCKET]
         initial = "list-type=2&max-keys=1000"
-        first_next = "list-type=2&continuation-token=page%2B%2F%3D%26&max-keys=1000"
-        expected = [initial, first_next]
-        if not storage:
-            expected += [initial, "list-type=2&continuation-token=cursor-%252F-2&max-keys=1000"]
+        expected = []
+        for token in LIST_CURSORS[:1] if storage else LIST_CURSORS:
+            expected.extend([initial, f"list-type=2&continuation-token={quote(token, safe='')}&max-keys=1000"])
         if list_queries != expected:
             raise AssertionError(f"unexpected LIST exchanges: {list_queries!r}, expected {expected!r}")
         if (verbs.count("PUT") < 2 or "HEAD" not in verbs or "GET" not in verbs

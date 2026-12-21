@@ -1,4 +1,5 @@
 import io
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 from email.message import Message
@@ -11,7 +12,7 @@ from loopback import Objects, BUCKET, REGION, TOKEN, authorization
 
 class SignedListTests(unittest.TestCase):
     def setUp(self):
-        self.server = SimpleNamespace(server_port=12345, objects={}, events=[], cursors={}, cursor_counter=0, page_cap=None)
+        self.server = SimpleNamespace(server_port=12345, objects={}, events=[], cursors={}, cursor_counter=0, tokens=iter(()), page_cap=None)
 
     def request(self, method, target, body=b''):
         h = Objects.__new__(Objects)
@@ -72,8 +73,9 @@ class SignedListTests(unittest.TestCase):
         self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=' + quote(first[1], safe=''))[0], 400)
 
     def test_oversized_decimal_limit(self):
-        self.assertEqual(self.page('list-type=2&max-keys=' + '9' * 4301)[4], '1000')
-        self.assertEqual(self.page('list-type=2&max-keys=' + '0' * 4301 + '2')[4], '2')
+        oversized = sys.int_info.default_max_str_digits + 1
+        self.assertEqual(self.page('list-type=2&max-keys=' + '9' * oversized)[4], '1000')
+        self.assertEqual(self.page('list-type=2&max-keys=' + '0' * oversized + '2')[4], '2')
 
     def test_interleaved_cursor_scopes(self):
         self.server.objects.update({f'{prefix}/{i}': b'x' for prefix in ('p', 'q') for i in range(4)})
