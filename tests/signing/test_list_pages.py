@@ -4,10 +4,20 @@ import unittest
 import xml.etree.ElementTree as ET
 from email.message import Message
 from hashlib import sha256
+from typing import NamedTuple, Optional
 from types import SimpleNamespace
 from urllib.parse import quote
 
 from loopback import Objects, BUCKET, REGION, TOKEN, authorization
+
+
+class ListPage(NamedTuple):
+    keys: list
+    next_token: Optional[str]
+    is_truncated: Optional[str]
+    key_count: Optional[str]
+    max_keys: Optional[str]
+    sizes: list
 
 
 class SignedListTests(unittest.TestCase):
@@ -34,11 +44,12 @@ class SignedListTests(unittest.TestCase):
         self.assertEqual(status, 200)
         xml = ET.fromstring(data)
         ns = {'s': 'http://s3.amazonaws.com/doc/2006-03-01/'}
-        return ([x.text for x in xml.findall('s:Contents/s:Key', ns)],
-                xml.findtext('s:NextContinuationToken', namespaces=ns),
-                xml.findtext('s:IsTruncated', namespaces=ns),
-                xml.findtext('s:KeyCount', namespaces=ns), xml.findtext('s:MaxKeys', namespaces=ns),
-                [int(x.text) for x in xml.findall('s:Contents/s:Size', ns)])
+        return ListPage(keys=[x.text for x in xml.findall('s:Contents/s:Key', ns)],
+                        next_token=xml.findtext('s:NextContinuationToken', namespaces=ns),
+                        is_truncated=xml.findtext('s:IsTruncated', namespaces=ns),
+                        key_count=xml.findtext('s:KeyCount', namespaces=ns),
+                        max_keys=xml.findtext('s:MaxKeys', namespaces=ns),
+                        sizes=[int(x.text) for x in xml.findall('s:Contents/s:Size', ns)])
 
     def test_list_pages(self):
         self.server.objects.update({f'p/{i}': b'x' for i in reversed(range(8))})
@@ -60,8 +71,8 @@ class SignedListTests(unittest.TestCase):
         self.server.objects.update({f'p/{i}': b'x' for i in range(4)})
         base = 'list-type=2&prefix=p%2F&max-keys=2'
         first = self.page(base)
-        self.assertEqual(first[0], ['p/0', 'p/1'])
-        self.assertEqual(self.page(base + '&continuation-token=' + quote(first[1], safe='')),
+        self.assertEqual(first.keys, ['p/0', 'p/1'])
+        self.assertEqual(self.page(base + '&continuation-token=' + quote(first.next_token, safe='')),
                          (['p/2', 'p/3'], None, 'false', '2', '2', [1, 1]))
         self.assertEqual(self.page(base + '&start-after=p%2F1a')[0], ['p/2', 'p/3'])
         self.assertEqual(self.page(base + '&start-after=p%2F9'), ([], None, 'false', '0', '2', []))
@@ -70,12 +81,12 @@ class SignedListTests(unittest.TestCase):
         self.assertEqual(self.page('list-type=2&prefix=p%2F&max-keys=1')[0], ['p/0'])
         self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=')[0], 400)
         self.server.cursors.clear()
-        self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=' + quote(first[1], safe=''))[0], 400)
+        self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=' + quote(first.next_token, safe=''))[0], 400)
 
     def test_oversized_decimal_limit(self):
         oversized = sys.int_info.default_max_str_digits + 1
-        self.assertEqual(self.page('list-type=2&max-keys=' + '9' * oversized)[4], '1000')
-        self.assertEqual(self.page('list-type=2&max-keys=' + '0' * oversized + '2')[4], '2')
+        self.assertEqual(self.page('list-type=2&max-keys=' + '9' * oversized).max_keys, '1000')
+        self.assertEqual(self.page('list-type=2&max-keys=' + '0' * oversized + '2').max_keys, '2')
 
     def test_interleaved_cursor_scopes(self):
         self.server.objects.update({f'{prefix}/{i}': b'x' for prefix in ('p', 'q') for i in range(4)})

@@ -1328,32 +1328,45 @@ test_list_composed_budget_boundaries :: proc(t: ^testing.T) {
   s3xml.destroy_outcome(&outcome)
   s3xml.destroy_list_objects_v2(&parsed)
  }
- for mode in 0..<8 {
-  cfg := test_config()
-  steps := []Step{ok_step(200, nil, p), ok_step(200, nil, q)}
-  expected := Error.None
-  calls := 2
-  switch mode {
-  case 0: cfg.max_response_bytes = 243
-  case 1: cfg.max_response_bytes = 242; expected = .Limit
-  case 2: cfg.max_decoded_bytes = 254
-  case 3: cfg.max_decoded_bytes = 253; expected = .Limit
-  case 4: cfg.max_pages = 2; cfg.max_token_bytes = 1
-  case 5: cfg.max_pages = 2; steps = []Step{ok_step(200, nil, p), ok_step(200, nil, r), ok_step(200, nil, q)}; expected = .Page_Budget
-  case 6: cfg.max_pages = 3; cfg.max_token_bytes = 2; steps = []Step{ok_step(200, nil, p), ok_step(200, nil, r), ok_step(200, nil, q)}; calls = 3
-  case 7: cfg.max_pages = 3; cfg.max_token_bytes = 1; steps = []Step{ok_step(200, nil, p), ok_step(200, nil, r), ok_step(200, nil, q)}; expected = .Page_Budget
-  }
-  s := Script{steps = steps}
-  c := new_client(t, &s, cfg)
-  l, e := list_all(&c, "example-bucket")
-  testing.expect_value(t, e, expected)
-  testing.expect_value(t, len(s.captured), calls)
-  if expected != .None {
-   testing.expect_value(t, l.pages, 0)
-   testing.expect_value(t, len(l.objects), 0)
-   testing.expect_value(t, len(l.prefixes), 0)
-  }
-  listing_destroy(&l, c.allocator)
-  client_destroy(&c)
- }
+	two_pages := []string{p, q}
+	three_pages := []string{p, r, q}
+	Case :: struct {
+		response_bytes, decoded_bytes, token_bytes: u64,
+		max_pages, calls: int,
+		bodies: []string,
+		expected: Error,
+	}
+	// Boundaries derive from the asserted fixture sizes: the second page is
+	// len(q) bytes and the first page decodes to backing_lengths[0] bytes.
+	cases := []Case{
+		{response_bytes = u64(len(q)), calls = 2, bodies = two_pages},
+		{response_bytes = u64(len(q) - 1), calls = 2, bodies = two_pages, expected = .Limit},
+		{decoded_bytes = u64(backing_lengths[0] + len(q)), calls = 2, bodies = two_pages},
+		{decoded_bytes = u64(backing_lengths[0] + len(q) - 1), calls = 2, bodies = two_pages, expected = .Limit},
+		{max_pages = 2, token_bytes = 1, calls = 2, bodies = two_pages},
+		{max_pages = 2, calls = 2, bodies = three_pages, expected = .Page_Budget},
+		{max_pages = 3, token_bytes = 2, calls = 3, bodies = three_pages},
+		{max_pages = 3, token_bytes = 1, calls = 2, bodies = three_pages, expected = .Page_Budget},
+	}
+	for tc in cases {
+		cfg := test_config()
+		if tc.response_bytes != 0 {cfg.max_response_bytes = tc.response_bytes}
+		if tc.decoded_bytes != 0 {cfg.max_decoded_bytes = tc.decoded_bytes}
+		if tc.max_pages != 0 {cfg.max_pages = tc.max_pages}
+		if tc.token_bytes != 0 {cfg.max_token_bytes = tc.token_bytes}
+		steps := make([]Step, len(tc.bodies), context.temp_allocator)
+		for body, i in tc.bodies {steps[i] = ok_step(200, nil, body)}
+		s := Script{steps = steps}
+		c := new_client(t, &s, cfg)
+		l, e := list_all(&c, "example-bucket")
+		testing.expect_value(t, e, tc.expected)
+		testing.expect_value(t, len(s.captured), tc.calls)
+		if tc.expected != .None {
+			testing.expect_value(t, l.pages, 0)
+			testing.expect_value(t, len(l.objects), 0)
+			testing.expect_value(t, len(l.prefixes), 0)
+		}
+		listing_destroy(&l, c.allocator)
+		client_destroy(&c)
+	}
 }

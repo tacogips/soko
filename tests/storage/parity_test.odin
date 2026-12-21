@@ -36,7 +36,7 @@ test_local_encoded_key_lifecycle :: proc(t: ^testing.T) {
  for stage in 0..<3 {
   page, e := fs.object_list(scope, fs.List_Request{prefix = "p/", max_keys = u32(3)})
   testing.expect_value(t, e, fs.Error.None)
-  start := stage == 0 ? 0 : (stage == 1 ? 1 : 3)
+  start := STAGE_STARTS[stage]
   testing.expect_value(t, len(page.entries), 3-start)
   testing.expect(t, !page.truncated && page.next_token == "")
   for entry, i in page.entries {
@@ -154,7 +154,7 @@ test_s3_encoded_key_lifecycle :: proc(t: ^testing.T) {
  for stage in 0..<3 {
   listing, le := s3.list_all(&client, BUCKET, s3.List_Options{prefix = "p/", max_keys = 3})
   testing.expect_value(t, le, s3.Error.None)
-  start := stage == 0 ? 0 : (stage == 1 ? 1 : 3)
+  start := STAGE_STARTS[stage]
   testing.expect_value(t, len(listing.objects), 3-start)
   testing.expect_value(t, listing.pages, 1)
   for row, i in listing.objects {
@@ -181,6 +181,26 @@ PARITY_KEYS :: [8]string{"attachments/x.png", "documents/h/pages/000000.png", "d
 PARITY_SIZES :: [8]int{8, 1, 2, 3, 4, 5, 6, 7}
 PARITY_PAGE_SIZE :: 3
 PARITY_PREFIX :: "documents/h/"
+@(rodata)
+STAGE_STARTS := [3]int{0, 1, 3}
+
+// Index of the first PARITY_KEYS entry selected by prefix. The keys are sorted,
+// so the selected keys must form one contiguous tail; this asserts that shape
+// instead of assuming it from the prefix string.
+parity_first_match :: proc(t: ^testing.T, prefix: string) -> int {
+	keys := PARITY_KEYS
+	first, matched := -1, 0
+	for key, i in keys {
+		if strings.has_prefix(key, prefix) {
+			if first < 0 {first = i}
+			testing.expect_value(t, i, first + matched)
+			matched += 1
+		} else {
+			testing.expect_value(t, matched, 0)
+		}
+	}
+	return first
+}
 Parity_Transport :: struct {t: ^testing.T, prefix: string, calls: int}
 parity_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
  s := (^Parity_Transport)(user)
@@ -194,7 +214,7 @@ parity_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
  target := fmt.tprintf("http://127.0.0.1:9/example-bucket?list-type=2%s%s&max-keys=3", prefix_query, token_query)
  if !testing.expect_value(s.t, req.method, http.Method.GET) {return {}, http.Failure{err = .Timeout}}
  if !testing.expect_value(s.t, req.uri, target) {return {}, http.Failure{err = .Timeout}}
- start := (s.prefix == "" ? 0 : 1) + page * PARITY_PAGE_SIZE
+ start := parity_first_match(s.t, s.prefix) + page * PARITY_PAGE_SIZE
  end := min(start + PARITY_PAGE_SIZE, len(keys))
  truncated := end < len(keys)
  body := fmt.tprintf("<ListBucketResult><Name>example-bucket</Name><MaxKeys>3</MaxKeys><IsTruncated>%s</IsTruncated>", truncated ? "true" : "false")
@@ -247,7 +267,8 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
  for prefix in ([]string{"", PARITY_PREFIX}) {
   transport.prefix = prefix
   transport.calls = 0
-  start := prefix == "" ? 0 : 1
+  start := parity_first_match(t, prefix)
+  testing.expect_value(t, start, prefix == "" ? 0 : 1)
   local_token, remote_token := "", ""
   for page in 0..<3 {
    offset := start + page * PARITY_PAGE_SIZE

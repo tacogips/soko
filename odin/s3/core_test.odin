@@ -589,24 +589,27 @@ test_walk_termination_and_cycles :: proc(t: ^testing.T) {
 
 @(test)
 test_walk_composed_decoded_boundaries :: proc(t: ^testing.T) {
-	for cap in ([2]u64{71, 70}) {
+	FIRST_DECODED :: u64(11)
+	SECOND_DECODED :: u64(60)
+	TOTAL_DECODED :: FIRST_DECODED + SECOND_DECODED
+	for cap in ([2]u64{TOTAL_DECODED, TOTAL_DECODED - 1}) {
 		limits := Walk_Limits{max_pages = 3, max_entries = 10, max_decoded = cap, max_tokens = 10, per_response = 243}
 		w: Walk
 		testing.expect_value(t, walk_init(&w, limits, nil, context.temp_allocator), Error.None)
-		_, e := walk_accept(&w, 1, 11, true, "A")
+		_, e := walk_accept(&w, 1, FIRST_DECODED, true, "A")
 		testing.expect_value(t, e, Error.None)
-		_, e = walk_accept(&w, 1, 60, false, nil)
-		if cap == 71 {
+		_, e = walk_accept(&w, 1, SECOND_DECODED, false, nil)
+		if cap == TOTAL_DECODED {
 			testing.expect_value(t, e, Error.None)
 		} else {
 			testing.expect_value(t, e, Error.Page_Budget)
 		}
 		walk_destroy(&w)
 	}
-	limits := Walk_Limits{max_pages = 3, max_entries = 10, max_decoded = 11, max_tokens = 10, per_response = 243}
+	limits := Walk_Limits{max_pages = 3, max_entries = 10, max_decoded = FIRST_DECODED, max_tokens = 10, per_response = 243}
 	w: Walk
 	testing.expect_value(t, walk_init(&w, limits, nil, context.temp_allocator), Error.None)
-	_, e := walk_accept(&w, 1, 11, true, "A")
+	_, e := walk_accept(&w, 1, FIRST_DECODED, true, "A")
 	testing.expect_value(t, e, Error.None)
 	testing.expect_value(t, walk_response_cap(&w), u64(0))
 	walk_destroy(&w)

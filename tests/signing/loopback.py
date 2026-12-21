@@ -62,6 +62,48 @@ class Objects(BaseHTTPRequestHandler):
         expected = authorization(self.command, self.path, REGION, signed, digest)
         return hmac.compare_digest(expected, auth)
 
+    def _handle_list(self, query):
+        db = self.server.objects
+        args = parse_qs(query, keep_blank_values=True)
+        if (args.get("list-type") != ["2"] or any(len(v) != 1 for v in args.values())
+                or "delimiter" in args):
+            return self.respond(400)
+        raw_limit = args.get("max-keys", ["1000"])[0]
+        if not re.fullmatch(r"[0-9]+", raw_limit):
+            return self.respond(400)
+        significant = raw_limit.lstrip('0') or '0'
+        limit = 1000 if len(significant) > 4 else min(int(significant), 1000)
+        prefix = args.get("prefix", [""])[0]
+        token = args.get("continuation-token")
+        if token is not None:
+            scope = self.server.cursors.get(token[0])
+            if scope is None or scope[:3] != (BUCKET, prefix, limit):
+                return self.respond(400)
+            lower = scope[3]
+        else:
+            lower = args.get("start-after", [None])[0]
+        keys = sorted((k for k in db if k.startswith(prefix)
+                       and (lower is None or k.encode() > lower.encode())),
+                      key=lambda k: k.encode())
+        cap = min(limit, self.server.page_cap) if self.server.page_cap else limit
+        page = keys[:cap]
+        more = bool(page) and len(keys) > len(page)
+        next_token = None
+        if more:
+            self.server.cursor_counter += 1
+            next_token = next(self.server.tokens, f"cursor-%2F-{self.server.cursor_counter}")
+            self.server.cursors[next_token] = (BUCKET, prefix, limit, page[-1])
+        xml = ('<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+               f'<Name>{BUCKET[1:]}</Name><Prefix>{escape(prefix)}</Prefix>'
+               f'<KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>'
+               f'<IsTruncated>{str(more).lower()}</IsTruncated>')
+        if more:
+            xml += f"<NextContinuationToken>{escape(next_token)}</NextContinuationToken>"
+        for key in page:
+            xml += (f"<Contents><Key>{escape(key)}</Key><Size>{len(db[key])}</Size>"
+                    '<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"test"</ETag></Contents>')
+        return self.respond(200, (xml + "</ListBucketResult>").encode(), Content_Type="application/xml")
+
     def handle_object(self):
         count = self.headers.get("Content-Length", "0")
         if not count.isdecimal() or int(count) > 8 << 20:
@@ -75,45 +117,7 @@ class Objects(BaseHTTPRequestHandler):
         if path == BUCKET and self.command == "HEAD":
             return self.respond(200)
         if path == BUCKET and self.command == "GET":
-            args = parse_qs(query, keep_blank_values=True)
-            if (args.get("list-type") != ["2"] or any(len(v) != 1 for v in args.values())
-                    or "delimiter" in args):
-                return self.respond(400)
-            raw_limit = args.get("max-keys", ["1000"])[0]
-            if not re.fullmatch(r"[0-9]+", raw_limit):
-                return self.respond(400)
-            significant = raw_limit.lstrip('0') or '0'
-            limit = 1000 if len(significant) > 4 else min(int(significant), 1000)
-            prefix = args.get("prefix", [""])[0]
-            token = args.get("continuation-token")
-            if token is not None:
-                scope = self.server.cursors.get(token[0])
-                if scope is None or scope[:3] != (BUCKET, prefix, limit):
-                    return self.respond(400)
-                lower = scope[3]
-            else:
-                lower = args.get("start-after", [None])[0]
-            keys = sorted((k for k in db if k.startswith(prefix)
-                           and (lower is None or k.encode() > lower.encode())),
-                          key=lambda k: k.encode())
-            cap = min(limit, self.server.page_cap) if self.server.page_cap else limit
-            page = keys[:cap]
-            more = bool(page) and len(keys) > len(page)
-            next_token = None
-            if more:
-                self.server.cursor_counter += 1
-                next_token = next(self.server.tokens, f"cursor-%2F-{self.server.cursor_counter}")
-                self.server.cursors[next_token] = (BUCKET, prefix, limit, page[-1])
-            xml = ('<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-                   f'<Name>{BUCKET[1:]}</Name><Prefix>{escape(prefix)}</Prefix>'
-                   f'<KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>'
-                   f'<IsTruncated>{str(more).lower()}</IsTruncated>')
-            if more:
-                xml += f"<NextContinuationToken>{escape(next_token)}</NextContinuationToken>"
-            for key in page:
-                xml += (f"<Contents><Key>{escape(key)}</Key><Size>{len(db[key])}</Size>"
-                        '<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"test"</ETag></Contents>')
-            return self.respond(200, (xml + "</ListBucketResult>").encode(), Content_Type="application/xml")
+            return self._handle_list(query)
         if not path.startswith(BUCKET + "/"):
             return self.respond(404)
         key = unquote(path[len(BUCKET)+1:], errors="strict")
@@ -160,7 +164,7 @@ def server(page_cap=None, tokens=()):
 
 
 def self_test():
-    with server(page_cap=1, tokens=LIST_CURSORS) as srv:
+    with server(page_cap=1, tokens=[CURSOR]) as srv:
         def request(method, path, body=b"", corrupt=False):
             con = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
             digest = sha256(body).hexdigest()
@@ -190,7 +194,9 @@ def self_test():
 
 
 def exercise(binary, storage=False):
-    with server(page_cap=1, tokens=LIST_CURSORS) as srv:
+    # Only the first cursor is injected; the second uses the default format,
+    # and LIST_CURSORS below is the independent expectation for both.
+    with server(page_cap=1, tokens=[CURSOR]) as srv:
         with tempfile.TemporaryDirectory(dir=".raven") as root:
             from pathlib import Path
             (Path(root) / "store").mkdir()
