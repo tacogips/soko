@@ -20,6 +20,9 @@ class ListPage(NamedTuple):
     sizes: list
 
 
+OVERSIZED_DECIMAL_DIGIT_LIMIT = 640  # smallest nonzero limit CPython accepts
+
+
 class SignedListTests(unittest.TestCase):
     def setUp(self):
         self.server = SimpleNamespace(server_port=12345, objects={}, events=[], cursors={}, cursor_counter=0, tokens=iter(()), page_cap=None)
@@ -54,15 +57,20 @@ class SignedListTests(unittest.TestCase):
     def test_list_pages(self):
         self.server.objects.update({f'p/{i}': b'x' for i in reversed(range(8))})
         base = 'list-type=2&prefix=p%2F&max-keys=3'
-        a, token, flag, count, maximum, _ = self.page(base)
-        self.assertEqual((a, flag, count, maximum), ([f'p/{i}' for i in range(3)], 'true', '3', '3'))
-        b, token2, flag, count, _, _ = self.page(base + '&continuation-token=' + quote(token, safe='') + '&start-after=p%2F9')
-        self.assertEqual((b, flag, count), ([f'p/{i}' for i in range(3, 6)], 'true', '3'))
-        self.assertEqual(self.page(base + '&continuation-token=' + quote(token, safe=''))[0], b)
-        self.assertEqual(self.page(base + '&continuation-token=' + quote(token2, safe=''))[:4], (['p/6', 'p/7'], None, 'false', '2'))
-        self.assertEqual(self.page(base + '&start-after=p%2F2')[0], ['p/3', 'p/4', 'p/5'])
-        for query in ('list-type=2&prefix=q%2F&max-keys=3&continuation-token=' + quote(token, safe=''),
-                      'list-type=2&prefix=p%2F&max-keys=2&continuation-token=' + quote(token, safe=''),
+        first = self.page(base)
+        self.assertEqual(first.keys, [f'p/{i}' for i in range(3)])
+        self.assertEqual((first.is_truncated, first.key_count, first.max_keys), ('true', '3', '3'))
+        token = quote(first.next_token, safe='')
+        second = self.page(base + '&continuation-token=' + token + '&start-after=p%2F9')
+        self.assertEqual(second.keys, [f'p/{i}' for i in range(3, 6)])
+        self.assertEqual((second.is_truncated, second.key_count), ('true', '3'))
+        self.assertEqual(self.page(base + '&continuation-token=' + token).keys, second.keys)
+        last = self.page(base + '&continuation-token=' + quote(second.next_token, safe=''))
+        self.assertEqual(last.keys, ['p/6', 'p/7'])
+        self.assertEqual((last.next_token, last.is_truncated, last.key_count), (None, 'false', '2'))
+        self.assertEqual(self.page(base + '&start-after=p%2F2').keys, ['p/3', 'p/4', 'p/5'])
+        for query in ('list-type=2&prefix=q%2F&max-keys=3&continuation-token=' + token,
+                      'list-type=2&prefix=p%2F&max-keys=2&continuation-token=' + token,
                       base + '&continuation-token=unknown', base + '&max-keys=3', base + '&delimiter=%2F',
                       'list-type=2&max-keys=-1'):
             self.assertEqual(self.request('GET', BUCKET + '?' + query)[0], 400)
@@ -73,18 +81,25 @@ class SignedListTests(unittest.TestCase):
         first = self.page(base)
         self.assertEqual(first.keys, ['p/0', 'p/1'])
         self.assertEqual(self.page(base + '&continuation-token=' + quote(first.next_token, safe='')),
-                         (['p/2', 'p/3'], None, 'false', '2', '2', [1, 1]))
-        self.assertEqual(self.page(base + '&start-after=p%2F1a')[0], ['p/2', 'p/3'])
-        self.assertEqual(self.page(base + '&start-after=p%2F9'), ([], None, 'false', '0', '2', []))
-        self.assertEqual(self.page('list-type=2&prefix=missing&max-keys=1'), ([], None, 'false', '0', '1', []))
-        self.assertEqual(self.page('list-type=2&prefix=p%2F&max-keys=0'), ([], None, 'false', '0', '0', []))
-        self.assertEqual(self.page('list-type=2&prefix=p%2F&max-keys=1')[0], ['p/0'])
+                         ListPage(keys=['p/2', 'p/3'], next_token=None, is_truncated='false',
+                                  key_count='2', max_keys='2', sizes=[1, 1]))
+        self.assertEqual(self.page(base + '&start-after=p%2F1a').keys, ['p/2', 'p/3'])
+        self.assertEqual(self.page(base + '&start-after=p%2F9'),
+                         ListPage(keys=[], next_token=None, is_truncated='false', key_count='0', max_keys='2', sizes=[]))
+        self.assertEqual(self.page('list-type=2&prefix=missing&max-keys=1'),
+                         ListPage(keys=[], next_token=None, is_truncated='false', key_count='0', max_keys='1', sizes=[]))
+        self.assertEqual(self.page('list-type=2&prefix=p%2F&max-keys=0'),
+                         ListPage(keys=[], next_token=None, is_truncated='false', key_count='0', max_keys='0', sizes=[]))
+        self.assertEqual(self.page('list-type=2&prefix=p%2F&max-keys=1').keys, ['p/0'])
         self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=')[0], 400)
         self.server.cursors.clear()
         self.assertEqual(self.request('GET', BUCKET + '?' + base + '&continuation-token=' + quote(first.next_token, safe=''))[0], 400)
 
     def test_oversized_decimal_limit(self):
-        oversized = sys.int_info.default_max_str_digits + 1
+        original = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, original)
+        sys.set_int_max_str_digits(OVERSIZED_DECIMAL_DIGIT_LIMIT)
+        oversized = OVERSIZED_DECIMAL_DIGIT_LIMIT + 1
         self.assertEqual(self.page('list-type=2&max-keys=' + '9' * oversized).max_keys, '1000')
         self.assertEqual(self.page('list-type=2&max-keys=' + '0' * oversized + '2').max_keys, '2')
 
@@ -92,14 +107,14 @@ class SignedListTests(unittest.TestCase):
         self.server.objects.update({f'{prefix}/{i}': b'x' for prefix in ('p', 'q') for i in range(4)})
         p = 'list-type=2&prefix=p%2F&max-keys=2'
         q = 'list-type=2&prefix=q%2F&max-keys=2'
-        p_token = self.page(p)[1]
-        q_token = self.page(q)[1]
+        p_token = self.page(p).next_token
+        q_token = self.page(q).next_token
         p_resume = '&continuation-token=' + quote(p_token, safe='')
         q_resume = '&continuation-token=' + quote(q_token, safe='')
         self.assertEqual(self.request('GET', BUCKET + '?' + q + p_resume)[0], 400)
-        self.assertEqual(self.page(p + p_resume + '&start-after=p%2F9')[0], ['p/2', 'p/3'])
-        self.assertEqual(self.page(q + q_resume)[0], ['q/2', 'q/3'])
-        self.assertEqual(self.page(p + p_resume)[0], ['p/2', 'p/3'])
+        self.assertEqual(self.page(p + p_resume + '&start-after=p%2F9').keys, ['p/2', 'p/3'])
+        self.assertEqual(self.page(q + q_resume).keys, ['q/2', 'q/3'])
+        self.assertEqual(self.page(p + p_resume).keys, ['p/2', 'p/3'])
         self.setUp()
         self.assertEqual(self.request('GET', BUCKET + '?' + p + p_resume)[0], 400)
 
@@ -110,7 +125,9 @@ class SignedListTests(unittest.TestCase):
             self.assertEqual(self.request('PUT', BUCKET + '/' + target, data)[0], 200)
         self.assertEqual(self.server.objects, {k: v for k, _, v in rows})
         query = 'list-type=2&prefix=p%2F&max-keys=3'
-        self.assertEqual(self.page(query), ([r[0] for r in rows], None, 'false', '3', '3', [1, 2, 3]))
+        self.assertEqual(self.page(query),
+                         ListPage(keys=[r[0] for r in rows], next_token=None, is_truncated='false',
+                                  key_count='3', max_keys='3', sizes=[1, 2, 3]))
         for _, target, data in rows: self.assertEqual(self.request('GET', BUCKET + '/' + target), (200, data))
         self.assertEqual(self.request('DELETE', BUCKET + '/' + rows[0][1])[0], 204)
         status, missing = self.request('GET', BUCKET + '/' + rows[0][1])
@@ -118,9 +135,12 @@ class SignedListTests(unittest.TestCase):
         self.assertEqual(ET.fromstring(missing).findtext('Code'), 'NoSuchKey')
         self.assertEqual(self.server.objects, {k: v for k, _, v in rows[1:]})
         for _, target, data in rows[1:]: self.assertEqual(self.request('GET', BUCKET + '/' + target), (200, data))
-        self.assertEqual(self.page(query), ([r[0] for r in rows[1:]], None, 'false', '2', '3', [2, 3]))
+        self.assertEqual(self.page(query),
+                         ListPage(keys=[r[0] for r in rows[1:]], next_token=None, is_truncated='false',
+                                  key_count='2', max_keys='3', sizes=[2, 3]))
         for _, target, _ in rows[1:]: self.assertEqual(self.request('DELETE', BUCKET + '/' + target)[0], 204)
-        self.assertEqual(self.page(query), ([], None, 'false', '0', '3', []))
+        self.assertEqual(self.page(query),
+                         ListPage(keys=[], next_token=None, is_truncated='false', key_count='0', max_keys='3', sizes=[]))
         self.assertEqual(self.server.objects, {})
         expected = [('PUT', BUCKET + '/' + r[1], '') for r in reversed(rows)]
         expected += [('GET', BUCKET, query)]

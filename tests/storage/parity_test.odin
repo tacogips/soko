@@ -201,20 +201,27 @@ parity_first_match :: proc(t: ^testing.T, prefix: string) -> int {
 	}
 	return first
 }
+
+// Number of pages needed for `matched` keys at PARITY_PAGE_SIZE per page.
+parity_page_count :: proc(matched: int) -> int {
+	return (matched + PARITY_PAGE_SIZE - 1) / PARITY_PAGE_SIZE
+}
 Parity_Transport :: struct {t: ^testing.T, prefix: string, calls: int}
 parity_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
  s := (^Parity_Transport)(user)
  keys, sizes := PARITY_KEYS, PARITY_SIZES
  page := s.calls
  s.calls += 1
- if !testing.expect(s.t, page < 3) {return {}, http.Failure{err = .Timeout}}
  if !testing.expect(s.t, s.prefix == "" || s.prefix == PARITY_PREFIX) {return {}, http.Failure{err = .Head_Rejected}}
+ first_match := parity_first_match(s.t, s.prefix)
+ pages := parity_page_count(len(keys) - first_match)
+ if !testing.expect(s.t, page < pages) {return {}, http.Failure{err = .Timeout}}
  prefix_query := s.prefix == "" ? "" : "&prefix=documents%2Fh%2F"
  token_query := page == 0 ? "" : (page == 1 ? "&continuation-token=cursor%2B1" : "&continuation-token=cursor%2F2")
  target := fmt.tprintf("http://127.0.0.1:9/example-bucket?list-type=2%s%s&max-keys=3", prefix_query, token_query)
  if !testing.expect_value(s.t, req.method, http.Method.GET) {return {}, http.Failure{err = .Timeout}}
  if !testing.expect_value(s.t, req.uri, target) {return {}, http.Failure{err = .Timeout}}
- start := parity_first_match(s.t, s.prefix) + page * PARITY_PAGE_SIZE
+ start := first_match + page * PARITY_PAGE_SIZE
  end := min(start + PARITY_PAGE_SIZE, len(keys))
  truncated := end < len(keys)
  body := fmt.tprintf("<ListBucketResult><Name>example-bucket</Name><MaxKeys>3</MaxKeys><IsTruncated>%s</IsTruncated>", truncated ? "true" : "false")
@@ -269,8 +276,11 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
   transport.calls = 0
   start := parity_first_match(t, prefix)
   testing.expect_value(t, start, prefix == "" ? 0 : 1)
+  pages := parity_page_count(len(keys) - start)
+  testing.expect_value(t, pages, 3)
   local_token, remote_token := "", ""
-  for page in 0..<3 {
+  for page in 0..<pages {
+   last_page := page == pages - 1
    offset := start + page * PARITY_PAGE_SIZE
    count := min(PARITY_PAGE_SIZE, len(keys) - offset)
    local, le := fs.object_list(scope, fs.List_Request{prefix = prefix, max_keys = u32(PARITY_PAGE_SIZE), continuation_token = local_token})
@@ -282,11 +292,11 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
    testing.expect_value(t, re, s3.Error.None)
    testing.expect_value(t, len(local.entries), count)
    testing.expect_value(t, len(remote.contents), count)
-   testing.expect_value(t, local.truncated, page < 2)
-   testing.expect_value(t, remote.is_truncated, page < 2)
+   testing.expect_value(t, local.truncated, !last_page)
+   testing.expect_value(t, remote.is_truncated, !last_page)
    token, has_token := remote.next_continuation_token.?
-   testing.expect_value(t, has_token && token != "", page < 2)
-   testing.expect_value(t, local.next_token != "", page < 2)
+   testing.expect_value(t, has_token && token != "", !last_page)
+   testing.expect_value(t, local.next_token != "", !last_page)
    for i in 0..<min(count, min(len(local.entries), len(remote.contents))) {
     testing.expect_value(t, local.entries[i].key, keys[offset+i])
     testing.expect_value(t, local.entries[i].meta.size, u64(sizes[offset+i]))
@@ -298,15 +308,15 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
    fs.list_page_destroy(&local, context.allocator)
    s3xml.destroy_list_objects_v2(&remote, context.allocator)
   }
-  testing.expect_value(t, transport.calls, 3)
+  testing.expect_value(t, transport.calls, pages)
   transport.calls = 0
   all, ae := s3.list_all(&client, BUCKET, s3.List_Options{prefix = prefix, max_keys = PARITY_PAGE_SIZE})
   testing.expect_value(t, ae, s3.Error.None)
-  testing.expect_value(t, all.pages, 3)
+  testing.expect_value(t, all.pages, pages)
   testing.expect_value(t, len(all.objects), len(keys) - start)
   for row, i in all.objects {if i+start < len(keys) {testing.expect_value(t, row.key, keys[i+start]); testing.expect_value(t, row.size, u64(sizes[i+start]))}}
   s3.listing_destroy(&all, context.allocator)
-  testing.expect_value(t, transport.calls, 3)
+  testing.expect_value(t, transport.calls, pages)
   ids, ie := fs.object_list_ids(scope, prefix)
   testing.expect_value(t, ie, fs.Error.None)
   testing.expect_value(t, len(ids), len(keys) - start)
