@@ -21,3 +21,9 @@ of SHA-256 of the canonical absolute checkout path. Never hardcode a checkout
 name in the build root. For isolated runs use `mktemp -d "$root/run.XXXXXXXX"`.
 Point TMPDIR, TMP and TEMP at that private run directory and clean up only
 that run on exit. Keep Raven traces and verification binaries under `.raven`.
+
+Use `python3 -B scripts/odin_paths.py --logical` to display paths through
+the configured root, including `~/.builds` symlinks. The default form returns
+the same directory with links resolved for tools that require it. Always
+quote the result. Run checks directly in the current background job without
+opening a terminal window or creating a `.command` launcher.
