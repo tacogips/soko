@@ -247,7 +247,7 @@ run = [
 ]
 
 [tasks."verify:packages"]
-depends = ["builds:prepare"]
+depends = ["builds:prepare", "build:tls"]
 run = '''
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
