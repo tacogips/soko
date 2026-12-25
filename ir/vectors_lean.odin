@@ -82,7 +82,10 @@ lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, 
         for i := 0; i < count + count / 2; {
             vec_small_only = retry_small || i >= count
             budget := Vector_Budget{steps = 2048}
-            args := make([]Value, p.param_count, context.allocator)
+            args, aerr := make([]Value, p.param_count, context.allocator)
+            if aerr != nil {
+                return "", false
+            }
             for j in 0 ..< p.param_count {
                 args[j] = gen_value(m, p.locals[j].type, &r, i, j)
             }
@@ -152,6 +155,32 @@ lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, 
     return strings.to_string(sb), true
 }
 
+@(private = "file")
+Watched_Arena :: struct {
+    arena:   ^mem.Dynamic_Arena,
+    refused: bool,
+}
+
+@(private = "file")
+watched_arena_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int,
+    loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+    w := (^Watched_Arena)(data)
+    when ODIN_TEST {
+        #partial switch mode {
+        case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+            if test_deny_alloc != nil && test_deny_alloc(size, loc) {
+                w.refused = true
+                return nil, .Out_Of_Memory
+            }
+        }
+    }
+    out, err := mem.dynamic_arena_allocator_proc(w.arena, mode, size, alignment, old_memory, old_size, loc)
+    if err == .Out_Of_Memory {
+        w.refused = true
+    }
+    return out, err
+}
+
 // Lean text with `count` vectors per procedure, or ok = false when the module does not
 // load cleanly or cannot be extracted. `import_name` is the Lean module of the extraction.
 lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, count: int, allocator := context.allocator, check_invariants := false, vec_native: ^Vec_Native = nil) -> (text: string, ok: bool) {
@@ -161,7 +190,9 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
     scratch: mem.Dynamic_Arena
     mem.dynamic_arena_init(&scratch, allocator, allocator)
     defer mem.dynamic_arena_destroy(&scratch)
-    context.allocator = mem.dynamic_arena_allocator(&scratch)
+    // A refused growth of the text under construction would otherwise only shorten it.
+    watch := Watched_Arena{arena = &scratch}
+    context.allocator = {watched_arena_proc, &watch}
     faulty := make(map[string]bool)
     _, _, extracted := extract_lean(m, Lean_Options{module_name = namespace, check_invariants = check_invariants}, context.allocator, &faulty)
     if !extracted {
@@ -169,7 +200,11 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
     }
     if module_is_advanced(m) {
         t, vok := lean_vectors_adv(m, namespace, import_name, seed, count, check_invariants, vec_native)
-        return strings.clone(t, allocator), vok
+        if !vok || watch.refused {
+            return "", false
+        }
+        out, cerr := strings.clone(t, allocator)
+        return out, cerr == nil
     }
     sb: strings.Builder
     fmt.sbprintf(&sb, "-- raven-ir lean-vectors: expected values computed by the IR reference evaluator\n")
@@ -187,7 +222,10 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
         }
         fmt.sbprintf(&sb, "-- %s\n", p.name)
         for i in 0 ..< count {
-            args := make([]Value, p.param_count, context.allocator)
+            args, aerr := make([]Value, p.param_count, context.allocator)
+            if aerr != nil {
+                return "", false
+            }
             for j in 0 ..< p.param_count {
                 args[j] = gen_value(m, p.locals[j].type, &r, i, j)
             }
@@ -252,5 +290,9 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
         }
     }
     fmt.sbprintf(&sb, "-- %d vectors, %d expected faults\n", total, faults)
-    return strings.clone(strings.to_string(sb), allocator), true
+    if watch.refused {
+        return "", false
+    }
+    out, cerr := strings.clone(strings.to_string(sb), allocator)
+    return out, cerr == nil
 }

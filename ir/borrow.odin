@@ -919,7 +919,7 @@ emit_writeback :: proc(bc: ^Bctx, ab: Active_Borrow, sp: Source_Span, out: ^[dyn
     }
     for info in bc.p.borrows {
         if info.local == ab.local {
-            push_stmt(out, sp, Borrow_Writeback{ab.local, info.source})
+            push_stmt(bc.c, out, sp, Borrow_Writeback{ab.local, info.source})
             return
         }
     }
@@ -1031,13 +1031,21 @@ has_slice_writing_call :: proc(m: ^Module, e: ^Expr) -> bool {
     return found
 }
 
+// The rebuilt statement lists must not silently lose a statement.
+@(private = "file")
+keep_stmt :: proc(bc: ^Bctx, out: ^[dynamic]^Stmt, s: ^Stmt) {
+    if _, err := append(out, s); err != nil {
+        bc.c.m.rejected = true
+    }
+}
+
 @(private = "file")
 process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
     settle_accesses(bc, s, out)
     check_stmt_calls(bc, s)
     switch &n in s.node {
     case Local_Decl:
-        append(out, s)
+        keep_stmt(bc, out, s)
         for info in bc.p.borrows {
             if info.local == n.local {
                 ab := Active_Borrow{local = n.local, path = path_of_place(bc, info.source, nil), writes = info.writes,
@@ -1046,7 +1054,7 @@ process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
             }
         }
     case Assign, Update_Call, Call_Stmt, Borrow_Call, Borrow_Writeback:
-        append(out, s)
+        keep_stmt(bc, out, s)
     case If_Stmt:
         facts_mark := len(bc.facts)
         add_cond_facts(bc, n.cond, true)
@@ -1056,7 +1064,7 @@ process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
         else_out := process_block(bc, n.else_body)
         resize(&bc.facts, facts_mark)
         n.then_body, n.else_body = then_out, else_out
-        append(out, s)
+        keep_stmt(bc, out, s)
         // `if c { return }` : the rest of the block runs under `!c`
         if len(n.else_body) == 0 && ends_in_exit(n.then_body) {
             add_cond_facts(bc, n.cond, false)
@@ -1067,10 +1075,10 @@ process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
         for &sc in n.cases {
             sc.body = process_block(bc, sc.body)
         }
-        append(out, s)
+        keep_stmt(bc, out, s)
     case Block:
         n.body = process_block(bc, n.body)
-        append(out, s)
+        keep_stmt(bc, out, s)
     case For_Loop_Stmt:
         facts_mark := len(bc.facts)
         add_cond_facts(bc, n.cond, true)
@@ -1081,7 +1089,7 @@ process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
         bc.loop_level -= 1
         pop(&bc.loops)
         resize(&bc.facts, facts_mark)
-        append(out, s)
+        keep_stmt(bc, out, s)
     case Return_Stmt:
         // The result is evaluated before the borrows end: `return f(p.arr[:])` may write through `p`, and that write
         // must reach the borrowed place. Hoist the value into a temporary ahead of the write-backs.
@@ -1093,23 +1101,25 @@ process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
         }
         if pending && n.value != nil && has_slice_writing_call(bc.c.m, n.value) {
             tmp := len(bc.p.locals)
-            append(&bc.p.locals, Local{tmp, "_ret", n.value.type, false, false})
-            push_stmt(out, s.span, Local_Decl{tmp, n.value})
-            n.value = new_expr(bc.c, n.value.span, n.value.type, Local_Ref{tmp, "_ret"})
+            if _, err := append(&bc.p.locals, Local{tmp, "_ret", n.value.type, false, false}); err != nil {
+                bc.c.m.rejected = true
+            } else if push_stmt(bc.c, out, s.span, Local_Decl{tmp, n.value}) {
+                n.value = new_expr(bc.c, n.value.span, n.value.type, Local_Ref{tmp, "_ret"})
+            }
         }
         for k := len(bc.active) - 1; k >= 0; k -= 1 {
             if !bc.active[k].dead {
                 emit_writeback(bc, bc.active[k], s.span, out)
             }
         }
-        append(out, s)
+        keep_stmt(bc, out, s)
     case Break_Stmt, Continue_Stmt:
         for k := len(bc.active) - 1; k >= 0; k -= 1 {
             if !bc.active[k].dead && bc.active[k].loop_level >= bc.loop_level {
                 emit_writeback(bc, bc.active[k], s.span, out)
             }
         }
-        append(out, s)
+        keep_stmt(bc, out, s)
     }
 }
 

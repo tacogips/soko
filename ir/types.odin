@@ -745,6 +745,7 @@ Module :: struct {
     consts:       [dynamic]Const_Decl,
     procs:        [dynamic]Proc_Decl, // source order
     diags:        [dynamic]Diagnostic,
+    rejected:     bool, // set by every diagnostic and refused allocation, whether or not one was stored
     default_mode: Overflow_Mode,
     arena:        mem.Dynamic_Arena,
     backing:      mem.Allocator,
@@ -752,11 +753,11 @@ Module :: struct {
 }
 
 module_ok :: proc(m: ^Module) -> bool {
-    return len(m.diags) == 0
+    return !m.rejected && len(m.diags) == 0
 }
 
 destroy_module :: proc(m: ^Module) {
-    if m == nil {
+    if m == nil || m == &rejected_module {
         return
     }
     backing := m.backing

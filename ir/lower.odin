@@ -14,11 +14,22 @@ import "core:odin/tokenizer"
 // ---------------------------------------------------------------- helpers
 
 new_expr :: proc(c: ^Ctx, span: Source_Span, type: Type, node: Expr_Node) -> ^Expr {
-    e := new(Expr)
+    e, err := new(Expr)
+    if err != nil {
+        return refused_expr(c, span)
+    }
     e.span = span
     e.type = type
     e.node = node
     return e
+}
+
+// An allocation was refused: reject the module and hand out the one Invalid expression that Ctx
+// holds, so that nothing more has to be allocated. Uses of an Invalid expression stay silent.
+refused_expr :: proc(c: ^Ctx, span: Source_Span) -> ^Expr {
+    c.m.rejected = true
+    c.refused = Expr{span = span}
+    return &c.refused
 }
 
 invalid_expr :: proc(c: ^Ctx, span: Source_Span) -> ^Expr {
@@ -194,7 +205,10 @@ zero_value :: proc(c: ^Ctx, t: Type, span: Source_Span) -> ^Expr {
         if sd == nil {
             return invalid_expr(c, span)
         }
-        fields := make([]Field_Init, len(sd.fields))
+        fields, ferr := make([]Field_Init, len(sd.fields))
+        if ferr != nil {
+            return refused_expr(c, span)
+        }
         for f, i in sd.fields {
             v := zero_value(c, f.type, span)
             if is_invalid(v) {
@@ -204,7 +218,10 @@ zero_value :: proc(c: ^Ctx, t: Type, span: Source_Span) -> ^Expr {
         }
         return new_expr(c, span, t, Struct_Lit{fields = fields})
     case .Array:
-        elems := make([]^Expr, t.array_len)
+        elems, eerr := make([]^Expr, t.array_len)
+        if eerr != nil {
+            return refused_expr(c, span)
+        }
         for i in 0 ..< t.array_len {
             v := zero_value(c, t.elem^, span)
             if is_invalid(v) {
@@ -239,10 +256,14 @@ pop_scope :: proc(c: ^Ctx) {
     pop(&c.fn.scopes)
 }
 
-declare_local :: proc(c: ^Ctx, at: ^ast.Node, name: string, type: Type) -> int {
+// Not ok: an allocation was refused, the module is rejected and nothing may refer to the local.
+declare_local :: proc(c: ^Ctx, at: ^ast.Node, name: string, type: Type) -> (id: int, ok: bool) {
     pd := &c.m.procs[c.fn.pi]
-    id := len(pd.locals)
-    append(&pd.locals, Local{id, name, type, false, false})
+    id = len(pd.locals)
+    if _, err := append(&pd.locals, Local{id, name, type, false, false}); err != nil {
+        c.m.rejected = true
+        return 0, false
+    }
     if name != "_" {
         scope := &c.fn.scopes[len(c.fn.scopes) - 1]
         if is_reserved_name(name) {
@@ -253,8 +274,13 @@ declare_local :: proc(c: ^Ctx, at: ^ast.Node, name: string, type: Type) -> int {
             diag_node(c, .E_DUPLICATE_DECL, at, "'%s' shadows the state parameter", name)
         }
         scope[name] = id
+        if name not_in scope {
+            // a lost binding would let a later use resolve to an outer declaration
+            c.m.rejected = true
+            return 0, false
+        }
     }
-    return id
+    return id, true
 }
 
 is_state_ident :: proc(c: ^Ctx, e: ^ast.Expr) -> bool {
@@ -844,7 +870,7 @@ lower_call :: proc(c: ^Ctx, ce: ^ast.Call_Expr, hint: Type, sp: Source_Span) -> 
     }
     if c.advanced && (id.name == "min" || id.name == "max") && len(ce.args) == 1 {
         // `max(u32)` / `min(i16)`: the extreme value of a fixed-width integer type
-        if tid, is_id := ast.unparen_expr(ce.args[0]).derived_expr.(^ast.Ident); is_id {
+        if tid, is_type_id := ast.unparen_expr(ce.args[0]).derived_expr.(^ast.Ident); is_type_id {
             if _, shadowed := c.by_name[intern(c, tid.name)]; !shadowed {
                 if k, is_int := int_kind_from_name(tid.name); is_int {
                     v := int_max(k) if id.name == "max" else int_min(k)
@@ -1142,11 +1168,19 @@ lower_scoped :: proc(c: ^Ctx, s: ^ast.Stmt) -> []^Stmt {
     return out[:]
 }
 
-push_stmt :: proc(out: ^[dynamic]^Stmt, span: Source_Span, node: Stmt_Node) {
-    s := new(Stmt)
-    s.span = span
-    s.node = node
-    append(out, s)
+// False: the statement could not be built. The module is rejected, and nothing that depends on the
+// statement may be emitted.
+push_stmt :: proc(c: ^Ctx, out: ^[dynamic]^Stmt, span: Source_Span, node: Stmt_Node) -> bool {
+    s, err := new(Stmt)
+    if err == nil {
+        s^ = {span, node}
+        _, err = append(out, s)
+    }
+    if err != nil {
+        c.m.rejected = true
+        return false
+    }
+    return true
 }
 
 // Resolve `call(s, ...)` where call is a valid State_Update procedure.
@@ -1239,7 +1273,7 @@ lower_stmt :: proc(c: ^Ctx, s: ^ast.Stmt, out: ^[dynamic]^Stmt) {
             else_body = lower_scoped(c, n.else_stmt)
         }
         if !is_invalid(cond) {
-            push_stmt(out, sp, If_Stmt{cond, then_body, else_body})
+            push_stmt(c, out, sp, If_Stmt{cond, then_body, else_body})
         }
     case ^ast.Switch_Stmt:
         lower_switch(c, n, out, sp)
@@ -1260,7 +1294,7 @@ lower_stmt :: proc(c: ^Ctx, s: ^ast.Stmt, out: ^[dynamic]^Stmt) {
         }
     case ^ast.Block_Stmt:
         body := lower_scoped(c, s)
-        push_stmt(out, sp, Block{body})
+        push_stmt(c, out, sp, Block{body})
     case ^ast.For_Stmt:
         if c.advanced {
             lower_for(c, n, out, sp)
@@ -1359,8 +1393,9 @@ lower_local_decl :: proc(c: ^Ctx, n: ^ast.Value_Decl, out: ^[dynamic]^Stmt, sp: 
             declare_local(c, n.names[0], name, Type{})
             return
         }
-        local := declare_local(c, n.names[0], name, decl_t)
-        push_stmt(out, sp, Local_Decl{local, init})
+        if local, ok := declare_local(c, n.names[0], name, decl_t); ok {
+            push_stmt(c, out, sp, Local_Decl{local, init})
+        }
         return
     }
     if ce, entry, isup := update_call_of(c, n.values[0]); isup {
@@ -1380,8 +1415,8 @@ lower_local_decl :: proc(c: ^Ctx, n: ^ast.Value_Decl, out: ^[dynamic]^Stmt, sp: 
         }
         // arguments first: they must not see the local being declared
         args, args_ok := lower_update_args(c, ce, entry)
-        local := declare_local(c, n.names[0], name, t)
-        if args_ok {
+        local, declared := declare_local(c, n.names[0], name, t)
+        if args_ok && declared {
             emit_update_call(c, ce, entry, args, local, out)
         }
         return
@@ -1403,8 +1438,9 @@ lower_local_decl :: proc(c: ^Ctx, n: ^ast.Value_Decl, out: ^[dynamic]^Stmt, sp: 
         declare_local(c, n.names[0], name, Type{})
         return
     }
-    local := declare_local(c, n.names[0], name, init.type)
-    push_stmt(out, sp, Local_Decl{local, init})
+    if local, ok := declare_local(c, n.names[0], name, init.type); ok {
+        push_stmt(c, out, sp, Local_Decl{local, init})
+    }
 }
 
 place_read :: proc(c: ^Ctx, p: Place, sp: Source_Span) -> ^Expr {
@@ -1419,6 +1455,10 @@ place_read :: proc(c: ^Ctx, p: Place, sp: Source_Span) -> ^Expr {
         base = state_expr(c, sp)
         t = base.type
     }
+    // A refused expression has no type to step into: hand it on unchanged.
+    if is_invalid(base) {
+        return base
+    }
     for step in p.path {
         switch step.kind {
         case .Field:
@@ -1429,6 +1469,9 @@ place_read :: proc(c: ^Ctx, p: Place, sp: Source_Span) -> ^Expr {
         case .Index:
             t = t.elem^
             base = new_expr(c, sp, t, Index_Read{base, step.index, step.guards})
+        }
+        if is_invalid(base) {
+            return base
         }
     }
     return base
@@ -1495,7 +1538,11 @@ lower_place :: proc(c: ^Ctx, e: ^ast.Expr, allow_ptr := false) -> (p: Place, ok:
             diag_node(c, .E_UNKNOWN_FIELD, n.field, "struct '%s' has no field '%s'", sd.name, n.field.name)
             return {}, false
         }
-        path := make([]Place_Step, len(base.path) + 1)
+        path, perr := make([]Place_Step, len(base.path) + 1)
+        if perr != nil {
+            c.m.rejected = true
+            return {}, false
+        }
         copy(path, base.path)
         path[len(base.path)] = Place_Step{kind = .Field, field = sd.fields[idx].name, span = sp}
         return Place{root = base.root, local = base.local, path = path, type = sd.fields[idx].type}, true
@@ -1523,7 +1570,11 @@ lower_place :: proc(c: ^Ctx, e: ^ast.Expr, allow_ptr := false) -> (p: Place, ok:
         if is_invalid(index) {
             return {}, false
         }
-        path := make([]Place_Step, len(base.path) + 1)
+        path, perr := make([]Place_Step, len(base.path) + 1)
+        if perr != nil {
+            c.m.rejected = true
+            return {}, false
+        }
         copy(path, base.path)
         path[len(base.path)] = Place_Step{kind = .Index, index = index, guards = {.Index_Bounds}, span = sp}
         return Place{root = base.root, local = base.local, path = path, type = base.type.elem^}, true
@@ -1586,7 +1637,7 @@ lower_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, sp: Sou
         }
         v := coerce(c, lower_expr(c, n.rhs[0], place.type), place.type)
         if !is_invalid(v) {
-            push_stmt(out, sp, Assign{place, v})
+            push_stmt(c, out, sp, Assign{place, v})
         }
         return
     }
@@ -1598,6 +1649,9 @@ lower_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, sp: Sou
     // `a[f(x)] op= v` must evaluate the index (and its bounds guard) once.
     hoist_place_indexes(c, &place, out, sp)
     cur := place_read(c, place, node_span(c, n.lhs[0]))
+    if is_invalid(cur) {
+        return
+    }
     rhs_hint := place.type
     if op == .Shl || op == .Shr {
         rhs_hint = Type{}
@@ -1615,8 +1669,13 @@ lower_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, sp: Sou
         if has_call {
             pd := &c.m.procs[c.fn.pi]
             tmp := len(pd.locals)
-            append(&pd.locals, Local{tmp, "_rhs", r.type, false, false})
-            push_stmt(out, sp, Local_Decl{tmp, r})
+            if _, err := append(&pd.locals, Local{tmp, "_rhs", r.type, false, false}); err != nil {
+                c.m.rejected = true
+                return
+            }
+            if !push_stmt(c, out, sp, Local_Decl{tmp, r}) {
+                return
+            }
             r = new_expr(c, r.span, r.type, Local_Ref{tmp, "_rhs"})
         }
     }
@@ -1628,7 +1687,7 @@ lower_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, sp: Sou
         diag(c, .E_TYPE_MISMATCH, sp, "expected %s, found %s", type_string(place.type), type_string(v.type))
         return
     }
-    push_stmt(out, sp, Assign{place, v})
+    push_stmt(c, out, sp, Assign{place, v})
 }
 
 lower_return :: proc(c: ^Ctx, n: ^ast.Return_Stmt, out: ^[dynamic]^Stmt, sp: Source_Span) {
@@ -1642,7 +1701,7 @@ lower_return :: proc(c: ^Ctx, n: ^ast.Return_Stmt, out: ^[dynamic]^Stmt, sp: Sou
             diag(c, .E_ARITY, sp, "'%s' has no result", pd.name)
             return
         }
-        push_stmt(out, sp, Return_Stmt{nil})
+        push_stmt(c, out, sp, Return_Stmt{nil})
         return
     }
     if len(n.results) == 0 {
@@ -1669,15 +1728,20 @@ lower_return :: proc(c: ^Ctx, n: ^ast.Return_Stmt, out: ^[dynamic]^Stmt, sp: Sou
         // The temporary has no scope entry: no identifier can resolve to it
         // (`_ret` is also a reserved user name, see is_reserved_name).
         tmp := len(pd.locals)
-        append(&pd.locals, Local{tmp, "_ret", pd.result, false, false})
-        emit_update_call(c, ce, entry, args, tmp, out)
+        if _, err := append(&pd.locals, Local{tmp, "_ret", pd.result, false, false}); err != nil {
+            c.m.rejected = true
+            return
+        }
+        if !emit_update_call(c, ce, entry, args, tmp, out) {
+            return
+        }
         ref := new_expr(c, sp, pd.result, Local_Ref{tmp, "_ret"})
-        push_stmt(out, sp, Return_Stmt{ref})
+        push_stmt(c, out, sp, Return_Stmt{ref})
         return
     }
     v := coerce(c, lower_expr(c, n.results[0], pd.result), pd.result)
     if !is_invalid(v) {
-        push_stmt(out, sp, Return_Stmt{v})
+        push_stmt(c, out, sp, Return_Stmt{v})
     }
 }
 
@@ -1773,7 +1837,7 @@ lower_switch :: proc(c: ^Ctx, n: ^ast.Switch_Stmt, out: ^[dynamic]^Stmt, sp: Sou
         }
     }
     if ok {
-        push_stmt(out, sp, Switch_Stmt{subj, cases[:]})
+        push_stmt(c, out, sp, Switch_Stmt{subj, cases[:]})
     }
 }
 

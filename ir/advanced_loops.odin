@@ -121,7 +121,7 @@ check_recursion_advanced :: proc(c: ^Ctx) {
         p.is_recursive = size[k] > 1 || self_call[i]
     }
 
-    clean := len(m.diags) == 0 // do not pile onto other errors
+    clean := module_ok(m) // do not pile onto other errors
     first_in_group := make(map[int]int, context.temp_allocator)
     for i in 0 ..< n {
         p := &m.procs[i]

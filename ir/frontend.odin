@@ -8,6 +8,7 @@ package ir
 // rather than skipped. Expression and statement lowering is in lower.odin,
 // structural rejections in checks.odin.
 
+@(require) import "base:runtime" // the test seam below
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:fmt"
@@ -101,6 +102,7 @@ Ctx :: struct {
     pending:     [dynamic]^Entry, // proc instances whose body is not lowered yet
     call_cache:  map[Call_Key]Call_Inst,
     suppressed:  int, // calls dropped after an error reported elsewhere (keeps E_MISSING_RETURN from piling on)
+    refused:     Expr, // the Invalid expression handed out when an expression cannot be allocated
 }
 
 Parse_Sink :: struct {
@@ -108,6 +110,24 @@ Parse_Sink :: struct {
 }
 
 // ---------------------------------------------------------------- loading
+
+when ODIN_TEST {
+    // Allocation failure injection for tests: true refuses an arena allocation. Per test thread.
+    @(thread_local)
+    test_deny_alloc: proc(size: int, loc: runtime.Source_Code_Location) -> bool
+
+    @(private)
+    gated_arena_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int,
+        loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+        #partial switch mode {
+        case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+            if test_deny_alloc != nil && test_deny_alloc(size, loc) {
+                return nil, .Out_Of_Memory
+            }
+        }
+        return mem.dynamic_arena_allocator_proc(data, mode, size, alignment, old_memory, old_size, loc)
+    }
+}
 
 load_source :: proc(name, src: string, opts := Options{}, backing := context.allocator) -> ^Module {
     files := []Source_File{{name, src}}
@@ -160,28 +180,49 @@ load_path :: proc(path: string, opts := Options{}, backing := context.allocator)
         }
     }
     m := load_files(files[:], opts, backing)
-    if io_error != "" {
+    if io_error != "" && m != &rejected_module {
         context.allocator = m.alloc
-        append(&m.diags, Diagnostic{.E_IO, Source_Span{file = strings.clone(path)}, strings.clone(io_error)})
+        record_diag(m, Diagnostic{.E_IO, Source_Span{file = strings.clone(path)}, strings.clone(io_error)})
     }
     return m
 }
 
+// The answer when not even a Module can be had: rejected, without diagnostics, and never written
+// or freed.
+@(private, rodata)
+rejected_module := Module{rejected = true}
+
+// The result is rejected, and still readable and destroyable, when an allocation is refused.
 load_files :: proc(inputs: []Source_File, opts: Options, backing: mem.Allocator) -> ^Module {
-    m := new(Module, backing)
+    m, merr := new(Module, backing)
+    if merr != nil {
+        return &rejected_module
+    }
     m.backing = backing
     m.default_mode = opts.default_mode
     m.fragment = opts.fragment
     mem.dynamic_arena_init(&m.arena, backing, backing)
     m.alloc = mem.dynamic_arena_allocator(&m.arena)
+    when ODIN_TEST {
+        m.alloc.procedure = gated_arena_proc
+    }
+
+    m.diags.allocator = m.alloc // not the syntax arena, which parse errors are reported from
 
     ast_arena: mem.Dynamic_Arena
     mem.dynamic_arena_init(&ast_arena, backing, backing)
     defer mem.dynamic_arena_destroy(&ast_arena)
     ast_alloc := mem.dynamic_arena_allocator(&ast_arena)
+    when ODIN_TEST {
+        ast_alloc.procedure = gated_arena_proc
+    }
 
     context.allocator = m.alloc
-    c := new(Ctx)
+    c, cerr := new(Ctx)
+    if cerr != nil {
+        m.rejected = true
+        return m
+    }
     c.m = m
     c.advanced = opts.fragment == .Advanced
     c.by_name = make(map[string]^Entry)
@@ -274,10 +315,20 @@ parse_one :: proc(c: ^Ctx, in_file: Source_File, ast_alloc: mem.Allocator) -> ^a
     context.allocator = ast_alloc
     context.user_ptr = &sink
 
-    pkg := new(ast.Package)
+    pkg, pkg_err := new(ast.Package)
+    if pkg_err != nil {
+        context = saved
+        c.m.rejected = true
+        return nil
+    }
     pkg.kind = .Normal
     pkg.fullpath = in_file.name
-    f := new(ast.File)
+    f, file_err := new(ast.File)
+    if file_err != nil {
+        context = saved
+        c.m.rejected = true
+        return nil
+    }
     f.pkg = pkg
     f.fullpath = in_file.name
     f.src = in_file.src
@@ -308,7 +359,7 @@ parse_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
     sink := cast(^Parse_Sink)context.user_ptr
     c := sink.c
     text := fmt.aprintf(msg, ..args, allocator = c.m.alloc)
-    append(&c.m.diags, Diagnostic{.E_PARSE, pos_span(c, pos), text})
+    record_diag(c.m, Diagnostic{.E_PARSE, pos_span(c, pos), text})
 }
 
 parse_warning_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {}
@@ -347,7 +398,14 @@ diag :: proc(c: ^Ctx, code: Diag_Code, span: Source_Span, format: string, args: 
         text = fmt.aprintf("%s [in instantiation of '%s' at %s:%d:%d]", text, c.cur_inst.display, c.cur_inst.site.file,
             c.cur_inst.site.start_line, c.cur_inst.site.start_col, allocator = c.m.alloc)
     }
-    append(&c.m.diags, Diagnostic{code, span, text})
+    record_diag(c.m, Diagnostic{code, span, text})
+}
+
+// The verdict does not depend on the diagnostic being stored: a list that cannot grow must not
+// turn a rejected module into an accepted one.
+record_diag :: proc(m: ^Module, d: Diagnostic) {
+    m.rejected = true
+    append(&m.diags, d)
 }
 
 diag_node :: proc(c: ^Ctx, code: Diag_Code, n: ^ast.Node, format: string, args: ..any) {
@@ -426,19 +484,19 @@ lower_files :: proc(c: ^Ctx, files: []^ast.File) {
         drain_instances(c)
         check_uninstantiated(c)
         check_recursion_advanced(c)
-        if len(m.diags) == 0 {
+        if module_ok(m) {
             classify_borrow_slices(c) // before the fixed point: `f(&xs[i])` writes through xs
             classify_slice_mutation(c)
             finalize_param_modes(c)
             check_borrows(c)
         }
-        if len(m.diags) == 0 {
+        if module_ok(m) {
             analyze_loops(c)
         }
-    } else if len(m.diags) == 0 {
+    } else if module_ok(m) {
         check_recursion(c)
     }
-    if len(m.diags) == 0 {
+    if module_ok(m) {
         for msg in validate_module(m) {
             diag(c, .E_INTERNAL, Source_Span{}, "%s", msg)
         }
@@ -612,8 +670,8 @@ check_attributes :: proc(c: ^Ctx, vd: ^ast.Value_Decl, entry: ^Entry, is_proc: b
                 name = id.name
             } else if fv, ok2 := elem.derived_expr.(^ast.Field_Value); ok2 {
                 has_value = true
-                if id, ok3 := fv.field.derived_expr.(^ast.Ident); ok3 {
-                    name = id.name
+                if field_id, ok3 := fv.field.derived_expr.(^ast.Ident); ok3 {
+                    name = field_id.name
                 }
             }
             switch {

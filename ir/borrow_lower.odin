@@ -181,7 +181,6 @@ ptr_arg_type :: proc(c: ^Ctx, e: ^ast.Expr) -> (t: Type, ok: bool) {
 // Evaluate every index of a place once, now: each non-constant index expression becomes a fresh immutable temporary
 // (a local that is never assigned), so that a later write-back denotes the element the borrow was created for.
 freeze_place_indexes :: proc(c: ^Ctx, p: ^Place, out: ^[dynamic]^Stmt, sp: Source_Span) {
-    pd := &c.m.procs[c.fn.pi]
     for &step in p.path {
         if step.kind != .Index {
             continue
@@ -190,11 +189,50 @@ freeze_place_indexes :: proc(c: ^Ctx, p: ^Place, out: ^[dynamic]^Stmt, sp: Sourc
         case Int_Lit, Const_Ref:
             continue
         }
-        tmp := len(pd.locals)
-        append(&pd.locals, Local{tmp, "_idx", step.index.type, false, false})
-        push_stmt(out, sp, Local_Decl{tmp, step.index})
-        step.index = new_expr(c, step.index.span, step.index.type, Local_Ref{tmp, "_idx"})
+        freeze_index(c, &step, out, sp)
     }
+}
+
+// Evaluate one index into a new temporary. The step is rewritten only when both the temporary and
+// its declaration exist; otherwise the module is rejected and the step keeps its expression.
+freeze_index :: proc(c: ^Ctx, step: ^Place_Step, out: ^[dynamic]^Stmt, sp: Source_Span) {
+    pd := &c.m.procs[c.fn.pi]
+    ref := new_expr(c, step.index.span, step.index.type, Local_Ref{len(pd.locals), "_idx"})
+    if ref == &c.refused {
+        return
+    }
+    if _, ok := declare_temp(c, out, sp, "_idx", step.index.type, step.index); ok {
+        step.index = ref
+    }
+}
+
+// Add a temporary and its declaration. Neither is left behind when an allocation is refused.
+declare_temp :: proc(c: ^Ctx, out: ^[dynamic]^Stmt, sp: Source_Span, name: string, type: Type, init: ^Expr) -> (id: int, ok: bool) {
+    pd := &c.m.procs[c.fn.pi]
+    id = len(pd.locals)
+    if _, err := append(&pd.locals, Local{id, name, type, false, false}); err != nil {
+        c.m.rejected = true
+        return 0, false
+    }
+    s, serr := new(Stmt)
+    if serr == nil {
+        s^ = {sp, Local_Decl{id, init}}
+        _, serr = append(out, s)
+    }
+    if serr != nil {
+        pop(&pd.locals)
+        c.m.rejected = true
+        return 0, false
+    }
+    return id, true
+}
+
+// Room for one more element, so that the append that follows cannot fail.
+ensure_room :: proc(list: ^[dynamic]$T, loc := #caller_location) -> bool {
+    if len(list) < cap(list) {
+        return true
+    }
+    return reserve(list, max(8, 2 * cap(list)), loc) == nil
 }
 
 // `name := &place` and `name: ^T = &place`.
@@ -242,12 +280,25 @@ lower_borrow_decl :: proc(c: ^Ctx, n: ^ast.Value_Decl, out: ^[dynamic]^Stmt, sp:
         return true
     }
     freeze_place_indexes(c, &place, out, sp)
-    local := declare_local(c, n.names[0], name, place.type)
-    c.fn.ptrs[local] = true
     pd := &c.m.procs[c.fn.pi]
+    // everything that can be refused comes before the local is declared and referred to
+    s, serr := new(Stmt)
+    if serr != nil || !ensure_room(&pd.locals) || !ensure_room(&pd.borrows) || !ensure_room(out) {
+        c.m.rejected = true
+        return true
+    }
+    local, declared_local := declare_local(c, n.names[0], name, place.type)
+    if !declared_local {
+        return true
+    }
+    c.fn.ptrs[local] = true
+    if local not_in c.fn.ptrs {
+        c.m.rejected = true
+    }
     append(&pd.borrows, Borrow_Info{local = local, source = place, span = sp})
     // the read is the creation of the borrow: it checks the indices
-    push_stmt(out, sp, Local_Decl{local, place_read(c, place, sp)})
+    s^ = {sp, Local_Decl{local, place_read(c, place, sp)}}
+    append(out, s)
     return true
 }
 
@@ -387,15 +438,14 @@ lower_update_args :: proc(c: ^Ctx, ce: ^ast.Call_Expr, entry: ^Entry) -> (prep: 
     return prep, true
 }
 
-emit_update_call :: proc(c: ^Ctx, ce: ^ast.Call_Expr, entry: ^Entry, prep: Call_Prep, dest: int, out: ^[dynamic]^Stmt) {
+emit_update_call :: proc(c: ^Ctx, ce: ^ast.Call_Expr, entry: ^Entry, prep: Call_Prep, dest: int, out: ^[dynamic]^Stmt) -> bool {
     sp := node_span(c, ce)
     pd := &c.m.procs[entry.proc_index]
     record_callee(c, pd.name, sp)
     if prep.use_borrow {
-        push_stmt(out, sp, Borrow_Call{pd.name, prep.bargs, prep.has_state, prep.state, prep.state_span, dest})
-        return
+        return push_stmt(c, out, sp, Borrow_Call{pd.name, prep.bargs, prep.has_state, prep.state, prep.state_span, dest})
     }
-    push_stmt(out, sp, Update_Call{pd.name, prep.args, dest})
+    return push_stmt(c, out, sp, Update_Call{pd.name, prep.args, dest})
 }
 
 // ---------------------------------------------------------------- parallel assignment
@@ -407,8 +457,11 @@ lower_tuple_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, s
         diag(c, .E_UNSUPPORTED_SYNTAX, sp, "only `a, b = x, y` with as many values as targets is supported")
         return
     }
-    pd := &c.m.procs[c.fn.pi]
-    places := make([]Place, len(n.lhs))
+    places, perr := make([]Place, len(n.lhs))
+    if perr != nil {
+        c.m.rejected = true
+        return
+    }
     ok := true
     for l, i in n.lhs {
         if id, is_id := l.derived_expr.(^ast.Ident); is_id && id.name == "_" {
@@ -439,7 +492,11 @@ lower_tuple_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, s
     for &p in places {
         freeze_place_indexes(c, &p, out, sp)
     }
-    tmps := make([]int, len(n.rhs))
+    tmps, terr := make([]int, len(n.rhs))
+    if terr != nil {
+        c.m.rejected = true
+        return
+    }
     for r, i in n.rhs {
         if _, _, isup := update_call_of(c, r); isup {
             diag_node(c, .E_STATE_CALL_POSITION, r, "a state-update call cannot be part of a parallel assignment")
@@ -451,9 +508,11 @@ lower_tuple_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, s
             ok = false
             continue
         }
-        tmp := len(pd.locals)
-        append(&pd.locals, Local{tmp, "_par", v.type, false, false})
-        push_stmt(out, sp, Local_Decl{tmp, v})
+        tmp, declared := declare_temp(c, out, sp, "_par", v.type, v)
+        if !declared {
+            ok = false
+            continue
+        }
         tmps[i] = tmp
     }
     if !ok {
@@ -461,7 +520,9 @@ lower_tuple_assign :: proc(c: ^Ctx, n: ^ast.Assign_Stmt, out: ^[dynamic]^Stmt, s
     }
     for p, i in places {
         ref := new_expr(c, sp, p.type, Local_Ref{tmps[i], "_par"})
-        push_stmt(out, sp, Assign{p, ref})
+        if !push_stmt(c, out, sp, Assign{p, ref}) {
+            break
+        }
     }
 }
 
@@ -491,9 +552,12 @@ lower_if_stateful_cond :: proc(c: ^Ctx, n: ^ast.If_Stmt, out: ^[dynamic]^Stmt, s
     prep, ok := lower_update_args(c, ce, entry)
     pd := &c.m.procs[c.fn.pi]
     tmp := len(pd.locals)
-    append(&pd.locals, Local{tmp, "_call", type_bool(), false, false})
-    if ok {
-        emit_update_call(c, ce, entry, prep, tmp, out)
+    if _, err := append(&pd.locals, Local{tmp, "_call", type_bool(), false, false}); err != nil {
+        c.m.rejected = true
+        return true
+    }
+    if ok && !emit_update_call(c, ce, entry, prep, tmp, out) {
+        return true
     }
     cond := new_expr(c, node_span(c, n.cond), type_bool(), Local_Ref{tmp, "_call"})
     for _ in 0 ..< nots {
@@ -505,7 +569,7 @@ lower_if_stateful_cond :: proc(c: ^Ctx, n: ^ast.If_Stmt, out: ^[dynamic]^Stmt, s
         else_body = lower_scoped(c, n.else_stmt)
     }
     if ok {
-        push_stmt(out, sp, If_Stmt{cond, then_body, else_body})
+        push_stmt(c, out, sp, If_Stmt{cond, then_body, else_body})
     }
     return true
 }
