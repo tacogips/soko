@@ -134,10 +134,7 @@ run = ["python -B tests/signing/test_list_pages.py", "python -B tests/signing/lo
 [tasks."parity:signing"]
 depends = ["builds:prepare", "oracle:signing"]
 run = [
-  "odin run tests/signing -vet -out:.raven/signing-test",
-  "odin build tests/signing -vet -o:speed -out:.raven/signing-speed",
-  ".raven/signing-speed",
-  "otool -L .raven/signing-speed",
+  'modes=$(python3 -B scripts/check_modes.py modes) || exit 2; for mode in $modes; do odin build tests/signing -vet -o:$mode -out:.raven/signing-$mode && .raven/signing-$mode && otool -L .raven/signing-$mode || exit 1; done',
 ]
 
 [tasks."test:signing"]
@@ -192,8 +189,7 @@ run = [
   "python -B tests/signing/loopback.py .raven/s3-smoke",
   "odin build tests/multipart -vet -out:.raven/multipart-check",
   "python -B tests/signing/multipart.py .raven/multipart-check",
-  "odin build tests/multipart -vet -o:speed -out:.raven/multipart-speed",
-  "python -B tests/signing/multipart.py .raven/multipart-speed",
+  'extra=$(python3 -B scripts/check_modes.py extra) || exit 2; for mode in $extra; do odin build tests/multipart -vet -o:$mode -out:.raven/multipart-$mode && python -B tests/signing/multipart.py .raven/multipart-$mode || exit 1; done',
 ]
 
 [tasks."test:storage-proofs"]
@@ -229,7 +225,7 @@ run = [
 ]
 
 [tasks."test:multipart"]
-depends = ["build:port-raven"]
+depends = ["build:port-raven", "build:tls"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = [
   ".raven/raven lean prove odin/s3/multipart/Upload.lean",
@@ -255,3 +251,8 @@ python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/o
 python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 '''
+
+[tasks."test:release"]
+description = "Run the whole suite as the release check: unoptimized and -o:speed builds"
+env = { ODIN_CHECK_RELEASE = "1" }
+run = "mise run test"
