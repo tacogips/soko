@@ -59,9 +59,6 @@ lean_value :: proc(sb: ^strings.Builder, ns: string, m: ^Module, t: Type, v: Val
 // reference evaluator, fault kinds by name, so a fault of another kind fails the guard.
 @(private = "file")
 lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, count: int, check_invariants: bool, vec_native: ^Vec_Native) -> (text: string, ok: bool) {
-    vec_small_bias = true
-    defer vec_small_bias = false
-    defer vec_small_only = false
     sb: strings.Builder
     fmt.sbprintf(&sb, "-- raven-ir lean-vectors: expected values computed by the IR reference evaluator\n")
     fmt.sbprintf(&sb, "-- seed %d, %d vectors per procedure (and %d with small integers only)\n", seed, count, count / 2)
@@ -73,14 +70,14 @@ lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, 
     for t in m.enums { type_names[t.name] = ltype_name(t.name) }
     for t in m.structs { type_names[t.name] = ltype_name(t.name) }
     for &p in m.procs {
-        r := Vec_Rng{seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
+        r := Vec_Rng{s = seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1, small_bias = true}
         for _ in 0 ..< 4 {
             vec_rng_next(&r)
         }
         fmt.sbprintf(&sb, "-- %s\n", p.name)
         retry_small := false
         for i := 0; i < count + count / 2; {
-            vec_small_only = retry_small || i >= count
+            r.small_only = retry_small || i >= count
             budget := Vector_Budget{steps = 2048}
             args, aerr := make([]Value, p.param_count, context.allocator)
             if aerr != nil {
@@ -109,7 +106,7 @@ lean_vectors_adv :: proc(m: ^Module, namespace, import_name: string, seed: u64, 
             strings.write_string(&call, ")")
             native_body := vec_native_body(m, &p, sp, args) if vec_native != nil else ""
             ret, outs, f, called := call_proc_borrows(m, p.name, sp, args, Eval_Options{check_invariants = check_invariants}, context.allocator, &budget)
-            if budget.exhausted && !vec_small_only {
+            if budget.exhausted && !r.small_only {
                 retry_small = true
                 fmt.sbprintf(&sb, "-- %s vector %d: resampled with small inputs after evaluator budget\n", p.name, i)
                 continue
@@ -216,7 +213,7 @@ lean_vectors :: proc(m: ^Module, namespace, import_name: string, seed: u64, coun
     for t in m.enums { type_names[t.name] = ltype_name(t.name) }
     for t in m.structs { type_names[t.name] = ltype_name(t.name) }
     for &p in m.procs {
-        r := Vec_Rng{seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
+        r := Vec_Rng{s = seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
         for _ in 0 ..< 4 {
             vec_rng_next(&r)
         }

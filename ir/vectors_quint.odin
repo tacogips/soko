@@ -16,9 +16,16 @@ import "core:strings"
 @(private = "file")
 VECTORS_PER_RUN :: 8
 
-// (shared with vectors_lean.odin)
+// (shared with vectors_lean.odin) The random state and the sampling policy of one generation. They travel
+// together through the recursion, so concurrent generations never see each other's policy.
 Vec_Rng :: struct {
-    s: u64,
+    s:          u64,
+    // Advanced modules: a third of the random integers are small (0..5), so indices, lengths and ranges of arrays
+    // and slices are often valid next to extreme values. Core vectors (byte-identical goldens) never use it.
+    small_bias: bool,
+    // Advanced modules: the last third of the vectors of a procedure only use the integers 0..2, so valid indices next
+    // to zero divisors, equal indices and empty ranges are met together.
+    small_only: bool,
 }
 
 vec_rng_next :: proc(r: ^Vec_Rng) -> u64 {
@@ -51,20 +58,13 @@ edge_pool :: proc(k: Int_Kind) -> []i128 {
     return out[:]
 }
 
-// Advanced modules: a third of the random integers are small (0..5), so indices, lengths and ranges of arrays
-// and slices are often valid next to extreme values. Core vectors (byte-identical goldens) never use it.
-vec_small_bias := false
-// Advanced modules: the last third of the vectors of a procedure only use the integers 0..2, so valid indices next to
-// zero divisors, equal indices and empty ranges are met together. (both shared with vectors_lean.odin)
-vec_small_only := false
-
 gen_value :: proc(m: ^Module, t: Type, r: ^Vec_Rng, diag_idx: int, salt: int) -> Value {
     switch t.kind {
     case .Bool:
         return value_bool((vec_rng_next(r) & 1) == 1)
     case .Int:
         pool := edge_pool(t.int_kind)
-        if vec_small_only {
+        if r.small_only {
             small := i128(vec_rng_next(r) % 3)
             if in_range(t.int_kind, small) {
                 return value_int(small)
@@ -73,7 +73,7 @@ gen_value :: proc(m: ^Module, t: Type, r: ^Vec_Rng, diag_idx: int, salt: int) ->
         if diag_idx < len(pool) * 2 {
             return value_int(pool[(diag_idx + salt) % len(pool)])
         }
-        if vec_small_bias && vec_rng_next(r) % 3 == 0 {
+        if r.small_bias && vec_rng_next(r) % 3 == 0 {
             small := i128(vec_rng_next(r) % 6)
             if in_range(t.int_kind, small) {
                 return value_int(small)
@@ -162,9 +162,6 @@ quint_vectors :: proc(m: ^Module, module_name: string, seed: u64, count: int, al
         return "", false
     }
     adv := module_is_advanced(m)
-    vec_small_bias = adv
-    defer vec_small_bias = false
-    defer vec_small_only = false
     // everything but the result lives in a scratch arena
     scratch: mem.Dynamic_Arena
     mem.dynamic_arena_init(&scratch, allocator, allocator)
@@ -178,7 +175,7 @@ quint_vectors :: proc(m: ^Module, module_name: string, seed: u64, count: int, al
     faults := 0
     total := 0
     for &p in m.procs {
-        r := Vec_Rng{seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1}
+        r := Vec_Rng{s = seed * 0x9E3779B97F4A7C15 + u64(len(p.name)) * 2654435761 + 1, small_bias = adv}
         for _ in 0 ..< 4 {
             vec_rng_next(&r)
         }
@@ -186,7 +183,7 @@ quint_vectors :: proc(m: ^Module, module_name: string, seed: u64, count: int, al
         total_count := count + (count / 2 if adv else 0)
         retry_small := false
         for i := 0; i < total_count; {
-            vec_small_only = retry_small || adv && i >= count
+            r.small_only = retry_small || adv && i >= count
             budget := Vector_Budget{steps = 2048}
             args := make([]Value, p.param_count, context.allocator)
             for j in 0 ..< p.param_count {
@@ -231,7 +228,7 @@ quint_vectors :: proc(m: ^Module, module_name: string, seed: u64, count: int, al
             } else {
                 ret, f, called = call_proc(m, p.name, sp, args, context.allocator)
             }
-            if budget.exhausted && !vec_small_only {
+            if budget.exhausted && !r.small_only {
                 retry_small = true
                 fmt.sbprintf(&sb, "// %s vector %d: resampled with small inputs after evaluator budget\n", p.name, i)
                 continue
