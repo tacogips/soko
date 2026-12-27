@@ -18,7 +18,6 @@ package ir
 //     of its own body, so check_quint rejects stale and hand-edited files.
 
 import "core:crypto/sha2"
-import "core:encoding/hex"
 import "core:fmt"
 import "core:strings"
 
@@ -72,7 +71,7 @@ sha256_hex :: proc(s: string, allocator := context.allocator) -> string {
     sha2.init_256(&ctx)
     sha2.update(&ctx, transmute([]byte)s)
     sha2.final(&ctx, sum[:])
-    return string(hex.encode(sum[:], allocator))
+    return hex_string(sum[:], allocator)
 }
 
 @(private = "file")
@@ -632,7 +631,10 @@ expr :: proc(q: ^Q, e: ^Expr) -> Ev {
         strings.write_string(&sb, "{ ")
         f := ""
         // Evaluate in source order, but preserve declaration order in the output record.
-        values := make([]string, len(n.fields))
+        values, values_err := make([]string, len(n.fields))
+        if values_err != nil {
+            return {}
+        }
         for k in 0 ..< len(n.fields) {
             i := n.order[k] if n.order != nil else k
             r := expr(q, n.fields[i].value)
@@ -1855,6 +1857,9 @@ order_units :: proc(m: ^Module) -> [][]^Proc_Decl {
             return
         }
         seen^[key] = true
+        if key not_in seen^ {
+            return
+        }
         members := units^[key]
         for p in members {
             for cs in p.callees {
@@ -1888,15 +1893,31 @@ claim :: proc(q: ^Q, name, what: string, span: Source_Span) {
 quint_header_prefix :: "// raven-ir extract-quint"
 
 // Extract the module as Quint. On failure the diagnostics say why and the text is empty.
+// A refused allocation publishes nothing.
 extract_quint :: proc(m: ^Module, opts: Quint_Options, allocator := context.allocator) -> (text: string, diags: []Diagnostic, ok: bool) {
-    context.allocator = allocator
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    text, diags, ok = quint_extraction(m, opts)
+    if x.refused {
+        delete(text, allocator)
+        return "", refused_diags[:], false
+    }
+    return
+}
+
+@(private = "file")
+quint_extraction :: proc(m: ^Module, opts: Quint_Options) -> (text: string, diags: []Diagnostic, ok: bool) {
     if !module_ok(m) {
         return "", m.diags[:], false
     }
     if gate := backend_gate(m, "Quint"); len(gate) > 0 {
         return "", gate, false
     }
-    q := new(Q)
+    q, q_err := new(Q)
+    if q_err != nil {
+        return "", refused_diags[:], false
+    }
     q.m = m
     q.adv = module_is_advanced(m)
     q.check_inv = opts.check_invariants
@@ -2051,6 +2072,9 @@ extract_quint :: proc(m: ^Module, opts: Quint_Options, allocator := context.allo
     procs: strings.Builder
     q.b = procs
     for unit in order_units(m) {
+        if len(unit) == 0 {
+            continue
+        }
         if unit[0].is_recursive {
             emit_rec_unit(q, unit)
         } else {

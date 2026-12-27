@@ -214,16 +214,23 @@ Type :: struct {
     array_len: int,      // Array (> 0)
 }
 
-type_array :: proc(elem: Type, n: int, allocator := context.allocator) -> Type {
-    e := new(Type, allocator)
+// Not ok, and the Invalid type, when the element cannot be stored.
+type_array :: proc(elem: Type, n: int, allocator := context.allocator) -> (t: Type, ok: bool) #optional_ok {
+    e, err := new(Type, allocator)
+    if err != nil {
+        return {}, false
+    }
     e^ = elem
-    return Type{kind = .Array, elem = e, array_len = n}
+    return Type{kind = .Array, elem = e, array_len = n}, true
 }
 
-type_slice :: proc(elem: Type, allocator := context.allocator) -> Type {
-    e := new(Type, allocator)
+type_slice :: proc(elem: Type, allocator := context.allocator) -> (t: Type, ok: bool) #optional_ok {
+    e, err := new(Type, allocator)
+    if err != nil {
+        return {}, false
+    }
     e^ = elem
-    return Type{kind = .Slice, elem = e}
+    return Type{kind = .Slice, elem = e}, true
 }
 
 type_bool :: proc() -> Type {
@@ -747,13 +754,16 @@ Module :: struct {
     diags:        [dynamic]Diagnostic,
     rejected:     bool, // set by every diagnostic and refused allocation, whether or not one was stored
     default_mode: Overflow_Mode,
+    refused:      bool, // an allocation was refused: stronger than rejected, lowering stops
     arena:        mem.Dynamic_Arena,
+    scratch:      mem.Dynamic_Arena, // temporaries of the load
+    scratch_gate: Alloc_Gate,
     backing:      mem.Allocator,
     alloc:        mem.Allocator,
 }
 
 module_ok :: proc(m: ^Module) -> bool {
-    return !m.rejected && len(m.diags) == 0
+    return !m.rejected && !m.refused && len(m.diags) == 0
 }
 
 destroy_module :: proc(m: ^Module) {
@@ -762,6 +772,7 @@ destroy_module :: proc(m: ^Module) {
     }
     backing := m.backing
     mem.dynamic_arena_destroy(&m.arena)
+    mem.dynamic_arena_destroy(&m.scratch)
     free(m, backing)
 }
 

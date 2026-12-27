@@ -12,13 +12,18 @@ package ir
 // during lowering because it needs the scope information that lowering has;
 // every such rejection uses a stable Diag_Code (see types.odin).
 
+import "core:slice"
+import "core:mem"
 import "core:fmt"
 
 // ---------------------------------------------------------------- recursion
 
 check_recursion :: proc(c: ^Ctx) {
     m := c.m
-    state := make([]u8, len(m.procs)) // 0 new, 1 on the stack, 2 done
+    state, err := make([]u8, len(m.procs)) // 0 new, 1 on the stack, 2 done
+    if err != nil {
+        return // the gate has rejected the module
+    }
     stack: [dynamic]int
     for i in 0 ..< len(m.procs) {
         if state[i] == 0 {
@@ -39,7 +44,7 @@ proc_index_of :: proc(m: ^Module, name: string) -> int {
 recursion_dfs :: proc(c: ^Ctx, i: int, state: []u8, stack: ^[dynamic]int) {
     m := c.m
     state[i] = 1
-    append(stack, i)
+    _, push_err := append(stack, i)
     for site in m.procs[i].callees {
         j := proc_index_of(m, site.callee)
         if j < 0 {
@@ -62,7 +67,9 @@ recursion_dfs :: proc(c: ^Ctx, i: int, state: []u8, stack: ^[dynamic]int) {
             recursion_dfs(c, j, state, stack)
         }
     }
-    pop(stack)
+    if push_err == nil {
+        pop(stack)
+    }
     state[i] = 2
 }
 
@@ -304,18 +311,35 @@ collect_proc_into :: proc(p: ^Proc_Decl, out: ^[dynamic]Obligation) {
     visit_stmts(p.body, &c, collect_stmt_cb)
 }
 
-collect_obligations :: proc(m: ^Module, allocator := context.allocator) -> []Obligation {
-    out := make([dynamic]Obligation, allocator)
+// A refused allocation yields no list and an error: a shorter list would erase obligations.
+collect_obligations :: proc(m: ^Module, allocator := context.allocator) -> (obligations: []Obligation, err: mem.Allocator_Error) #optional_allocator_error {
+    refused := false
+    gate := Alloc_Gate{allocator, &refused}
+    out := make([dynamic]Obligation, gate_allocator(&gate))
+    defer delete(out)
     for &p in m.procs {
         collect_proc_into(&p, &out)
     }
-    return out[:]
+    if refused {
+        return nil, .Out_Of_Memory
+    }
+    // An exact copy: the caller's delete then frees the size that was allocated.
+    obligations = slice.clone(out[:], gate_allocator(&gate)) or_return
+    return
 }
 
-collect_proc_obligations :: proc(p: ^Proc_Decl, allocator := context.allocator) -> []Obligation {
-    out := make([dynamic]Obligation, allocator)
+collect_proc_obligations :: proc(p: ^Proc_Decl, allocator := context.allocator) -> (obligations: []Obligation, err: mem.Allocator_Error) #optional_allocator_error {
+    refused := false
+    gate := Alloc_Gate{allocator, &refused}
+    out := make([dynamic]Obligation, gate_allocator(&gate))
+    defer delete(out)
     collect_proc_into(p, &out)
-    return out[:]
+    if refused {
+        return nil, .Out_Of_Memory
+    }
+    // An exact copy: the caller's delete then frees the size that was allocated.
+    obligations = slice.clone(out[:], gate_allocator(&gate)) or_return
+    return
 }
 
 // ---------------------------------------------------------------- validation
@@ -377,7 +401,20 @@ check_final_type :: proc(v: ^Validator, span: Source_Span, t: Type, what: string
     return true
 }
 
+// A refused allocation yields one fixed error: an invalid module never reads as valid.
 validate_module :: proc(m: ^Module) -> []string {
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, context.allocator)
+    context.allocator, context.temp_allocator = out, temp
+    errs := validation_errors(m)
+    return refused_errors[:] if x.refused else errs
+}
+
+@(private = "file")
+refused_errors := [1]string{"internal IR error: allocation refused"}
+
+@(private = "file")
+validation_errors :: proc(m: ^Module) -> []string {
     v := Validator{m = m}
     for s in m.structs {
         for f in s.fields {

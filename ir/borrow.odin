@@ -788,7 +788,10 @@ check_borrow_call :: proc(bc: ^Bctx, span: Source_Span, n: Borrow_Call) {
     if callee == nil {
         return
     }
-    vals := make([]^Expr, len(n.args), context.temp_allocator)
+    vals, vals_err := make([]^Expr, len(n.args), context.temp_allocator)
+    if vals_err != nil {
+        return
+    }
     for a, i in n.args {
         if !a.is_borrow {
             vals[i] = a.value
@@ -837,7 +840,10 @@ check_expr_calls :: proc(bc: ^Bctx, e: ^Expr) {
             check_call_site(bc, ce.span, n.callee, n.args, false)
         case Struct_Lit:
             // operands in evaluation order
-            vals := make([]^Expr, len(n.fields), context.temp_allocator)
+            vals, err := make([]^Expr, len(n.fields), context.temp_allocator)
+            if err != nil {
+                return
+            }
             for k in 0 ..< len(n.fields) {
                 i := n.order[k] if n.order != nil else k
                 vals[k] = n.fields[i].value
@@ -1082,12 +1088,14 @@ process_stmt :: proc(bc: ^Bctx, s: ^Stmt, out: ^[dynamic]^Stmt) {
     case For_Loop_Stmt:
         facts_mark := len(bc.facts)
         add_cond_facts(bc, n.cond, true)
-        append(&bc.loops, s)
+        _, loop_err := append(&bc.loops, s)
         bc.loop_level += 1
         n.body = process_block(bc, n.body)
         n.post = process_block(bc, n.post)
         bc.loop_level -= 1
-        pop(&bc.loops)
+        if loop_err == nil {
+            pop(&bc.loops)
+        }
         resize(&bc.facts, facts_mark)
         keep_stmt(bc, out, s)
     case Return_Stmt:
@@ -1129,9 +1137,11 @@ process_block :: proc(bc: ^Bctx, stmts: []^Stmt) -> []^Stmt {
     active_mark := len(bc.active)
     facts_mark := len(bc.facts)
     for s, i in stmts {
-        append(&bc.conts, stmts[i + 1:])
+        _, cont_err := append(&bc.conts, stmts[i + 1:])
         process_stmt(bc, s, &out)
-        pop(&bc.conts)
+        if cont_err == nil {
+            pop(&bc.conts)
+        }
     }
     if !ends_in_exit(out[:]) {
         sp := stmts[len(stmts) - 1].span if len(stmts) > 0 else Source_Span{}
@@ -1194,7 +1204,10 @@ write_stmt_cb :: proc(s: ^Stmt, data: rawptr) {
     case Update_Call:
         mark_slice_writes(bc, n.callee, n.args)
     case Borrow_Call:
-        vals := make([]^Expr, len(n.args), context.temp_allocator)
+        vals, err := make([]^Expr, len(n.args), context.temp_allocator)
+        if err != nil {
+            return
+        }
         for a, i in n.args {
             if !a.is_borrow {
                 vals[i] = a.value

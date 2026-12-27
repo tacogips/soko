@@ -81,6 +81,12 @@ Interp :: struct {
     // Set while an invariant is evaluated: the predicate runs as the compiled program runs it, in the wrapping
     // arithmetic of the types (a `Checked` operation wraps, the faults are those of Odin: division, index, slice).
     native: bool,
+    // An allocation was refused. Like an exhausted budget it unwinds as a fault, and no caller publishes it.
+    refused: bool,
+    // A slice argument views the caller's storage. When set, every write through a slice is recorded so that a
+    // refused call can be undone.
+    journal_on: bool,
+    journal:    [dynamic]Journal_Entry,
 }
 
 Frame :: struct {
@@ -89,6 +95,12 @@ Frame :: struct {
     state:   ^Value,
     measure: i128, // value of p.decreases for the arguments of this activation
     depth:   int, // nested recursive calls inside the SCC so far (0 on entry from outside)
+}
+
+// What a slot held before a write through a slice. Values are never released during a call, so the old one is intact.
+Journal_Entry :: struct {
+    slot: ^Value, // lifetime: caller or evaluator storage that outlives the call
+    old:  Value,
 }
 
 Flow :: enum u8 {
@@ -110,10 +122,15 @@ value_enum :: proc(i: i128) -> Value {
     return Value{kind = .Enum, i = i}
 }
 
-value_struct :: proc(fields: []Value, allocator := context.allocator) -> Value {
-    f := make([]Value, len(fields), allocator)
+// The constructors below allocate. When a request is refused they release what they already took and
+// return the zero Value (kind .Invalid) and ok = false.
+value_struct :: proc(fields: []Value, allocator := context.allocator) -> (v: Value, ok: bool) #optional_ok {
+    f, err := make([]Value, len(fields), allocator)
+    if err != nil {
+        return {}, false
+    }
     copy(f, fields)
-    return Value{kind = .Struct, fields = f}
+    return Value{kind = .Struct, fields = f}, true
 }
 
 values_equal :: proc(a, b: Value) -> bool {
@@ -133,32 +150,61 @@ values_equal :: proc(a, b: Value) -> bool {
     return true
 }
 
-// Value semantics: structs and arrays are copied deeply; a slice stays a view.
-clone_value :: proc(v: Value, allocator: mem.Allocator) -> Value {
+// Release the storage a Value owns. A slice is a view and owns nothing.
+@(private = "file")
+release_value :: proc(v: Value, allocator: mem.Allocator) {
     #partial switch v.kind {
     case .Struct:
-        out := Value{kind = .Struct, fields = make([]Value, len(v.fields), allocator)}
-        for f, i in v.fields {
-            out.fields[i] = clone_value(f, allocator)
+        for f in v.fields {
+            release_value(f, allocator)
         }
-        return out
+        delete(v.fields, allocator)
     case .Array:
-        out := Value{kind = .Array, elems = make([]Value, len(v.elems), allocator)}
-        for e, i in v.elems {
-            out.elems[i] = clone_value(e, allocator)
+        for e in v.elems {
+            release_value(e, allocator)
         }
-        return out
+        delete(v.elems, allocator)
     }
-    return v
+}
+
+// Value semantics: structs and arrays are copied deeply; a slice stays a view.
+clone_value :: proc(v: Value, allocator: mem.Allocator) -> (out: Value, ok: bool) #optional_ok {
+    #partial switch v.kind {
+    case .Struct:
+        fields, err := make([]Value, len(v.fields), allocator)
+        if err != nil {
+            return {}, false
+        }
+        out = Value{kind = .Struct, fields = fields}
+        for f, i in v.fields {
+            fields[i], ok = clone_value(f, allocator)
+            if !ok {
+                release_value(out, allocator)
+                return {}, false
+            }
+        }
+        return out, true
+    case .Array:
+        elems, err := make([]Value, len(v.elems), allocator)
+        if err != nil {
+            return {}, false
+        }
+        out = Value{kind = .Array, elems = elems}
+        for e, i in v.elems {
+            elems[i], ok = clone_value(e, allocator)
+            if !ok {
+                release_value(out, allocator)
+                return {}, false
+            }
+        }
+        return out, true
+    }
+    return v, true
 }
 
 // A fresh array value holding copies of `elems`.
-value_array :: proc(elems: []Value, allocator := context.allocator) -> Value {
-    out := Value{kind = .Array, elems = make([]Value, len(elems), allocator)}
-    for e, i in elems {
-        out.elems[i] = clone_value(e, allocator)
-    }
-    return out
+value_array :: proc(elems: []Value, allocator := context.allocator) -> (v: Value, ok: bool) #optional_ok {
+    return clone_value(Value{kind = .Array, elems = elems}, allocator)
 }
 
 // A view of `elems` (shares storage, see Value.elems).
@@ -167,25 +213,41 @@ value_slice :: proc(elems: []Value) -> Value {
 }
 
 // Zero value of a type; the zero of an enum is the numeric value 0.
-zero_value_of :: proc(m: ^Module, t: Type, allocator := context.allocator) -> Value {
+zero_value_of :: proc(m: ^Module, t: Type, allocator := context.allocator) -> (v: Value, ok: bool) #optional_ok {
     #partial switch t.kind {
     case .Struct:
         sd := find_struct(m, t.name)
-        out := Value{kind = .Struct, fields = make([]Value, len(sd.fields), allocator)}
+        fields, err := make([]Value, len(sd.fields), allocator)
+        if err != nil {
+            return {}, false
+        }
+        v = Value{kind = .Struct, fields = fields}
         for f, i in sd.fields {
-            out.fields[i] = zero_value_of(m, f.type, allocator)
+            fields[i], ok = zero_value_of(m, f.type, allocator)
+            if !ok {
+                release_value(v, allocator)
+                return {}, false
+            }
         }
-        return out
+        return v, true
     case .Array:
-        out := Value{kind = .Array, elems = make([]Value, t.array_len, allocator)}
-        for i in 0 ..< t.array_len {
-            out.elems[i] = zero_value_of(m, t.elem^, allocator)
+        elems, err := make([]Value, t.array_len, allocator)
+        if err != nil {
+            return {}, false
         }
-        return out
+        v = Value{kind = .Array, elems = elems}
+        for i in 0 ..< t.array_len {
+            elems[i], ok = zero_value_of(m, t.elem^, allocator)
+            if !ok {
+                release_value(v, allocator)
+                return {}, false
+            }
+        }
+        return v, true
     case .Bool, .Int, .Enum:
-        return Value{kind = t.kind}
+        return Value{kind = t.kind}, true
     }
-    return {}
+    return {}, true
 }
 
 // ---------------------------------------------------------------- evaluation
@@ -193,6 +255,66 @@ zero_value_of :: proc(m: ^Module, t: Type, allocator := context.allocator) -> Va
 @(private = "file")
 fault_at :: proc(k: Fault_Kind, span: Source_Span) -> Fault {
     return Fault{k, span}
+}
+
+@(private = "file")
+refuse :: proc(ev: ^Interp, site: Source_Span) -> Fault {
+    ev.refused = true
+    return Fault{.Bound_Exceeded, site}
+}
+
+@(private = "file")
+ev_clone :: proc(ev: ^Interp, v: Value, site: Source_Span) -> (out: Value, f: Fault) {
+    cloned, ok := clone_value(v, ev.alloc)
+    if !ok {
+        return {}, refuse(ev, site)
+    }
+    return cloned, {}
+}
+
+@(private = "file")
+ev_values :: proc(ev: ^Interp, n: int, site: Source_Span) -> (out: []Value, f: Fault) {
+    values, err := make([]Value, n, ev.alloc)
+    if err != nil {
+        return nil, refuse(ev, site)
+    }
+    return values, {}
+}
+
+// Record `slot` before a write, when the write goes through a slice and the caller's storage may be behind it.
+// False when the record cannot be stored: the write must not happen.
+@(private = "file")
+journal_write :: proc(ev: ^Interp, slot: ^Value, through_slice: bool) -> bool {
+    if !ev.journal_on || !through_slice {
+        return true
+    }
+    if _, err := append(&ev.journal, Journal_Entry{slot, slot^}); err != nil {
+        ev.refused = true
+        return false
+    }
+    return true
+}
+
+@(private = "file")
+journal_begin :: proc(ev: ^Interp, args: []Value) {
+    for a in args {
+        if a.kind == .Slice {
+            ev.journal_on = true
+            ev.journal.allocator = ev.alloc
+            return
+        }
+    }
+}
+
+// Undo, newest first, when the call was refused. Allocates nothing.
+@(private = "file")
+journal_end :: proc(ev: ^Interp) {
+    if ev.refused {
+        #reverse for e in ev.journal {
+            e.slot^ = e.old
+        }
+    }
+    delete(ev.journal)
 }
 
 // u128 product of the magnitudes; both operands are at most 64 bits wide.
@@ -208,9 +330,14 @@ mul_exact :: proc(a, b: i128) -> (res: i128, huge: bool) {
     return -i128(p) if neg else i128(p), false
 }
 
+// A refused allocation is reported as Bound_Exceeded with no value.
 eval_const_expr :: proc(m: ^Module, e: ^Expr, allocator := context.allocator) -> (v: Value, f: Fault) {
     ev := Interp{m = m, alloc = allocator}
-    return eval_expr(&ev, nil, e)
+    v, f = eval_expr(&ev, nil, e)
+    if ev.refused {
+        return {}, f
+    }
+    return
 }
 
 // A spec expression (measure or invariant) in exact integer arithmetic.
@@ -289,7 +416,11 @@ eval_expr :: proc(ev: ^Interp, fr: ^Frame, e: ^Expr) -> (v: Value, f: Fault) {
         return value_int(wrap_to(e.type.int_kind, x.i)), {}
     case Call:
         callee := find_proc(ev.m, n.callee)
-        args := make([]Value, len(n.args), ev.alloc)
+        args: []Value
+        args, f = ev_values(ev, len(n.args), e.span)
+        if f.kind != .None {
+            return {}, f
+        }
         for a, i in n.args {
             args[i], f = eval_expr(ev, fr, a)
             if f.kind != .None {
@@ -313,24 +444,40 @@ eval_expr :: proc(ev: ^Interp, fr: ^Frame, e: ^Expr) -> (v: Value, f: Fault) {
         case .Clamp: return value_int(min(max(vals[0], vals[1]), vals[2])), {}
         }
     case Struct_Lit:
-        out := Value{kind = .Struct, fields = make([]Value, len(n.fields), ev.alloc)}
+        out := Value{kind = .Struct}
+        out.fields, f = ev_values(ev, len(n.fields), e.span)
+        if f.kind != .None {
+            return {}, f
+        }
         for k in 0 ..< len(n.fields) {
             i := n.order[k] if n.order != nil else k
-            out.fields[i], f = eval_expr(ev, fr, n.fields[i].value)
+            field: Value
+            field, f = eval_expr(ev, fr, n.fields[i].value)
             if f.kind != .None {
                 return {}, f
             }
-            out.fields[i] = clone_value(out.fields[i], ev.alloc)
+            out.fields[i], f = ev_clone(ev, field, e.span)
+            if f.kind != .None {
+                return {}, f
+            }
         }
         return out, {}
     case Array_Lit:
-        out := Value{kind = .Array, elems = make([]Value, len(n.elems), ev.alloc)}
+        out := Value{kind = .Array}
+        out.elems, f = ev_values(ev, len(n.elems), e.span)
+        if f.kind != .None {
+            return {}, f
+        }
         for el, i in n.elems {
-            out.elems[i], f = eval_expr(ev, fr, el)
+            elem: Value
+            elem, f = eval_expr(ev, fr, el)
             if f.kind != .None {
                 return {}, f
             }
-            out.elems[i] = clone_value(out.elems[i], ev.alloc)
+            out.elems[i], f = ev_clone(ev, elem, e.span)
+            if f.kind != .None {
+                return {}, f
+            }
         }
         return out, {}
     case Index_Read:
@@ -476,9 +623,15 @@ exec_proc :: proc(ev: ^Interp, pd: ^Proc_Decl, state: ^Value, args: []Value, cal
     }
     defer if ev.budget != nil { ev.budget.depth -= 1 }
     fr := Frame{p = pd, state = state}
-    fr.locals = make([]Value, len(pd.locals), ev.alloc)
+    fr.locals, f = ev_values(ev, len(pd.locals), site)
+    if f.kind != .None {
+        return
+    }
     for i in 0 ..< pd.param_count {
-        fr.locals[i] = clone_value(args[i], ev.alloc)
+        fr.locals[i], f = ev_clone(ev, args[i], site)
+        if f.kind != .None {
+            return
+        }
     }
     // Well-founded recursion. On every call inside one strongly connected
     // component of the call graph (callee measure m', caller measure m):
@@ -538,11 +691,15 @@ exec_stmt :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt) -> (flow: Flow, ret: Value,
         if f.kind != .None {
             return
         }
-        fr.locals[n.local] = clone_value(v, ev.alloc)
+        fr.locals[n.local], f = ev_clone(ev, v, s.span)
+        if f.kind != .None {
+            return
+        }
     case Assign:
         // Odin computes the target address (its index expressions) before the value
         target: ^Value
-        target, f = resolve_place(ev, fr, n.target)
+        through: bool
+        target, through, f = resolve_place(ev, fr, n.target)
         if f.kind != .None {
             return
         }
@@ -551,10 +708,22 @@ exec_stmt :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt) -> (flow: Flow, ret: Value,
         if f.kind != .None {
             return
         }
-        target^ = clone_value(v, ev.alloc)
+        v, f = ev_clone(ev, v, s.span)
+        if f.kind != .None {
+            return
+        }
+        if !journal_write(ev, target, through) {
+            f = refuse(ev, s.span)
+            return
+        }
+        target^ = v
     case Call_Stmt:
         callee := find_proc(ev.m, n.callee)
-        args := make([]Value, len(n.args), ev.alloc)
+        args: []Value
+        args, f = ev_values(ev, len(n.args), s.span)
+        if f.kind != .None {
+            return
+        }
         for a, i in n.args {
             args[i], f = eval_expr(ev, fr, a)
             if f.kind != .None {
@@ -611,12 +780,19 @@ exec_stmt :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt) -> (flow: Flow, ret: Value,
             if f.kind != .None {
                 return
             }
-            ret = clone_value(ret, ev.alloc)
+            ret, f = ev_clone(ev, ret, s.span)
+            if f.kind != .None {
+                return
+            }
         }
         return .Returned, ret, {}
     case Update_Call:
         callee := find_proc(ev.m, n.callee)
-        args := make([]Value, len(n.args), ev.alloc)
+        args: []Value
+        args, f = ev_values(ev, len(n.args), s.span)
+        if f.kind != .None {
+            return
+        }
         for a, i in n.args {
             args[i], f = eval_expr(ev, fr, a)
             if f.kind != .None {
@@ -635,26 +811,46 @@ exec_stmt :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt) -> (flow: Flow, ret: Value,
         // Aeneas-style call (see Borrow_Call): resolve every borrowed place in argument order (its index guards are
         // checked now), run the callee on copies, write the final values back only when it did not fault.
         callee := find_proc(ev.m, n.callee)
-        args := make([]Value, len(n.args), ev.alloc)
-        targets := make([]^Value, len(n.args), ev.alloc)
+        args: []Value
+        args, f = ev_values(ev, len(n.args), s.span)
+        if f.kind != .None {
+            return
+        }
+        targets, targets_err := make([]^Value, len(n.args), ev.alloc)
+        if targets_err != nil {
+            f = refuse(ev, s.span)
+            return
+        }
+        through, through_err := make([]bool, len(n.args), ev.alloc)
+        if through_err != nil {
+            f = refuse(ev, s.span)
+            return
+        }
         state_target: ^Value
+        state_through: bool
         callee_state: ^Value
         state_work: Value
         if n.has_state {
-            state_target, f = resolve_place(ev, fr, n.state)
+            state_target, state_through, f = resolve_place(ev, fr, n.state)
             if f.kind != .None {
                 return
             }
-            state_work = clone_value(state_target^, ev.alloc)
+            state_work, f = ev_clone(ev, state_target^, s.span)
+            if f.kind != .None {
+                return
+            }
             callee_state = &state_work
         }
         for a, i in n.args {
             if a.is_borrow {
-                targets[i], f = resolve_place(ev, fr, a.place)
+                targets[i], through[i], f = resolve_place(ev, fr, a.place)
                 if f.kind != .None {
                     return
                 }
-                args[i] = clone_value(targets[i]^, ev.alloc)
+                args[i], f = ev_clone(ev, targets[i]^, s.span)
+                if f.kind != .None {
+                    return
+                }
             } else {
                 args[i], f = eval_expr(ev, fr, a.value)
                 if f.kind != .None {
@@ -668,19 +864,41 @@ exec_stmt :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt) -> (flow: Flow, ret: Value,
         if f.kind != .None {
             return
         }
+        // every copy exists before the first write back
+        for a, i in n.args {
+            if a.is_borrow {
+                args[i], f = ev_clone(ev, outs[i], s.span)
+                if f.kind != .None {
+                    return
+                }
+            }
+        }
         if n.has_state {
+            if !journal_write(ev, state_target, state_through) {
+                f = refuse(ev, s.span)
+                return
+            }
             state_target^ = state_work
         }
         for a, i in n.args {
             if a.is_borrow {
-                targets[i]^ = clone_value(outs[i], ev.alloc)
+                if !journal_write(ev, targets[i], through[i]) {
+                    f = refuse(ev, s.span)
+                    return
+                }
+                targets[i]^ = args[i]
             }
         }
         if n.dest >= 0 {
             fr.locals[n.dest] = r
         }
     case Borrow_Writeback:
-        f = set_place(ev, fr, n.target, clone_value(fr.locals[n.local], ev.alloc))
+        v: Value
+        v, f = ev_clone(ev, fr.locals[n.local], s.span)
+        if f.kind != .None {
+            return
+        }
+        f = set_place(ev, fr, n.target, v)
         if f.kind != .None {
             return
         }
@@ -770,6 +988,9 @@ exec_loop :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt, n: For_Loop_Stmt) -> (flow:
             mv: Value
             mf: Fault
             mv, mf = eval_spec(ev, fr, n.decreases)
+            if ev.refused {
+                return .Normal, {}, mf
+            }
             if mf.kind == .None && !(mv.i < m_cur) {
                 return .Normal, {}, fault_at(.Measure_Not_Decreasing, s.span)
             }
@@ -781,9 +1002,13 @@ exec_loop :: proc(ev: ^Interp, fr: ^Frame, s: ^Stmt, n: For_Loop_Stmt) -> (flow:
 @(private = "file")
 set_place :: proc(ev: ^Interp, fr: ^Frame, p: Place, v: Value) -> (f: Fault) {
     target: ^Value
-    target, f = resolve_place(ev, fr, p)
+    through: bool
+    target, through, f = resolve_place(ev, fr, p)
     if f.kind != .None {
         return f
+    }
+    if !journal_write(ev, target, through) {
+        return refuse(ev, {})
     }
     target^ = v
     return {}
@@ -792,7 +1017,8 @@ set_place :: proc(ev: ^Interp, fr: ^Frame, p: Place, v: Value) -> (f: Fault) {
 // The storage a place denotes (indices evaluated once, bounds checked). Arrays own their elements and a slice local
 // is a view, so the pointer reaches the caller's storage through a slice parameter too.
 @(private = "file")
-resolve_place :: proc(ev: ^Interp, fr: ^Frame, p: Place) -> (target: ^Value, f: Fault) {
+// `through_slice`: the path indexed a slice, so the slot may belong to the caller.
+resolve_place :: proc(ev: ^Interp, fr: ^Frame, p: Place) -> (target: ^Value, through_slice: bool, f: Fault) {
     t: Type
     switch p.root {
     case .Local:
@@ -813,16 +1039,17 @@ resolve_place :: proc(ev: ^Interp, fr: ^Frame, p: Place) -> (target: ^Value, f: 
             iv: Value
             iv, f = eval_expr(ev, fr, step.index)
             if f.kind != .None {
-                return nil, f
+                return nil, false, f
             }
             if iv.i < 0 || iv.i >= i128(len(target.elems)) {
-                return nil, fault_at(.Index_OOB, step.span)
+                return nil, false, fault_at(.Index_OOB, step.span)
             }
+            through_slice ||= t.kind == .Slice
             target = &target.elems[int(iv.i)]
             t = t.elem^
         }
     }
-    return target, {}
+    return target, through_slice, {}
 }
 
 // Run procedure `name`. For a State_Update procedure `state` is read and, only
@@ -849,11 +1076,17 @@ call_proc_borrows :: proc(m: ^Module, name: string, state: ^Value, args: []Value
     work: Value
     work_ptr: ^Value
     if pd.kind == .State_Update {
-        work = clone_value(state^, allocator)
+        cloned: bool
+        work, cloned = clone_value(state^, allocator)
+        if !cloned {
+            return {}, nil, {}, false
+        }
         work_ptr = &work
     }
+    journal_begin(&ev, args)
     ret, f = exec_proc(&ev, pd, work_ptr, args, nil, {}, &outs)
-    if budget != nil && budget.exhausted {
+    journal_end(&ev)
+    if ev.refused || budget != nil && budget.exhausted {
         return {}, nil, {}, false
     }
     if tx_decide(f.kind).commit && pd.kind == .State_Update {
@@ -873,13 +1106,26 @@ call_proc_with :: proc(m: ^Module, name: string, state: ^Value, args: []Value, o
     }
     ev := Interp{m = m, alloc = allocator, opts = opts}
     if pd.kind == .State_Update {
-        work := clone_value(state^, allocator)
+        work, cloned := clone_value(state^, allocator)
+        if !cloned {
+            return {}, {}, false
+        }
+        journal_begin(&ev, args)
         ret, f = exec_proc(&ev, pd, &work, args, nil, {})
+        journal_end(&ev)
+        if ev.refused {
+            return {}, {}, false
+        }
         if tx_decide(f.kind).commit {
             state^ = work
         }
         return ret, f, true
     }
+    journal_begin(&ev, args)
     ret, f = exec_proc(&ev, pd, nil, args, nil, {})
+    journal_end(&ev)
+    if ev.refused {
+        return {}, {}, false
+    }
     return ret, f, true
 }

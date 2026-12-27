@@ -3,6 +3,7 @@ package ir
 // Canonical JSON serialisation of a Module. Deterministic: fixed key order,
 // declaration order for lists, no maps, no floating point.
 
+import "core:mem"
 import "core:fmt"
 import "core:strings"
 
@@ -169,7 +170,25 @@ j_type :: proc(j: ^Json, key: string, t: Type) {
     j_kv_str(j, key, type_string(t))
 }
 
+// "" when an allocation is refused: no shortened document is published.
 module_to_json :: proc(m: ^Module, allocator := context.allocator) -> string {
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    b := json_build(m, out)
+    defer strings.builder_destroy(&b) // at its capacity, with the allocator that grew it
+    if x.refused {
+        return ""
+    }
+    text, ok := publish_text(strings.to_string(b), out)
+    if !ok || x.refused {
+        return ""
+    }
+    return text
+}
+
+@(private = "file")
+json_build :: proc(m: ^Module, allocator: mem.Allocator) -> strings.Builder {
     j := Json{}
     j.b = strings.builder_make(allocator)
     j_open(&j, '{')
@@ -255,7 +274,7 @@ module_to_json :: proc(m: ^Module, allocator := context.allocator) -> string {
     j_close(&j, ']')
     j_close(&j, '}')
     strings.write_byte(&j.b, '\n')
-    return strings.to_string(j.b)
+    return j.b
 }
 
 @(private = "file")

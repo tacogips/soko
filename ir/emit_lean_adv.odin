@@ -27,6 +27,7 @@ package ir
 //     `<loop>_inv` states the invariant as a Prop for proofs.
 //   * what is not translated is refused by lean_gate (backend_gate.odin) with a source-located diagnostic.
 
+import "base:runtime"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
@@ -242,8 +243,12 @@ Ev :: struct {
 }
 
 @(private = "file")
-la_seq :: proc(q: ^LA, parts: []Ev) -> (vars: []string, prefix: string) {
-    vars = make([]string, len(parts))
+la_seq :: proc(q: ^LA, parts: []Ev) -> (vars: []string, prefix: string, ok: bool) {
+    err: runtime.Allocator_Error
+    vars, err = make([]string, len(parts))
+    if err != nil {
+        return nil, "", false
+    }
     sb: strings.Builder
     for p, i in parts {
         if p.f {
@@ -253,7 +258,7 @@ la_seq :: proc(q: ^LA, parts: []Ev) -> (vars: []string, prefix: string) {
             vars[i] = p.c
         }
     }
-    return vars, strings.to_string(sb)
+    return vars, strings.to_string(sb), true
 }
 
 @(private = "file")
@@ -493,7 +498,10 @@ la_expr_int :: proc(q: ^LA, e: ^Expr) -> Ev {
     if q.exact || e.type.kind != .Int {
         return ev
     }
-    vars, prefix := la_seq(q, {ev})
+    vars, prefix, seq_ok := la_seq(q, {ev})
+    if !seq_ok {
+        return {}
+    }
     return la_finish(prefix, {la_to_int(q, e.type, vars[0]), false})
 }
 
@@ -503,7 +511,10 @@ la_xint :: proc(q: ^LA, e: ^Expr, ev: Ev) -> Ev {
     if !q.exact || (e.type.kind != .Int && e.type.kind != .Enum) {
         return ev
     }
-    vars, prefix := la_seq(q, {ev})
+    vars, prefix, seq_ok := la_seq(q, {ev})
+    if !seq_ok {
+        return {}
+    }
     return la_finish(prefix, {la_to_int(q, e.type, vars[0]), false})
 }
 
@@ -579,7 +590,10 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
         return {q.svar, false}
     case Field_Read:
         base := la_kid(q, n.base)
-        vars, prefix := la_seq(q, {base})
+        vars, prefix, seq_ok := la_seq(q, {base})
+        if !seq_ok {
+            return {}
+        }
         return la_xint(q, e, la_finish(prefix, {fmt.aprintf("%s.%s", vars[0], lval(n.field)), false}))
     case Unary:
         return la_unary(q, e, n)
@@ -587,7 +601,10 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
         return la_binary(q, e, n)
     case Cast:
         x := la_kid(q, n.operand)
-        vars, prefix := la_seq(q, {x})
+        vars, prefix, seq_ok := la_seq(q, {x})
+        if !seq_ok {
+            return {}
+        }
         k := e.type.int_kind
         if q.exact {
             // the operand is an exact Int already; a conversion wraps it into the target type
@@ -601,11 +618,17 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
     case Call:
         return la_call_expr(q, e, n)
     case Builtin_Call:
-        parts := make([]Ev, len(n.args))
+        parts, parts_err := make([]Ev, len(n.args))
+        if parts_err != nil {
+            return {}
+        }
         for a, i in n.args {
             parts[i] = la_kid(q, a)
         }
-        vars, prefix := la_seq(q, parts)
+        vars, prefix, seq_ok := la_seq(q, parts)
+        if !seq_ok {
+            return {}
+        }
         switch n.builtin {
         case .Min:
             q.used["raven_min"] = true
@@ -620,13 +643,22 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
         }
     case Struct_Lit:
         // the values are evaluated in source order (eval.odin)
-        parts := make([]Ev, len(n.fields))
+        parts, parts_err := make([]Ev, len(n.fields))
+        if parts_err != nil {
+            return {}
+        }
         for k in 0 ..< len(n.fields) {
             i := n.order[k] if n.order != nil else k
             parts[k] = la_kid(q, n.fields[i].value)
         }
-        vars, prefix := la_seq(q, parts)
-        by_field := make([]string, len(n.fields))
+        vars, prefix, seq_ok := la_seq(q, parts)
+        if !seq_ok {
+            return {}
+        }
+        by_field, by_field_err := make([]string, len(n.fields))
+        if by_field_err != nil {
+            return {}
+        }
         for k in 0 ..< len(n.fields) {
             i := n.order[k] if n.order != nil else k
             by_field[i] = vars[k]
@@ -642,16 +674,25 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
         fmt.sbprintf(&sb, " }} : %s)", q.ltype[e.type.name])
         return la_finish(prefix, {strings.to_string(sb), false})
     case Array_Lit:
-        parts := make([]Ev, len(n.elems))
+        parts, parts_err := make([]Ev, len(n.elems))
+        if parts_err != nil {
+            return {}
+        }
         for el, i in n.elems {
             parts[i] = la_kid(q, el)
         }
-        vars, prefix := la_seq(q, parts)
+        vars, prefix, seq_ok := la_seq(q, parts)
+        if !seq_ok {
+            return {}
+        }
         return la_finish(prefix, {fmt.aprintf("(#v[%s] : %s)", strings.join(vars, ", "), la_ty(q, e.type)), false})
     case Index_Read:
         base := la_kid(q, n.base)
         idx := la_expr_int(q, n.index)
-        vars, prefix := la_seq(q, {base, idx})
+        vars, prefix, seq_ok := la_seq(q, {base, idx})
+        if !seq_ok {
+            return {}
+        }
         get := la_use(q, "raven_vget" if n.base.type.kind == .Array else "raven_aget")
         return la_xint(q, e, la_finish(prefix, {fmt.aprintf("(%s %s %s)", get, vars[0], vars[1]), true}))
     case Slice_Expr:
@@ -667,7 +708,11 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
             hi = la_expr_int(q, n.high)
             append(&parts, hi)
         }
-        vars, prefix := la_seq(q, parts[:])
+        vars, prefix, seq_ok := la_seq(q, parts[:])
+        // a refused append left a bound out
+        if !seq_ok || len(vars) != 1 + int(n.low != nil) + int(n.high != nil) {
+            return {}
+        }
         arr := vars[0]
         if n.base.type.kind == .Array {
             arr = fmt.aprintf("(%s).toArray", vars[0])
@@ -685,7 +730,10 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
         return la_finish(prefix, {fmt.aprintf("(%s %s %s %s)", la_use(q, "raven_slice"), arr, lo_t, hi_t), true})
     case Len_Expr:
         base := la_kid(q, n.operand)
-        vars, prefix := la_seq(q, {base})
+        vars, prefix, seq_ok := la_seq(q, {base})
+        if !seq_ok {
+            return {}
+        }
         name := fmt.aprintf("raven_len_%s", int_name(e.type.int_kind))
         q.used[name] = true
         return la_xint(q, e, la_finish(prefix, {fmt.aprintf("(%s %s.size)", name, vars[0]), true}))
@@ -696,7 +744,10 @@ la_expr :: proc(q: ^LA, e: ^Expr) -> Ev {
 @(private = "file")
 la_unary :: proc(q: ^LA, e: ^Expr, n: Unary) -> Ev {
     x := la_kid(q, n.operand)
-    vars, prefix := la_seq(q, {x})
+    vars, prefix, seq_ok := la_seq(q, {x})
+    if !seq_ok {
+        return {}
+    }
     v := vars[0]
     switch n.op {
     case .Not:
@@ -734,7 +785,10 @@ la_binary_impl :: proc(q: ^LA, e: ^Expr, n: Binary) -> Ev {
         q.anf = false
         r := la_expr(q, n.right)
         q.anf = saved
-        vars, prefix := la_seq(q, {l})
+        vars, prefix, seq_ok := la_seq(q, {l})
+        if !seq_ok {
+            return {}
+        }
         if !r.f {
             op := "&&" if n.op == .And else "||"
             return la_finish(prefix, {fmt.aprintf("(%s %s %s)", vars[0], op, r.c), false})
@@ -755,7 +809,10 @@ la_binary_impl :: proc(q: ^LA, e: ^Expr, n: Binary) -> Ev {
     ord := cmp && n.op != .Eq && n.op != .Ne
     l := operand(q, n.left, ord)
     r := operand(q, n.right, ord)
-    vars, prefix := la_seq(q, {l, r})
+    vars, prefix, seq_ok := la_seq(q, {l, r})
+    if !seq_ok {
+        return {}
+    }
     a, b := vars[0], vars[1]
     switch n.op {
     case .And, .Or:
@@ -1092,11 +1149,17 @@ la_call_expr :: proc(q: ^LA, e: ^Expr, n: Call) -> Ev {
         return {la_proj(tmp, ri, len(parts)), false}
     }
     texts := make([dynamic]string)
-    ev_parts := make([]Ev, len(n.args))
+    ev_parts, ev_parts_err := make([]Ev, len(n.args))
+    if ev_parts_err != nil {
+        return {}
+    }
     for a, i in n.args {
         ev_parts[i] = la_kid(q, a)
     }
-    vars, prefix := la_seq(q, ev_parts)
+    vars, prefix, seq_ok := la_seq(q, ev_parts)
+    if !seq_ok {
+        return {}
+    }
     for v, i in vars {
         append(&texts, la_coerce(v, n.args[i].type, callee.locals[i].type))
     }
@@ -1967,6 +2030,9 @@ la_order_units :: proc(m: ^Module) -> [][]^Proc_Decl {
             return
         }
         seen^[key] = true
+        if key not_in seen^ {
+            return
+        }
         members := units^[key]
         for p in members {
             for cs in p.callees {
@@ -1988,9 +2054,26 @@ la_order_units :: proc(m: ^Module) -> [][]^Proc_Decl {
 
 // ---------------------------------------------------------------- module
 
+// A refused allocation publishes nothing.
 extract_lean_advanced :: proc(m: ^Module, opts: Lean_Options, allocator := context.allocator) -> (text: string, diags: []Diagnostic, ok: bool) {
-    context.allocator = allocator
-    q := new(LA)
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    text, diags, ok = lean_advanced_extraction(m, opts)
+    if x.refused {
+        delete(text, allocator) // empty, or the exact concatenation
+        return "", refused_diags[:], false
+    }
+    return
+}
+
+// The caller has put its gates into the context.
+@(private)
+lean_advanced_extraction :: proc(m: ^Module, opts: Lean_Options) -> (text: string, diags: []Diagnostic, ok: bool) {
+    q, q_err := new(LA)
+    if q_err != nil {
+        return "", refused_diags[:], false
+    }
     q.m = m
     q.check_inv = opts.check_invariants
     q.ns = opts.module_name if opts.module_name != "" else lean_module_name(m.package_name)
@@ -2100,6 +2183,9 @@ extract_lean_advanced :: proc(m: ^Module, opts: Lean_Options, allocator := conte
     // ---- procedures
     procs: strings.Builder
     for unit in la_order_units(m) {
+        if len(unit) == 0 {
+            continue
+        }
         if !unit[0].is_recursive {
             la_emit_plain(q, unit[0], &procs)
             continue

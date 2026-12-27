@@ -151,8 +151,11 @@ display_name :: proc(base: string, args: []Mono_Arg, allocator := context.alloca
 }
 
 mono_info_of :: proc(c: ^Ctx, origin: string, sub: ^Subst, args: []Mono_Arg, site: Source_Span) -> Mono_Info {
-    params := make([]string, len(sub.items), c.m.alloc)
-    strs := make([]string, len(args), c.m.alloc)
+    params, params_err := make([]string, len(sub.items), c.m.alloc)
+    strs, strs_err := make([]string, len(args), c.m.alloc)
+    if params_err != nil || strs_err != nil {
+        return {}
+    }
     for it, i in sub.items {
         params[i] = it.name
     }
@@ -568,7 +571,10 @@ instantiate_call_uncached :: proc(c: ^Ctx, ge: ^Entry, ce: ^ast.Call_Expr, sp: S
     if !ok {
         return nil, nil
     }
-    sub := new(Subst, c.m.alloc)
+    sub, sub_err := new(Subst, c.m.alloc)
+    if sub_err != nil {
+        return nil, nil
+    }
     for name in ge.poly_names {
         append(&sub.items, Subst_Item{name = name})
     }
@@ -654,7 +660,10 @@ instantiate_call_uncached :: proc(c: ^Ctx, ge: ^Entry, ce: ^ast.Call_Expr, sp: S
         return nil, nil
     }
     // the call without its compile-time arguments: what the ordinary call lowering expects
-    fce := new_clone(ce^, c.m.alloc)
+    fce, fce_err := new_clone(ce^, c.m.alloc)
+    if fce_err != nil {
+        return nil, nil
+    }
     args: [dynamic]^ast.Expr
     args.allocator = c.m.alloc
     for g, i in gp {
@@ -675,7 +684,10 @@ const_argument :: proc(c: ^Ctx, a: ^ast.Expr, ctype: Type) -> (v: i128, ok: bool
 }
 
 collect_args :: proc(c: ^Ctx, sub: ^Subst) -> []Mono_Arg {
-    out := make([]Mono_Arg, len(sub.items), c.m.alloc)
+    out, err := make([]Mono_Arg, len(sub.items), c.m.alloc)
+    if err != nil {
+        return nil
+    }
     for it, i in sub.items {
         out[i] = it.arg
     }
@@ -684,6 +696,9 @@ collect_args :: proc(c: ^Ctx, sub: ^Subst) -> []Mono_Arg {
 
 create_proc_instance :: proc(c: ^Ctx, ge: ^Entry, sub: ^Subst, sp: Source_Span) -> ^Entry {
     args := collect_args(c, sub)
+    if c.m.refused {
+        return nil
+    }
     name := mangle_name(ge.name, args, c.m.alloc)
     name = intern(c, name)
     display := display_name(ge.name, args, c.m.alloc)
@@ -720,7 +735,11 @@ create_proc_instance :: proc(c: ^Ctx, ge: ^Entry, sub: ^Subst, sp: Source_Span) 
         diag(c, .E_MONO_DEPTH, sp, "more than %d procedure instances", MAX_MONO_INSTANCES)
         return nil
     }
-    inst := new(Inst, c.m.alloc)
+    inst, inst_err := new(Inst, c.m.alloc)
+    ie, ie_err := new(Entry, c.m.alloc)
+    if inst_err != nil || ie_err != nil || c.m.refused {
+        return nil
+    }
     inst.origin = ge
     inst.args = args
     inst.name = name
@@ -728,7 +747,6 @@ create_proc_instance :: proc(c: ^Ctx, ge: ^Entry, sub: ^Subst, sp: Source_Span) 
     inst.site = sp
     inst.depth = depth
     inst.parent = c.cur_inst
-    ie := new(Entry, c.m.alloc)
     ie.name = name
     ie.kind = .Proc
     ie.vd = ge.vd
@@ -739,6 +757,11 @@ create_proc_instance :: proc(c: ^Ctx, ge: ^Entry, sub: ^Subst, sp: Source_Span) 
     ie.inst = inst
     inst.entry = ie
     c.insts[name] = inst
+    // an instance that is not remembered would be created again, without end
+    if name not_in c.insts {
+        c.m.rejected = true
+        return nil
+    }
 
     saved_sub, saved_inst := c.subst, c.cur_inst
     c.subst, c.cur_inst = sub, inst
@@ -816,7 +839,10 @@ resolve_generic_application :: proc(c: ^Ctx, n: ^ast.Call_Expr, x: ^ast.Expr) ->
         diag_node(c, .E_ARITY, x, "'%s' takes %d parameter(s), found %d", ge.name, len(ge.gparams), len(n.args))
         return {}, false
     }
-    args := make([]Mono_Arg, len(n.args), c.m.alloc)
+    args, args_err := make([]Mono_Arg, len(n.args), c.m.alloc)
+    if args_err != nil {
+        return {}, false
+    }
     all_ok := true
     for g, i in ge.gparams {
         a := n.args[i]
@@ -884,11 +910,21 @@ create_struct_instance :: proc(c: ^Ctx, ge: ^Entry, args: []Mono_Arg, sp: Source
         diag(c, .E_MONO_DEPTH, sp, "more than %d struct instances", MAX_MONO_INSTANCES)
         return {}, false
     }
-    sub := new(Subst, c.m.alloc)
+    if c.m.refused {
+        return {}, false
+    }
+    sub, sub_err := new(Subst, c.m.alloc)
+    if sub_err != nil {
+        return {}, false
+    }
     for g, i in ge.gparams {
         append(&sub.items, Subst_Item{name = g.name, bound = true, arg = args[i], at = sp})
     }
-    inst := new(Inst, c.m.alloc)
+    inst, inst_err := new(Inst, c.m.alloc)
+    ie, ie_err := new(Entry, c.m.alloc)
+    if inst_err != nil || ie_err != nil {
+        return {}, false
+    }
     inst.origin = ge
     inst.args = args
     inst.name = name
@@ -897,7 +933,6 @@ create_struct_instance :: proc(c: ^Ctx, ge: ^Entry, args: []Mono_Arg, sp: Source
     inst.is_struct = true
     inst.depth = len(c.struct_chain) + 1
     inst.parent = c.cur_inst
-    ie := new(Entry, c.m.alloc)
     ie.name = name
     ie.kind = .Struct
     ie.vd = ge.vd
@@ -906,7 +941,11 @@ create_struct_instance :: proc(c: ^Ctx, ge: ^Entry, args: []Mono_Arg, sp: Source
     ie.subst = sub
     ie.inst = inst
     c.insts[name] = inst
-    append(&c.struct_chain, inst)
+    // the chain and the table are what end a self-containing instantiation
+    if _, err := append(&c.struct_chain, inst); err != nil || name not_in c.insts {
+        c.m.rejected = true
+        return {}, false
+    }
     saved_sub, saved_inst := c.subst, c.cur_inst
     c.subst, c.cur_inst = sub, inst
     lowered := lower_struct(c, ie)

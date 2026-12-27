@@ -1,5 +1,6 @@
 package ir
 
+import "core:mem"
 import "core:fmt"
 
 // Fail-closed gate shared by the Quint and Lean emitters (and therefore the vector generators,
@@ -22,7 +23,17 @@ Gate_State :: struct {
     seen:    map[string]bool,
 }
 
+// A refused allocation yields one E_INTERNAL diagnostic: a lost rejection reason never reads as a pass.
 backend_gate :: proc(m: ^Module, backend: string, allocator := context.allocator) -> []Diagnostic {
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    diags := backend_gate_of(m, backend, out)
+    return refused_diags[:] if x.refused else diags
+}
+
+@(private = "file")
+backend_gate_of :: proc(m: ^Module, backend: string, allocator: mem.Allocator) -> []Diagnostic {
     if backend == "Quint" {
         return quint_gate(m, allocator)
     }
@@ -34,13 +45,26 @@ backend_gate :: proc(m: ^Module, backend: string, allocator := context.allocator
 
 // Does the module use anything beyond the core fragment (arrays, slices, indexing, loops, recursion,
 // call statements, borrows)? The Quint emitter then uses fault kinds and list values.
+// A refused allocation answers yes.
 module_is_advanced :: proc(m: ^Module) -> bool {
-    return len(advanced_constructs(m, "probe", context.temp_allocator)) > 0
+    advanced, ok := probe_advanced(m)
+    return advanced || !ok
+}
+
+// Not ok: the question could not be answered, and a generator must not pick a fragment.
+probe_advanced :: proc(m: ^Module) -> (advanced, ok: bool) {
+    found := advanced_constructs(m, "probe", context.temp_allocator)
+    if len(found) == 1 && found[0].code == .E_INTERNAL {
+        return false, false
+    }
+    return len(found) > 0, true
 }
 
 // Every construct beyond the core fragment, as diagnostics.
 advanced_constructs :: proc(m: ^Module, backend: string, allocator := context.allocator) -> []Diagnostic {
-    context.allocator = allocator
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
     g := Gate_State{backend = backend}
     g.seen = make(map[string]bool)
     for &s in m.structs {
@@ -73,12 +97,15 @@ advanced_constructs :: proc(m: ^Module, backend: string, allocator := context.al
         gate_stmts(&g, p.body)
     }
     delete(g.seen)
-    return g.diags[:]
+    return refused_diags[:] if x.refused else g.diags[:]
 }
 
 // Field names of a place whose path only selects fields (guaranteed by backend_gate).
 place_field_names :: proc(p: Place, allocator := context.allocator) -> []string {
-    names := make([]string, len(p.path), allocator)
+    names, err := make([]string, len(p.path), allocator)
+    if err != nil {
+        return nil
+    }
     for s, i in p.path {
         names[i] = s.field
     }
@@ -237,8 +264,17 @@ quint_stmt_cb :: proc(s: ^Stmt, data: rawptr) {
 }
 
 // What the Quint emitter cannot express. Everything else of the IR is translated.
+// A refused allocation yields one E_INTERNAL diagnostic.
 quint_gate :: proc(m: ^Module, allocator := context.allocator) -> []Diagnostic {
-    context.allocator = allocator
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    diags := quint_diags(m)
+    return refused_diags[:] if x.refused else diags
+}
+
+@(private = "file")
+quint_diags :: proc(m: ^Module) -> []Diagnostic {
     qg := Quint_Gate{m = m}
     qg.g.backend = "Quint"
     qg.g.seen = make(map[string]bool)
@@ -345,8 +381,17 @@ lean_stmt_cb :: proc(s: ^Stmt, data: rawptr) {
 
 // What the Lean emitter (emit_lean_adv.odin) does not translate. Everything else of the IR is translated;
 // termination is proved by Lean from the measures, so no bound is required.
+// A refused allocation yields one E_INTERNAL diagnostic.
 lean_gate :: proc(m: ^Module, allocator := context.allocator) -> []Diagnostic {
-    context.allocator = allocator
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    diags := lean_diags(m)
+    return refused_diags[:] if x.refused else diags
+}
+
+@(private = "file")
+lean_diags :: proc(m: ^Module) -> []Diagnostic {
     lg := Lean_Gate{m = m}
     lg.g.backend = "Lean"
     lg.g.seen = make(map[string]bool)

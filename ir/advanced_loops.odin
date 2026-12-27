@@ -12,6 +12,7 @@ package ir
 //   Measures are exact integers; a violated check is a Fault, never a silent
 //   truncation, and nothing here invents a default bound.
 
+import "core:mem"
 import "core:fmt"
 import "core:slice"
 
@@ -45,7 +46,7 @@ tarjan_visit :: proc(t: ^Tarjan, v: int) {
         }
     }
     if t.low[v] == t.index[v] {
-        for {
+        for len(t.stack) > 0 { // a refused push left its vertex out
             w := pop(&t.stack)
             t.on[w] = false
             t.comp[w] = t.ncomp
@@ -72,15 +73,18 @@ check_recursion_advanced :: proc(c: ^Ctx) {
     if n == 0 {
         return
     }
-    t := Tarjan {
-        adj   = make([][dynamic]int, n, context.temp_allocator),
-        index = make([]int, n, context.temp_allocator),
-        low   = make([]int, n, context.temp_allocator),
-        on    = make([]bool, n, context.temp_allocator),
-        comp  = make([]int, n, context.temp_allocator),
+    scratch := context.temp_allocator
+    adj, adj_err := make([][dynamic]int, n, scratch)
+    index, index_err := make([]int, n, scratch)
+    low, low_err := make([]int, n, scratch)
+    on, on_err := make([]bool, n, scratch)
+    comp, comp_err := make([]int, n, scratch)
+    self_call, self_err := make([]bool, n, scratch)
+    if adj_err != nil || index_err != nil || low_err != nil || on_err != nil || comp_err != nil || self_err != nil {
+        return // the gate has rejected the module
     }
-    t.stack.allocator = context.temp_allocator
-    self_call := make([]bool, n, context.temp_allocator)
+    t := Tarjan{adj = adj, index = index, low = low, on = on, comp = comp}
+    t.stack.allocator = scratch
     for i in 0 ..< n {
         t.index[i] = -1
         t.adj[i].allocator = context.temp_allocator
@@ -100,8 +104,11 @@ check_recursion_advanced :: proc(c: ^Ctx) {
         }
     }
     // renumber: components in order of their first procedure
-    renum := make([]int, t.ncomp, context.temp_allocator)
-    size := make([]int, t.ncomp, context.temp_allocator)
+    renum, renum_err := make([]int, t.ncomp, context.temp_allocator)
+    size, size_err := make([]int, t.ncomp, context.temp_allocator)
+    if renum_err != nil || size_err != nil {
+        return
+    }
     for k in 0 ..< t.ncomp {
         renum[k] = -1
     }
@@ -244,7 +251,10 @@ scan_loop_stmts :: proc(sc: ^Loop_Scan, stmts: []^Stmt, nested: bool) {
 
 @(private = "file")
 sorted_keys :: proc(m: map[int]bool) -> []int {
-    out := make([]int, len(m))
+    out, err := make([]int, len(m))
+    if err != nil {
+        return nil
+    }
     i := 0
     for k in m {
         out[i] = k
@@ -385,8 +395,11 @@ Bound_Gap :: struct {
 // extraction proves these terminating through their measure; an extractor that
 // cannot (Quint 0.35 has neither recursion nor unbounded folds) must reject
 // them with E_QUINT_REQUIRES_BOUND instead of inventing a bound.
-find_bound_gaps :: proc(m: ^Module, allocator := context.allocator) -> []Bound_Gap {
-    out := make([dynamic]Bound_Gap, allocator)
+find_bound_gaps :: proc(m: ^Module, allocator := context.allocator) -> (gaps: []Bound_Gap, err: mem.Allocator_Error) #optional_allocator_error {
+    refused := false
+    gate := Alloc_Gate{allocator, &refused}
+    out := make([dynamic]Bound_Gap, gate_allocator(&gate))
+    defer delete(out)
     for &p in m.procs {
         if !p.valid {
             continue
@@ -396,7 +409,12 @@ find_bound_gaps :: proc(m: ^Module, allocator := context.allocator) -> []Bound_G
         }
         gaps_in(&out, p.name, p.body)
     }
-    return out[:]
+    if refused {
+        return nil, .Out_Of_Memory
+    }
+    // An exact copy: the caller's delete then frees the size that was allocated.
+    gaps = slice.clone(out[:], gate_allocator(&gate)) or_return
+    return
 }
 
 @(private = "file")

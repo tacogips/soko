@@ -21,6 +21,8 @@ package ir
 //   * the text is deterministic and carries the source SHA-256 and a hash of its
 //     own body, so check_lean rejects stale and hand-edited files.
 
+import "core:mem"
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 
@@ -451,8 +453,12 @@ Ev :: struct {
 // Bind faulty parts: returns the names to use for each part and the `let` prefix of a
 // one-line `do` that evaluates them left to right.
 @(private = "file")
-seq :: proc(q: ^L, parts: []Ev) -> (vars: []string, prefix: string) {
-    vars = make([]string, len(parts))
+seq :: proc(q: ^L, parts: []Ev) -> (vars: []string, prefix: string, ok: bool) {
+    err: runtime.Allocator_Error
+    vars, err = make([]string, len(parts))
+    if err != nil {
+        return nil, "", false
+    }
     sb: strings.Builder
     for p, i in parts {
         if p.f {
@@ -462,7 +468,7 @@ seq :: proc(q: ^L, parts: []Ev) -> (vars: []string, prefix: string) {
             vars[i] = p.c
         }
     }
-    return vars, strings.to_string(sb)
+    return vars, strings.to_string(sb), true
 }
 
 @(private = "file")
@@ -527,7 +533,10 @@ expr :: proc(q: ^L, e: ^Expr) -> Ev {
         return {q.svar, false}
     case Field_Read:
         base := expr(q, n.base)
-        vars, prefix := seq(q, {base})
+        vars, prefix, seq_ok := seq(q, {base})
+        if !seq_ok {
+            return {}
+        }
         return finish(prefix, {fmt.aprintf("%s.%s", vars[0], lval(n.field)), false})
     case Unary:
         return unary(q, e, n)
@@ -535,7 +544,10 @@ expr :: proc(q: ^L, e: ^Expr) -> Ev {
         return binary(q, e, n)
     case Cast:
         x := expr(q, n.operand)
-        vars, prefix := seq(q, {x})
+        vars, prefix, seq_ok := seq(q, {x})
+        if !seq_ok {
+            return {}
+        }
         src := n.operand.type
         if src.kind == .Int && e.type.kind == .Int && src.int_kind == e.type.int_kind {
             return finish(prefix, {vars[0], false})
@@ -543,11 +555,17 @@ expr :: proc(q: ^L, e: ^Expr) -> Ev {
         name := helper(q, "ofint", e.type.int_kind)
         return finish(prefix, {fmt.aprintf("(%s %s)", name, to_int(q, src, vars[0])), false})
     case Call:
-        parts := make([]Ev, len(n.args))
+        parts, parts_err := make([]Ev, len(n.args))
+        if parts_err != nil {
+            return {}
+        }
         for a, i in n.args {
             parts[i] = expr(q, a)
         }
-        vars, prefix := seq(q, parts)
+        vars, prefix, seq_ok := seq(q, parts)
+        if !seq_ok {
+            return {}
+        }
         call := q.lproc[n.callee]
         // `_root_`: a type, local or parameter named like the namespace must not capture the path
         text := fmt.aprintf("_root_.%s.%s", q.ns, call)
@@ -556,11 +574,17 @@ expr :: proc(q: ^L, e: ^Expr) -> Ev {
         }
         return finish(prefix, {text, q.proc_faulty[n.callee]})
     case Builtin_Call:
-        parts := make([]Ev, len(n.args))
+        parts, parts_err := make([]Ev, len(n.args))
+        if parts_err != nil {
+            return {}
+        }
         for a, i in n.args {
             parts[i] = expr(q, a)
         }
-        vars, prefix := seq(q, parts)
+        vars, prefix, seq_ok := seq(q, parts)
+        if !seq_ok {
+            return {}
+        }
         switch n.builtin {
         case .Min:
             q.used["raven_min"] = true
@@ -574,11 +598,17 @@ expr :: proc(q: ^L, e: ^Expr) -> Ev {
             return finish(prefix, {fmt.aprintf("(raven_min (raven_max %s %s) %s)", vars[0], vars[1], vars[2]), false})
         }
     case Struct_Lit:
-        parts := make([]Ev, len(n.fields))
+        parts, parts_err := make([]Ev, len(n.fields))
+        if parts_err != nil {
+            return {}
+        }
         for fi, i in n.fields {
             parts[i] = expr(q, fi.value)
         }
-        vars, prefix := seq(q, parts)
+        vars, prefix, seq_ok := seq(q, parts)
+        if !seq_ok {
+            return {}
+        }
         sb: strings.Builder
         strings.write_string(&sb, "({ ")
         for fi, i in n.fields {
@@ -599,7 +629,10 @@ expr :: proc(q: ^L, e: ^Expr) -> Ev {
 @(private = "file")
 unary :: proc(q: ^L, e: ^Expr, n: Unary) -> Ev {
     x := expr(q, n.operand)
-    vars, prefix := seq(q, {x})
+    vars, prefix, seq_ok := seq(q, {x})
+    if !seq_ok {
+        return {}
+    }
     v := vars[0]
     switch n.op {
     case .Not:
@@ -624,17 +657,26 @@ binary :: proc(q: ^L, e: ^Expr, n: Binary) -> Ev {
     // short circuit: the right operand is only evaluated when the left one does not decide
     if n.op == .And || n.op == .Or {
         if !r.f {
-            vars, prefix := seq(q, {l})
+            vars, prefix, seq_ok := seq(q, {l})
+            if !seq_ok {
+                return {}
+            }
             op := "&&" if n.op == .And else "||"
             return finish(prefix, {fmt.aprintf("(%s %s %s)", vars[0], op, r.c), false})
         }
-        vars, prefix := seq(q, {l})
+        vars, prefix, seq_ok := seq(q, {l})
+        if !seq_ok {
+            return {}
+        }
         if n.op == .And {
             return finish(prefix, {fmt.aprintf("(if %s then %s else pure false)", vars[0], r.c), true})
         }
         return finish(prefix, {fmt.aprintf("(if %s then pure true else %s)", vars[0], r.c), true})
     }
-    vars, prefix := seq(q, {l, r})
+    vars, prefix, seq_ok := seq(q, {l, r})
+    if !seq_ok {
+        return {}
+    }
     a, b := vars[0], vars[1]
     // operands of ordering comparisons go through their numeric value (enums)
     ord :: proc(q: ^L, x: ^Expr, v: string) -> string {
@@ -855,11 +897,17 @@ stmt :: proc(q: ^L, s: ^Stmt) {
         }
     case Update_Call:
         callee := find_proc(q.m, n.callee)
-        parts := make([]Ev, len(n.args))
+        parts, parts_err := make([]Ev, len(n.args))
+        if parts_err != nil {
+            return
+        }
         for a, i in n.args {
             parts[i] = expr(q, a)
         }
-        vars, prefix := seq(q, parts)
+        vars, prefix, seq_ok := seq(q, parts)
+        if !seq_ok {
+            return
+        }
         text := fmt.aprintf("_root_.%s.%s %s", q.ns, q.lproc[n.callee], q.svar)
         if len(vars) > 0 {
             text = fmt.aprintf("%s %s", text, strings.join(vars, " "))
@@ -1089,6 +1137,9 @@ order_procs :: proc(m: ^Module) -> []^Proc_Decl {
             return
         }
         seen^[p.name] = true
+        if p.name not_in seen^ {
+            return
+        }
         for cs in p.callees {
             if c := find_proc(m, cs.callee); c != nil {
                 visit(m, c, seen, out)
@@ -1106,8 +1157,35 @@ order_procs :: proc(m: ^Module) -> []^Proc_Decl {
 
 // Extract the module as Lean. On failure the diagnostics say why and the text is empty.
 // `faulty_out`, when given, receives for each procedure whether its Lean result is an `Option`.
+// A refused allocation publishes nothing: no text and no entry in `faulty_out`.
 extract_lean :: proc(m: ^Module, opts: Lean_Options, allocator := context.allocator, faulty_out: ^map[string]bool = nil) -> (text: string, diags: []Diagnostic, ok: bool) {
-    context.allocator = allocator
+    x: Extraction_Gate
+    out, temp := extraction_begin(&x, allocator)
+    context.allocator, context.temp_allocator = out, temp
+    faulty: map[string]bool
+    text, diags, ok = lean_extraction(m, opts, out, &faulty if faulty_out != nil else nil)
+    if ok && !x.refused && faulty_out != nil {
+        // the caller's map holds its own allocator, not the gate
+        published, err := make(map[string]bool, len(faulty), allocator)
+        for name, value in faulty {
+            published[name] = value
+        }
+        if err != nil || len(published) != len(faulty) {
+            delete(published)
+            x.refused = true
+        } else {
+            faulty_out^ = published
+        }
+    }
+    if x.refused {
+        delete(text, allocator)
+        return "", refused_diags[:], false
+    }
+    return
+}
+
+@(private = "file")
+lean_extraction :: proc(m: ^Module, opts: Lean_Options, allocator: mem.Allocator, faulty_out: ^map[string]bool) -> (text: string, diags: []Diagnostic, ok: bool) {
     if !module_ok(m) {
         return "", m.diags[:], false
     }
@@ -1116,7 +1194,7 @@ extract_lean :: proc(m: ^Module, opts: Lean_Options, allocator := context.alloca
     }
     if module_is_advanced(m) {
         // arrays, slices, loops, recursion, borrows: see emit_lean_adv.odin (the core path below is unchanged)
-        text, diags, ok = extract_lean_advanced(m, opts, allocator)
+        text, diags, ok = lean_advanced_extraction(m, opts) // under extract_lean's gates
         if ok && faulty_out != nil {
             faulty_out^ = make(map[string]bool)
             for &p in m.procs {
@@ -1125,7 +1203,10 @@ extract_lean :: proc(m: ^Module, opts: Lean_Options, allocator := context.alloca
         }
         return
     }
-    q := new(L)
+    q, q_err := new(L)
+    if q_err != nil {
+        return "", refused_diags[:], false
+    }
     q.m = m
     q.ns = opts.module_name if opts.module_name != "" else lean_module_name(m.package_name)
     q.used = make(map[string]bool)
@@ -1375,7 +1456,7 @@ lean_state_name :: proc(used: ^map[string]bool, raw: string) -> string {
             base = strings.concatenate({strings.trim_suffix(name, "»"), "_state»"})
         }
         name = base
-        for n := 2; (name in used^); n += 1 { name = suffixed(base, n) }
+        for n := 2; name != "" && (name in used^); n += 1 { name = suffixed(base, n) }
     }
     used^[name] = true
     return name
@@ -1384,7 +1465,7 @@ lean_state_name :: proc(used: ^map[string]bool, raw: string) -> string {
 lean_local_name :: proc(used: ^map[string]bool, raw: string, id: int) -> string {
     base := lval(raw)
     name := base
-    for n := id; (name in used^); n += 1 { name = suffixed(base, n) }
+    for n := id; name != "" && (name in used^); n += 1 { name = suffixed(base, n) }
     used^[name] = true
     return name
 }

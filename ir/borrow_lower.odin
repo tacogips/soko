@@ -390,7 +390,12 @@ lower_update_args :: proc(c: ^Ctx, ce: ^ast.Call_Expr, entry: ^Entry) -> (prep: 
         diag_node(c, .E_ARITY, ce, "'%s' takes %d value argument(s), found %d", pd.name, pd.param_count, len(rest))
         return {}, false
     }
-    prep.bargs = make([]Borrow_Call_Arg, len(rest))
+    bargs, bargs_err := make([]Borrow_Call_Arg, len(rest))
+    if bargs_err != nil {
+        c.m.rejected = true
+        return {}, false
+    }
+    prep.bargs = bargs
     ok = true
     for a, i in rest {
         if _, named := a.derived_expr.(^ast.Field_Value); named {
