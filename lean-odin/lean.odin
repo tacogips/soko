@@ -8,12 +8,12 @@ foreign import verified "system:raven"
 foreign verified {
     @(link_name = "raven_initialize_raven") raven_initialize :: proc "c" () -> i32 ---
     @(link_name = "raven_is_initialized_raven") raven_is_initialized :: proc "c" () -> i32 ---
-    @(link_name = "raven_abs_diff_u8") c_raven_abs_diff_u8 :: proc "c" (a0: u8, a1: u8) -> u8 ---
-    @(link_name = "raven_align_up_usize") c_raven_align_up_usize :: proc "c" (a0: uint, a1: uint) -> uint ---
-    @(link_name = "raven_checked_sub_u64") c_raven_checked_sub_u64 :: proc "c" (a0: u64, a1: u64) -> u64 ---
-    @(link_name = "raven_clamp") c_raven_clamp :: proc "c" (a0: u32, a1: u32) -> u32 ---
-    @(link_name = "raven_in_closed_range_i16") c_raven_in_closed_range_i16 :: proc "c" (a0: u16, a1: u16, a2: u16) -> u8 ---
-    @(link_name = "raven_saturating_add_i32") c_raven_saturating_add_i32 :: proc "c" (a0: u32, a1: u32) -> u32 ---
+    @(private, link_name = "raven_abs_diff_u8") c_raven_abs_diff_u8 :: proc "c" (a0: u8, a1: u8) -> u8 ---
+    @(private, link_name = "raven_align_up_usize") c_raven_align_up_usize :: proc "c" (a0: uint, a1: uint) -> uint ---
+    @(private, link_name = "raven_checked_sub_u64") c_raven_checked_sub_u64 :: proc "c" (a0: u64, a1: u64) -> u64 ---
+    @(private, link_name = "raven_clamp") c_raven_clamp :: proc "c" (a0: u32, a1: u32) -> u32 ---
+    @(private, link_name = "raven_in_closed_range_i16") c_raven_in_closed_range_i16 :: proc "c" (a0: u16, a1: u16, a2: u16) -> u8 ---
+    @(private, link_name = "raven_saturating_add_i32") c_raven_saturating_add_i32 :: proc "c" (a0: u32, a1: u32) -> u32 ---
 }
 
 @(private)

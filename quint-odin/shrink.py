@@ -1,1 +1,0 @@
-../vendor/raven/quint-odin/shrink.py

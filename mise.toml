@@ -91,22 +91,27 @@ description = "Check the verified core or a standalone Lean proof"
 usage = 'arg "[file]" help="Lean proof file" default="proofs/Verified.lean"'
 run = 'bin/raven-lean prove "$usage_file"'
 
-# Native CLI (cli/): one binary plus raven-ir / raven-lean / raven-quint aliases in ignored bin/.
+[tasks."raven:checkout"]
+description = "Initialize the pinned Raven Git submodule and link the paths its tools expect"
+run = "python -B scripts/raven-setup.py"
+
 [tasks."builds:prepare"]
+depends = ["raven:checkout"]
 description = "Link Raven and Apalache scratch directories to per-checkout storage"
-run = "python cli/build_paths.py"
+run = "python -IB vendor/raven/cli/build_paths.py --project ."
 
 [tasks."builds:migrate"]
+depends = ["raven:checkout"]
 description = "Move existing local scratch directories to per-checkout storage while idle"
-run = "python cli/build_paths.py --migrate"
+run = "python -IB vendor/raven/cli/build_paths.py --project . --migrate"
 
 [tasks."build:cli"]
 depends = ["builds:prepare"]
-description = "Build bin/raven and its alias links from cli/ (clean-checkout bootstrap)"
-sources = ["vendor/raven/cli/*.odin", "vendor/raven/ir/args/*.odin", "vendor/raven/cli/run_dir.py", "vendor/raven/cli/raven-builds.md", "cli/build_paths.py"]
+description = "Build bin/raven and its alias links from the pinned submodule"
+sources = ["vendor/raven/cli/*.odin", "vendor/raven/ir/args/*.odin", "vendor/raven/cli/run_dir.py", "vendor/raven/cli/raven-builds.md", "vendor/raven/cli/build_paths.py"]
 outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = [
-  "odin build cli -out:.raven/raven-boot",
+  "odin build vendor/raven/cli -out:.raven/raven-boot",
   ".raven/raven-boot install bin",
 ]
 
@@ -209,7 +214,7 @@ run = [
 
 [tasks."build:tls"]
 run = [
-  "python -B cli/build_paths.py --project vendor/odin-http-client",
+  "python -IB vendor/raven/cli/build_paths.py --project vendor/odin-http-client",
   "python -B vendor/odin-http-client/scripts/prepare_tls.py",
 ]
 
