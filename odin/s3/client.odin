@@ -46,6 +46,7 @@ Client :: struct {
 	request_to:  time.Duration,
 	idle_to:     time.Duration,
 	hooks:       Hooks,
+	trust:       ^Trust, // lifetime: owned by this Client until client_destroy
 }
 
 // default_config enables every capability explicitly and the default retry
@@ -89,8 +90,6 @@ map_sigv4_error :: proc "contextless" (e: sigv4.Error) -> Error {
 // rejects supplied credentials rather than silently dropping them.
 client_init :: proc(c: ^Client, cfg: Config, hooks: Hooks = {}, allocator := context.allocator) -> Error {
 	c^ = {}
-	// Unsupported or malformed configuration fails before anything is copied.
-	if len(cfg.ca_cert_pem) > 0 || len(cfg.ca_cert_path) > 0 { return .Unsupported }
 	if cfg.connect_timeout < 0 || cfg.request_timeout < 0 || cfg.idle_timeout < 0 { return .Invalid_Input }
 	if cfg.max_pages < 0 || cfg.max_entries < 0 { return .Invalid_Input }
 	parts, perr := parse_endpoint(cfg.endpoint)
@@ -149,6 +148,10 @@ client_init :: proc(c: ^Client, cfg: Config, hooks: Hooks = {}, allocator := con
 	c.walk_limits = default_walk_limits(cfg)
 	c.walk_limits.per_response = c.max_resp
 	c.hooks = hooks
+	if c.trust, e = trust_create(cfg.ca_cert_pem, cfg.ca_cert_path, allocator); e != .None {
+		client_destroy(c)
+		return e
+	}
 	return .None
 }
 
@@ -167,6 +170,7 @@ client_destroy :: proc(c: ^Client) {
 		delete(t, a)
 	}
 	free_str(c.scratch_dir, a)
+	trust_destroy(c.trust)
 	c^ = {}
 }
 
@@ -190,6 +194,9 @@ do_sleep :: proc(c: ^Client, ms: u64) {
 @(private = "file")
 do_transport :: proc(c: ^Client, req: http.Request) -> (http.Response, http.Failure) {
 	if c.hooks.transport != nil { return c.hooks.transport(c.hooks.user, req, c.allocator) }
+	if c.trust != nil {
+		return http.perform_with(req, {user = c.trust, dial = trust_dial}, c.allocator)
+	}
 	return http.perform(req, c.allocator)
 }
 
@@ -208,6 +215,7 @@ Gate :: struct {
 	expect_len:   Maybe(u64), // exact decoded length when known
 	file:         bool,
 	region:       http.File_Region,
+	part:         ^Part_Sink, // lifetime: borrowed from the worker for one attempt
 	// Outputs.
 	reason:       Error,
 }
@@ -233,6 +241,7 @@ gate_decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 		return http.Decision{action = .Memory, limit = g.max_memory}
 	}
 	h := as_pairs(head.fields)
+	if g.part != nil { return part_decide(g, status, h) }
 	if g.want_range {
 		raw, one := header_first(h, "content-range")
 		if status != 206 || header_count(h, "content-range") != 1 || !one {
@@ -321,17 +330,18 @@ Request_Spec :: struct {
 	// Called before every attempt (sink preparation). May be nil.
 	on_attempt: proc(user: rawptr, attempt: int) -> Error,
 	sink:       rawptr,
+	max_response: u64, // zero: client cap
 }
 
 EMPTY_SHA256_HEX :: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-@(private = "file")
+@(private)
 authorize :: proc(c: ^Client, op: Operation, fail: ^Failure) -> Error {
 	if capability_for(op) not_in c.caps { return set_fail(c, fail, op, .Policy_Denied, 0, "", "", 0) }
 	return .None
 }
 
-@(private = "file")
+@(private)
 set_fail :: proc(
 	c: ^Client,
 	fail: ^Failure,
@@ -427,6 +437,10 @@ classify_http :: proc(e: http.Error, gate: ^Gate) -> (Error, Attempt_Failure) {
 		return .File_Io, .Local
 	case .Allocation:
 		return .Allocation, .Local
+	case .Cancelled:
+		if gate != nil && gate.part != nil {
+			return gate.reason if gate.reason != .None else .Invalid_Response, .Local
+		}
 	case .Head_Rejected:
 		r := Error.Invalid_Response
 		if gate != nil && gate.reason != .None { r = gate.reason }
@@ -612,6 +626,8 @@ Attempt_Info :: struct {
 	code:         [128]u8, // validated S3 code or the status fallback
 	code_n:       int,
 	service_code: bool, // code was parsed from a service error document
+	rid:          [128]u8,
+	rid_n:        int,
 }
 
 // run_once performs exactly one signed attempt with replay disabled. On a 2xx
@@ -623,11 +639,16 @@ Attempt_Info :: struct {
 // touched, so a client that lost write access mid-upload sends nothing more.
 @(private = "package")
 run_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (resp: http.Response, err: Error) {
-	info^ = {}
 	if c.auth != .Signed || len(c.access_key) == 0 || len(c.secret) == 0 {
-		info.kind = .Local
+		info^ = {kind = .Local}
 		return {}, .Invalid_Credentials
 	}
+	return attempt_once(c, s, info)
+}
+
+@(private)
+attempt_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (http.Response, Error) {
+	info^ = {}
 	if capability_for(s.op) not_in c.caps {
 		info.kind = .Local
 		return {}, .Policy_Denied
@@ -644,7 +665,7 @@ run_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (resp: ht
 	}
 	lim := http.default_limits()
 	lim.max_upload = c.max_upload
-	lim.max_response = c.max_resp
+	lim.max_response = s.max_response if s.max_response > 0 else c.max_resp
 	lim.max_error = ERROR_BODY_CAP
 	if c.connect_to > 0 { lim.connect = c.connect_to }
 	if c.request_to > 0 { lim.request = c.request_to }
@@ -680,6 +701,7 @@ run_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (resp: ht
 	info.kind = .Status
 	info.service_code = d.code_owned
 	if len(d.code) <= len(info.code) { info.code_n = copy(info.code[:], transmute([]u8)d.code) }
+	if len(d.rid) <= len(info.rid) { info.rid_n = copy(info.rid[:], transmute([]u8)d.rid) }
 	http.response_destroy(&r)
 	return {}, e
 }
@@ -717,7 +739,7 @@ head_bucket :: proc(c: ^Client, bucket: string, fail: ^Failure = nil) -> Error {
 
 // Condition is an If-Match / If-None-Match header value in wire form, e.g.
 // `"abc"`, or the wildcard `*`. It is validated before any I/O or signing.
-@(private = "file")
+@(private)
 condition_ok :: proc "contextless" (s: string) -> bool {
 	if s == "*" { return true }
 	_, valid := parse_etag(s)
@@ -1030,6 +1052,8 @@ Sink :: struct {
 	st:   Stage,
 	gate: ^Gate,
 	have: bool,
+	check: ^Parallel_Options, // lifetime: borrowed from download_single for all attempts
+	cancelled: bool,
 }
 
 // prepare_sink makes a fresh stage for every attempt. A failed earlier stage
@@ -1037,6 +1061,10 @@ Sink :: struct {
 @(private = "file")
 prepare_sink :: proc(user: rawptr, attempt: int) -> Error {
 	k := (^Sink)(user)
+	if download_cancelled(k.check) {
+		k.cancelled = true
+		return .Invalid_Input
+	}
 	if attempt > 0 {
 		if k.have {
 			e := stage_discard(&k.st)
@@ -1088,15 +1116,32 @@ download_file :: proc(
 	if opts.max_bytes > 0 && length > opts.max_bytes { return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0) }
 	if length > u64(max(i64)) { return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0) }
 
+	e := download_single(c, bucket, key, dest, &meta, first, length, want_range, nil, fail)
+	if e != .None { return {}, e }
+	committed = true
+	return Download_Result{meta = meta, downloaded = length}, .None
+}
+
+@(private)
+download_single :: proc(
+	c: ^Client,
+	bucket, key, dest: string,
+	meta: ^Object_Meta,
+	first, length: u64,
+	want_range: bool,
+	check: ^Parallel_Options,
+	fail: ^Failure,
+) -> Error {
 	t, te := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
-	if te != .None { return {}, set_fail(c, fail, .Get_Object, te, 0, "", "", 0) }
+	if te != .None { return set_fail(c, fail, .Get_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
 
 	// 3. Stage, then GET with If-Match and the resolved closed range.
 	st, se := stage_create(dest, c.allocator)
-	if se != .None { return {}, set_fail(c, fail, .Get_Object, se, 0, "", "", 0) }
+	if se != .None { return set_fail(c, fail, .Get_Object, se, 0, "", "", 0) }
 	g := Gate{op = .Get_Object, max_memory = c.max_resp, file = true}
-	sink := Sink{c = c, dest = dest, st = st, gate = &g, have = true}
+	// lifetime: this call owns the stage and gate through the synchronous GET.
+	sink := Sink{c = c, dest = dest, st = st, gate = &g, have = true, check = check}
 	promoted := false
 	defer if !promoted {
 		if sink.have {
@@ -1105,13 +1150,13 @@ download_file :: proc(
 	}
 
 	etag_hdr, eerr := strings.concatenate({"\"", meta.etag, "\""}, c.allocator)
-	if eerr != nil { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
+	if eerr != nil { return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 	defer delete(etag_hdr, c.allocator)
 	extra, xerr := make([dynamic]sigv4.Header, 0, 3, c.allocator)
-	if xerr != nil { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
+	if xerr != nil { return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 	defer delete(extra)
 	if _, ae := append(&extra, sigv4.Header{"if-match", etag_hdr}); ae != nil {
-		return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
+		return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
 	}
 	rbuf: sigv4.Buf
 	sigv4.buf_init(&rbuf, c.allocator)
@@ -1119,9 +1164,9 @@ download_file :: proc(
 	if want_range {
 		last := first + length - 1
 		format_range_header(&rbuf, Range_Spec{kind = .Closed, first = first, last = last})
-		if rbuf.err != .None { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
+		if rbuf.err != .None { return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 		if _, ae := append(&extra, sigv4.Header{"range", string(rbuf.data[:])}); ae != nil {
-			return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
+			return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
 		}
 		g.want_range = true
 		g.spec = Range_Spec{kind = .Closed, first = first, last = last}
@@ -1136,16 +1181,23 @@ download_file :: proc(
 	}
 	info: Run_Info
 	r, e := run(c, &s, fail, &info)
-	if e != .None { return {}, e }
+	if e != .None {
+		if sink.cancelled && fail != nil { fail.cancelled = true }
+		return e
+	}
 	defer http.response_destroy(&r)
-	if r.count != length { return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
+	if r.count != length { return set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
 
+	if check != nil {
+		if verify_error := verify_download_stage(&sink.st, length, check, c, fail, r.head.status, info.attempts, info.retries); verify_error != .None {
+			return verify_error
+		}
+	}
 	// 4. Promote only after complete, validated, flushed close.
-	if pe := stage_promote(&sink.st); pe != .None { return {}, set_fail(c, fail, .Get_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
+	if pe := stage_promote(&sink.st); pe != .None { return set_fail(c, fail, .Get_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
 	sink.have = false
 	promoted = true
-	committed = true
-	return Download_Result{meta = meta, downloaded = r.count}, .None
+	return .None
 }
 
 // ---------------------------------------------------------------- list

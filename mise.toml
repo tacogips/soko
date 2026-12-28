@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:multipart", "test:storage-proofs"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:multipart", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -145,6 +145,11 @@ run = [
   "python tests/tls/check.py",
   "otool -L .raven/tls-client",
 ]
+
+[tasks."verify:soko-s3"]
+description = "Verify S3 transfers and supplemental CA trust on loopback"
+depends = ["build:port-raven", "build:tls"]
+run = "python -B scripts/check-soko-s3.py"
 
 [tasks."test:http"]
 depends = ["build:port-raven", "build:tls"]

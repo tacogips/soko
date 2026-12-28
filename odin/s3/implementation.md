@@ -48,7 +48,7 @@ Likeliest first-build problems: `-vet-packages` flags on the new package, the `#
 | 3 | OOM stage leaks, unchecked allocations, slice `delete` size mismatch | `Stage` holds `path_c` and `dest_c` C-strings allocated before the stage file exists; `stage_discard` and `stage_promote` allocate nothing and `fsync` retries `EINTR`. `snapshot_file` checks `concatenate` and `unlink` (a named scratch file that cannot be unlinked is closed and reported). Every `make`/`append`/`concatenate` in `client.odin` and `page.odin` is checked. `list_all` frees its dynamic buffers with their real capacity and returns exact-size slices (empty results are nil). |
 | 4 | `{}` capabilities promoted to all; mapped IPv6 accepted; late validation | `Config.capabilities` is `Maybe(Capabilities)`: nil selects all (Rust builder default), an explicit empty set is deny-all. `default_config` sets all explicitly. `parse_ipv6` rejects every dotted tail like `odin/http/uri.odin`. `download_file` validates range, destination (`valid_dest`) and condition before the HEAD. `get_object_bytes` resolves range against `pin_total` locally (`Invalid_Range`, nothing sent). |
 | 5 | Cleanup failure lost the cause; retries and attempts not recorded; request id dropped | `run` takes a `Run_Info` and records attempts, retries and the last clock reading on every path. A retry-time cleanup failure reports the previous retryable cause (error, status, code, request id) and sets `Failure.cleanup_failed`. Post-run failures use `info.attempts/retries`. `list_page` keeps a validated request id from the header, else from the XML. `current_year` no longer consumes a second clock tick. |
-| 6 | Timeouts, extra CA, negative limits, token wiping | `Config.connect_timeout/request_timeout/idle_timeout` (zero = HTTP defaults, negative = `Invalid_Input`), `ca_cert_pem/ca_cert_path` (non-empty = `Unsupported`, never ignored), negative `max_pages/max_entries` rejected in `client_init` and `walk_init`, session token zeroed before free. |
+| 6 | Timeouts, extra CA, negative limits, token wiping | `Config.connect_timeout/request_timeout/idle_timeout` (zero = HTTP defaults, negative = `Invalid_Input`), `ca_cert_pem/ca_cert_path` (optional supplemental trust, validated during `client_init`), negative `max_pages/max_entries` rejected in `client_init` and `walk_init`, session token zeroed before free. |
 | 7 | Missing tests | See `tests.md`. Added: capability defaults, config validation, timeout plumbing, conditional PUT, injection before I/O in both modes, anonymous unsigned requests, 403/304 codes, failure bookkeeping, request id on 200 `<Error>`, local range/destination validation, stage lifecycle with failed rename and failed unlink, empty upload/download, retry cleanup keeping the cause, and allocation-fault sweeps for `stage_create`, `client_init` and `list_all`. |
 | 8 | Hygiene | Stack buffer for the virtual-host name check, leading-zero ports rejected (also in the smoke parser), `validate_received` guards `last == max(u64)`, layout `#assert`s for `Header_Pair` vs `http.Field`. `error_details` now uses `s3xml.parse_error` (the sibling added it). |
 
@@ -75,7 +75,11 @@ Still open from the review, deliberately: Quint ITF trace replay and guarded `st
 
 `head_bucket`, `head_object` (optional If-None-Match, 304 gives `Not_Modified`), `put_object_bytes`, `put_object_file`, `get_object_bytes` (optional range, If-Match, If-None-Match, pinned total, byte cap), `download_file` (HEAD, resolve range, stage, GET with If-Match and a closed range, validated flush/close/rename), `delete_object`, `list_page` (one decoded page, unchanged) and `list_all` (bounded walk). Every operation takes an optional `^Failure` carrying status, validated S3 code, first `x-amz-request-id`, attempt count and `cleanup_failed`.
 
-Multipart scheduling, parallel chunks, resume, caching, copy, batch delete and presign are not implemented (deferred to a later package, as requested).
+Opt-in `download_file_parallel` and per-client supplemental CA trust pass
+`verify:soko-s3`. See [the slice design](../../docs/migration/port-soko-s3.md)
+for their invariants and remaining integration gaps. Multipart scheduling has
+a separate implementation record in [multipart/implementation.md](multipart/implementation.md).
+Resume, caching, copy, batch delete and presign remain open.
 
 ## Decisions worth reviewing
 

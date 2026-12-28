@@ -6,6 +6,22 @@ eight deterministic Quint witnesses and 100 generated traces. These compare the
 Odin request state machine with Quint. Live S3 and the TLS transport are outside
 the replay driver. See [review.md](review.md) for the independent audit.
 
+## Supplemental trust and parallel downloads
+
+`mise run --jobs 2 verify:soko-s3` passed 114 native tests and four loopback
+TLS cases. The seven focused tests also passed under AddressSanitizer and
+ThreadSanitizer. Tests detected each of the five independent mutations in the
+[slice design](../../docs/migration/port-soko-s3.md).
+
+- `test_ca_bundle_validation` covers valid PEM and file input, malformed or empty bundles, mixed block labels, ambiguous config and file bounds.
+- `test_ca_bundle_allocation_faults` checks ownership at each allocation during a two-certificate load.
+- `test_ca_bundle_dial_fallback` covers fallback eligibility, trust stores and the shared deadline.
+- `tests/s3_tls` checks that only the peer with the configured CA and matching host receives an HTTP request.
+- `test_download_part_partition` checks exact bounds and counts every byte independently of the partition.
+- `test_parallel_download_transfer` covers out-of-order writes, the worker cap, the wire precondition, signed and anonymous requests, digest verification, small objects and a conditional 304.
+- `test_parallel_download_retry_and_rollback` covers per-part retries, rollback of a full-length but incomplete stage, changed tags, ignored or invalid ranges, missing objects, digest mismatch and cancellation during streaming or backoff.
+- `test_parallel_download_validation` checks invalid options and immediate cancellation before the HEAD, and the byte limit before the GET.
+
 ## Round 3 tests
 
 `replay/replay_test.odin` (`odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3/replay-tests`), offline and in memory:
@@ -33,7 +49,7 @@ the replay driver. See [review.md](review.md) for the independent audit.
 
 `client_test.odin`
 - `test_capability_defaults`: nil selects all, explicit empty set is deny-all for all seven public operations with nothing sent.
-- `test_config_validation`, `test_timeouts_reach_http`: CA fields give `Unsupported`, negative timeouts and limits give `Invalid_Input`, mapped IPv6 endpoint fails at init, configured and default durations reach `http.Limits`.
+- `test_config_validation`, `test_timeouts_reach_http`: A cut CA bundle gives `Invalid_Input` and a missing bundle file gives `File_Io`. Negative timeouts and limits give `Invalid_Input`, mapped IPv6 endpoint fails at init, configured and default durations reach `http.Limits`.
 - `test_put_conditions_and_content_type`: OWS trimmed, blank defaults to octet-stream, `If-None-Match: *` and `If-Match` sent and signed.
 - `test_put_validation_precedes_io`: CR/LF/NUL/control/DEL content types and bad conditions give `Invalid_Header` in Signed and Anonymous modes; `put_object_file` on a missing source returns the header error, proving validation precedes file I/O; nothing is sent.
 - `test_anonymous_sends_unsigned`: no authorization, date or token headers.

@@ -173,10 +173,10 @@ Config :: struct {
 	connect_timeout:    time.Duration,
 	request_timeout:    time.Duration,
 	idle_timeout:       time.Duration,
-	// Extra trust anchors are not supported by ../http. A non-empty value is
-	// rejected with Unsupported instead of being ignored.
-	ca_cert_pem:        string,
-	ca_cert_path:       string,
+	// Optional extra trust anchors, in addition to the system roots.
+	// Set only one field. A present but empty bundle is invalid.
+	ca_cert_pem:        Maybe(string),
+	ca_cert_path:       Maybe(string),
 }
 
 ALL_CAPABILITIES :: Capabilities{.Read, .Write, .Delete, .List}
@@ -219,6 +219,9 @@ Failure :: struct {
 	// Set when removing an owned stage failed. The original cause stays in err.
 	cleanup_failed: bool,
 	allocator:  mem.Allocator,
+	cancelled: bool,
+	digest_mismatch: bool,
+	part_number: u64, // one-based, zero when no part failed
 }
 
 failure_destroy :: proc(f: ^Failure) {

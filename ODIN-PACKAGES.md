@@ -7,6 +7,8 @@ encoded request target to sigv4 and http. Test that invariant across
 escaped keys, duplicate query parameters and paginated responses.
 
 The client owns operation selection, retry decisions and multipart state.
+The S3 package validates supplemental CA bundles, schedules download ranges
+and publishes staged files. Its loopback TLS fixture imports the S3 API.
 HTTP owns connection lifetime and transport errors. Keep XML decoding
 in s3xml. Do not let borrowed response data survive reuse of its input
 buffer. Avoid introducing a server or TLS requirement for local use.
