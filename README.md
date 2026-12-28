@@ -34,12 +34,14 @@ changes. The generated package is linked into the application.
 ## Local verification
 
 Install Xcode Command Line Tools and mise. Initialize the pinned Raven
-submodule for the proof tools. Run from the project root.
+and HTTP client submodules. Run from the project root.
 
 ```sh
-git submodule update --init vendor/raven
+git submodule update --init --recursive
 mise trust
 mise install
+mise run builds:prepare
+mise run verify:formal
 mise run test
 ```
 
@@ -52,15 +54,26 @@ See [the migration plan](ODIN-MIGRATION.md) for coverage and remaining work.
 
 ## Raven development tools
 
-The first model check downloads Apalache and TLC through Quint. Use
-`mise run verify` for model checking, replay and native proof integration.
-`mise run test` also checks failure handling. The native Raven commands under ignored bin/ are on the
-mise PATH. Prefix commands with `mise exec --` outside an activated shell.
+The first model check needs the Quint checker dependencies. Use
+`mise run verify:formal` for Soko's proofs, models, generated files and replays.
+After preparation, run `mise exec -- raven verify --list` to see the inventory
+or `mise exec -- raven verify PATH` to check a selection.
+`mise run test` adds native tests, loopback fixtures and failure controls.
+See the [Raven migration](docs/migration/ravenuse-soko.md) for coverage.
+The native commands in ignored `bin/` are on the mise PATH.
 
 ## Build output
 
-For a fresh checkout, `mise run build:cli` and tasks that depend on it prepare
-two local links. `.raven` points to `~/.builds/raven/<directory>-<hash>/` and
+`mise run builds:prepare` builds the pinned CLI in ignored `bin/` first,
+then runs `raven builds prepare` and `raven init`. An installed Raven at the
+pinned revision can also run those two commands directly. `raven init`
+installs the local `quint-odin` import package.
+
+In older checkouts, remove the former setup script's symlinks `ir`,
+`quint-odin`, and `lean-odin/{Audit.lean,audit_axioms.py,bindings.py,runtime.c}`
+before preparation. Check each entry is a symlink into `vendor/raven` first.
+
+By default, `.raven` points to `~/.builds/raven/<directory>-<hash>/` and
 `_apalache-out` points to its `_apalache-out` subdirectory. The hash is
 the first 16 hex digits of SHA-256 of the canonical checkout path. Same-name
 clones and worktrees have distinct paths. Switching branches in place
@@ -181,4 +194,6 @@ Lean module. The local executable uses the project library and pinned Lean
 runtime. Rebuild after moving the checkout. The proof covers the Lean function.
 The host, compiler, FFI and memory management remain trusted.
 
-Use `raven quint` and `raven lean` as aliases, or `raven verify` to run both.
+Use `raven verify` for the full project inventory in `raven.json`.
+Renew checked-in Lean bindings with `raven lean bindings --all` and Quint
+adapters with `raven quint codegen --all`.

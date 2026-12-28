@@ -1,0 +1,67 @@
+# Soko Raven migration
+
+Soko uses the pinned Raven CLI for output placement, project setup, proof
+auditing, code generation, shrinking and formal verification. For a fresh
+checkout, `mise run builds:prepare` builds and installs the CLI in `bin/`,
+then runs `raven builds prepare` and `raven init`. The signing replay imports
+the Quint support package published by `raven init`.
+
+The native helper audit replaced Python calls in `mise.toml`, the package
+dependency checker and the two shrink test drivers. Three tracked files are deleted:
+
+- `scripts/raven-setup.py`: `raven init` and the submodule command replace it.
+  Its compatibility links go with it.
+- `tests/build_paths.py`: a copy of Raven's placement test that imports a
+  module Raven deleted. Raven tests the behaviour.
+- `tests/parity_native/spec/spec.odin`: identical to the spec embedded in the
+  CLI, which supplies it from the prepared Raven output directory.
+
+The live
+counter, KV lease, Lean ABI and IR examples still serve the verification
+inventory, mutation tests or extraction checks.
+
+## Task names
+
+`verify`, `prove`, `model`, `replay` and `verify:lean` keep their names as
+short entry points. They hold no list of checks of their own.
+
+| Task | Command | Parts |
+| --- | --- | --- |
+| `verify` | depends on `verify:formal` | The whole inventory. |
+| `prove` | `raven verify proofs/Verified.lean` | The starter proof and its bindings. |
+| `model` | `raven verify specs/counter.qnt` | The counter model, its TLC check, codegen, builds and replays. |
+| `replay` | `raven verify replay` | The counter model, the `replay` build and its traces. |
+| `verify:lean [FILE]` | `raven lean prove FILE` | One proof, which may be outside the project inventory. |
+
+`test` depends on `verify:formal` and names `build:cli` directly.
+
+## Coverage in `raven verify --list`
+
+| Previous command or check | Inventory and retained checks |
+| --- | --- |
+| `verify` and the starter invocation in `test` | `model specs/counter.qnt`, `check specs/counter.qnt` (TLC), `replay replay (specs/counter.qnt)`, `proof proofs/Verified.lean` and `bindings lean-odin/lean.odin`. The native Lean edge-value program still runs in `test`. |
+| `prove` and `verify:lean` | `proof proofs/Verified.lean` and the other six `proof` entries. Use `raven verify FILE` for discovery-based selection or `raven lean prove FILE` for an explicit proof. |
+| `model` | `check specs/counter.qnt` (TLC). |
+| `replay` | `build replay` and `replay replay (specs/counter.qnt)`. The 10 traces, 30 steps and seed 42 carry over. |
+| `test:quint` freshness and model checks | The two `codegen` entries and the TLC checks for `specs/counter.qnt` and `specs/kv_lease.qnt`. Clean and mutant runs with seed 7, negative codegen, shrinking and tampering remain in the test driver. |
+| `test:signing` formal commands | `proof` entries for `Encoding.lean` and `Sort.lean`, the `sigv4.qnt` model with `inv_all` and its three named runs, and `build` and `replay` entries for `odin/sigv4/replay`. The native signing tests and exported oracle stay. |
+| `test:storage-proofs` and `test:s3-replay` formal commands | ObjectFS and S3 `proof` and `model` entries, plus `build odin/s3/replay` and its generated and checked-in `replay` entries. The ObjectFS fixtures and generated replay still run in `test:storage-proofs`. The native S3 replay tests stay. |
+| `test:s3xml` proof and model check | `proof odin/s3xml/proofs/Verified.lean` and `model odin/s3xml/parser.qnt`. The native test still generates and consumes its own 100 traces. |
+| `test:multipart` proof and model check | `proof odin/s3/multipart/Upload.lean` and `model odin/s3/multipart/upload.qnt`. The native tests and both replay batches stay in `test:multipart`. |
+
+The pinned verifier discovers replay programs through their `quint-odin`
+import. ObjectFS and multipart use `core:encoding/json`, so their existing
+native replay commands remain necessary. The nested HTTP client keeps
+its own verification and TLS source preparation. IR extraction smoke
+checks continue in `test` because their outputs are generated on demand.
+Raven builds the IR worker with `-o:minimal`, which is Odin's default mode.
+The historical gate-controller and rate-limiter mutation traces have no
+runner in this checkout. The counter and KV regression traces are mapped
+to their typed runners and still participate in their mutation controls.
+
+## Gekko gaps
+
+This slice has no Gekko API gaps. Emaki and Bukko both carry copies of the
+old placement tests, setup and package-check helpers, and negative and
+stage-three drivers. The native commands used here cover their shared
+placement, setup, code generation and shrinking needs.

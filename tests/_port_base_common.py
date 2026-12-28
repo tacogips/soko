@@ -20,11 +20,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
 
-# Skips the exhaustive model checkers (TLC, Apalache) so the rest of a stage can run
-# in environments where they are unavailable. Unset (the default) runs everything.
-SKIP_MODEL_CHECK = os.environ.get("RAVEN_PY_SKIP_MODEL_CHECK") == "1"
-
-
 CMD_TIMEOUT = int(os.environ.get("RAVEN_PY_CMD_TIMEOUT", "900"))
 
 

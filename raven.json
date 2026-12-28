@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "models": {
+    "odin/sigv4/model/sigv4.qnt": {"invariant": "inv_all"},
+    "specs/counter.qnt": {"traces": 10, "steps": 30, "seed": 42, "verify": ["--backend", "tlc"]},
+    "specs/kv_lease.qnt": {"verify": ["--backend", "tlc"]}
+  },
+  "replays": {
+    "replay": {"models": ["specs/counter.qnt"]}
+  },
+  "traces": {
+    "tests/regression/counter_cap_mutant.itf.json": "examples/counter_declarative",
+    "tests/regression/kv_keep_expired_mutant.itf.json": "examples/kv_lease"
+  },
+  "skip": {
+    "odin/objectfs/replay/traces": "The ObjectFS runner uses core JSON. test:storage-proofs runs its fixtures and generated traces.",
+    "tests/itf": "The ITF decoder tests use custom validation and malformed fixtures. test:itf runs them.",
+    "tests/regression/gate_arming_overflow.itf.json": "Historical gate-controller mutation witness without a checked-in runner.",
+    "tests/regression/gate_no_fault_latch.itf.json": "Historical gate-controller mutation witness without a checked-in runner.",
+    "tests/regression/gate_open_above_threshold.itf.json": "Historical gate-controller mutation witness without a checked-in runner.",
+    "tests/regression/rate_limiter_lean_mutant.itf.json": "Historical rate-limiter mutation witness without a checked-in runner.",
+    "tests/regression/rate_limiter_odin_mutant.itf.json": "Historical rate-limiter mutation witness without a checked-in runner.",
+    "tests/regression/rate_limiter_quint_mutant.itf.json": "Historical rate-limiter mutation witness without a checked-in runner."
+  }
+}

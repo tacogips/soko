@@ -15,6 +15,7 @@ The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
 ```sh
+mise run builds:prepare
 mise run build:tls
 deps=.agents/skills/odin-package-design/scripts/deps.py
 mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http

@@ -27,8 +27,10 @@ performance optimizations. Review the invariant before implementation.
    on a loopback server validating signed requests. Check multipart,
    retry, cancellation and integrity separately before claiming full
    transfer parity. Never use live credentials in the test suite.
-4. Check Lean theorems and Quint models via Raven, native tests and
-   optimized builds. Run mise run test and inspect linked libraries.
+4. Check Lean theorems, Quint models and discovered replays with
+   `mise run verify:formal`. Run `mise run test` for native tests and
+   loopback checks, then inspect linked libraries. See the
+   [Raven migration coverage](docs/migration/ravenuse-soko.md).
    Pin the reviewed revision in Bukko, then exercise the same storage
    operations on both backends, including interrupted writes.
 

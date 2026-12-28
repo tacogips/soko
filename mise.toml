@@ -36,22 +36,17 @@ raw_args = true
 run = "python scripts/odin-build.py"
 
 [tasks.build]
-depends = ["build:cli"]
+depends = ["builds:prepare"]
 run = "bin/raven-lean build"
 
 [tasks.run]
-depends = ["build:cli"]
+depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
-[tasks.verify]
-depends = ["build:cli"]
-run = "bin/raven verify"
-
 [tasks.test]
-depends = ["verify:packages", "build:cli", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:multipart", "test:storage-proofs"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:multipart", "test:storage-proofs"]
 run = [
-  "bin/raven verify",
-  "python tests/build_paths.py",
+  "bin/raven lean run",
   "python tests/negative.py",
   "bin/raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt",
   "bin/raven-quint check .raven/gate.qnt",
@@ -64,69 +59,66 @@ run = [
 ]
 
 [tasks."test:itf"]
-depends = ["build:cli"]
+depends = ["builds:prepare"]
 description = "Stage 2: strict ITF decoder, unit tests and real Quint traces"
 run = "python tests/stage2_itf.py"
 
 [tasks."test:quint"]
-depends = ["build:cli"]
+depends = ["builds:prepare"]
 description = "Stage 3: codegen, typed drivers, mutants and shrinking"
 run = "python tests/stage3_quint_connect.py"
 
-[tasks.prove]
-depends = ["build:cli"]
-run = "bin/raven-lean prove"
-
-[tasks.replay]
-depends = ["build:cli"]
-run = "bin/raven-quint test"
-
-[tasks.model]
-depends = ["build:cli"]
-run = "bin/raven-quint verify specs/counter.qnt --backend tlc --invariant safe"
-
-[tasks."verify:lean"]
-depends = ["build:cli"]
-description = "Check the verified core or a standalone Lean proof"
-usage = 'arg "[file]" help="Lean proof file" default="proofs/Verified.lean"'
-run = 'bin/raven-lean prove "$usage_file"'
-
 [tasks."raven:checkout"]
-description = "Initialize the pinned Raven Git submodule and link the paths its tools expect"
-run = "python -B scripts/raven-setup.py"
+description = "Initialize the pinned Raven and HTTP client submodules"
+run = "git submodule update --init --recursive -- vendor/raven vendor/odin-http-client"
 
 [tasks."builds:prepare"]
-depends = ["raven:checkout"]
-description = "Link Raven and Apalache scratch directories to per-checkout storage"
-run = "python -IB vendor/raven/cli/build_paths.py --project ."
+depends = ["build:cli"]
+description = "Prepare Raven build output and the Quint support package"
+run = ["bin/raven builds prepare", "bin/raven init"]
 
 [tasks."builds:migrate"]
-depends = ["raven:checkout"]
+depends = ["build:cli"]
 description = "Move existing local scratch directories to per-checkout storage while idle"
-run = "python -IB vendor/raven/cli/build_paths.py --project . --migrate"
+run = "bin/raven builds migrate"
 
 [tasks."build:cli"]
-depends = ["builds:prepare"]
+depends = ["raven:checkout"]
 description = "Build bin/raven and its alias links from the pinned submodule"
-sources = ["vendor/raven/cli/*.odin", "vendor/raven/ir/args/*.odin", "vendor/raven/cli/run_dir.py", "vendor/raven/cli/raven-builds.md", "vendor/raven/cli/build_paths.py"]
-outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
-run = [
-  "odin build vendor/raven/cli -out:.raven/raven-boot",
-  ".raven/raven-boot install bin",
+sources = [
+  "mise.toml",
+  "vendor/raven/cli/*.odin",
+  "vendor/raven/cli/raven-builds.md",
+  "vendor/raven/formal/*.odin",
+  "vendor/raven/ir/args/*.odin",
+  "vendor/raven/ir/*.odin",
+  "vendor/raven/ir/cmd/*.odin",
+  "vendor/raven/ir/kernel/*.odin",
+  "vendor/raven/support/*.odin",
+  "vendor/raven/quint-odin/*.odin",
+  "vendor/raven/lean-odin/Audit.lean",
+  "vendor/raven/lean-odin/runtime.c",
+  "vendor/raven/tests/parity_native/spec/*.odin",
 ]
+outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
+run = '''
+set -eu
+mkdir -p bin
+boot=bin/raven-boot
+trap 'rm -f "$boot"' EXIT
+odin check vendor/raven/cli -vet
+odin build vendor/raven/cli -o:none -out:"$boot"
+"$boot" install bin
+'''
 
 [tasks."build:ir"]
 description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
-depends = ["build:cli"]
+depends = ["builds:prepare"]
 run = "bin/raven ir build-worker"
 
 [tasks."build:port-raven"]
 depends = ["builds:prepare"]
-description = "Build the pinned verifier for Soko packages"
-run = [
-  "mkdir -p .raven",
-  "odin build vendor/raven/cli -out:.raven/raven",
-]
+description = "Prepare the pinned Raven verifier for Soko packages"
 
 [tasks."oracle:signing"]
 description = "Compare historical Rust S3 authorization headers with an independent Python implementation"
@@ -143,16 +135,8 @@ run = [
 ]
 
 [tasks."test:signing"]
-depends = ["build:port-raven"]
-run = [
-  "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native",
-  ".raven/raven lean prove odin/sigv4/proofs/Encoding.lean",
-  ".raven/raven lean prove odin/sigv4/proofs/Sort.lean",
-  ".raven/raven quint check odin/sigv4/model/sigv4.qnt",
-  "quint test odin/sigv4/model/sigv4.qnt --backend rust",
-  "quint run odin/sigv4/model/sigv4.qnt --invariant=inv_all --max-samples=1000 --max-steps=60 --seed=12345 --backend rust",
-  "RAVEN_RUNNER=odin/sigv4/replay .raven/raven quint test odin/sigv4/model/sigv4.qnt inv_all 100 60 12345",
-]
+depends = ["builds:prepare"]
+run = "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native"
 
 [tasks."test:tls"]
 depends = ["build:port-raven", "build:tls"]
@@ -166,8 +150,8 @@ run = [
 depends = ["build:port-raven", "build:tls"]
 run = [
   "mkdir -p .raven/http",
-  ".raven/raven lean prove vendor/odin-http-client/odin/http/proofs/Verified.lean",
-  ".raven/raven quint check vendor/odin-http-client/odin/http/specs/http.qnt",
+  "bin/raven lean prove vendor/odin-http-client/odin/http/proofs/Verified.lean",
+  "bin/raven quint check vendor/odin-http-client/odin/http/specs/http.qnt",
   "quint run vendor/odin-http-client/odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json' --backend rust",
   "odin test vendor/odin-http-client/odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
 ]
@@ -176,8 +160,6 @@ run = [
 depends = ["build:port-raven"]
 run = [
   "mkdir -p .raven/s3xml-itf",
-  ".raven/raven lean prove odin/s3xml/proofs/Verified.lean",
-  ".raven/raven quint check odin/s3xml/parser.qnt",
   "quint run odin/s3xml/parser.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/s3xml-itf/trace_{seq}.itf.json' --backend rust",
   "odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:XML_ITF_COUNT=100 -out:.raven/xml-tests",
 ]
@@ -200,42 +182,28 @@ run = [
 [tasks."test:storage-proofs"]
 depends = ["build:port-raven"]
 run = [
-  ".raven/raven lean prove odin/s3/proofs/Verified.lean",
-  ".raven/raven lean prove odin/objectfs/proofs/ObjectFs.lean",
-  ".raven/raven quint check odin/objectfs/model/objectfs.qnt",
-  "quint run odin/objectfs/model/objectfs.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --backend rust",
   "odin test odin/objectfs/replay -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-replay-tests",
   "odin build odin/objectfs/replay -vet -vet-packages:main -out:.raven/objectfs-replay-fixtures",
   ".raven/objectfs-replay-fixtures odin/objectfs/replay/traces/*.itf.json",
-  "RAVEN_RUNNER=odin/objectfs/replay .raven/raven quint test odin/objectfs/model/objectfs.qnt safe 100 60 12345",
-  ".raven/raven quint check odin/s3/specs/s3.qnt",
-  "quint run odin/s3/specs/s3.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --backend rust",
+  "RAVEN_RUNNER=odin/objectfs/replay bin/raven quint test odin/objectfs/model/objectfs.qnt safe 100 60 12345",
 ]
 
 [tasks."build:tls"]
+depends = ["build:cli"]
 run = [
-  "python -IB vendor/raven/cli/build_paths.py --project vendor/odin-http-client",
+  "bin/raven builds prepare --project vendor/odin-http-client",
   "python -B vendor/odin-http-client/scripts/prepare_tls.py",
 ]
 
 [tasks."test:s3-replay"]
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-replay-tests",
-  "odin build odin/s3/replay -vet -vet-packages:main -out:.raven/s3-replay-fixtures",
-  ".raven/s3-replay-fixtures odin/s3/replay/traces/bytes_retry.itf.json odin/s3/replay/traces/file_orphan.itf.json odin/s3/replay/traces/list_cycle.itf.json",
-  "quint test odin/s3/specs/s3.qnt --backend rust --out-itf '.raven/s3-{test}.itf.json'",
-  ".raven/s3-replay-fixtures .raven/s3-publishedTest.itf.json .raven/s3-exhaustedTest.itf.json .raven/s3-rejectedTest.itf.json .raven/s3-cycleTest.itf.json .raven/s3-orphanedTest.itf.json .raven/s3-listSuccessTest.itf.json .raven/s3-bytesSuccessTest.itf.json .raven/s3-deniedTest.itf.json",
-  "RAVEN_RUNNER=odin/s3/replay .raven/raven quint test odin/s3/specs/s3.qnt safe 100 60 12345",
-]
+run = "odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-replay-tests"
 
 [tasks."test:multipart"]
 depends = ["build:port-raven", "build:tls"]
-shell = ".raven/raven builds run -- sh -e -c"
+shell = "bin/raven builds run -- sh -e -c"
 run = [
-  ".raven/raven lean prove odin/s3/multipart/Upload.lean",
   "odin test odin/s3/multipart/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/multipart-replay-tests",
-  ".raven/raven quint check odin/s3/multipart/upload.qnt",
   '''set -eu
   traces="$RAVEN_RUN_DIR"
   odin build odin/s3/multipart/replay -vet -vet-packages:main -out:"$traces/replay"
@@ -244,7 +212,7 @@ run = [
   test "$#" -ge 13
   "$traces/replay" "$@"
   ''',
-  "RAVEN_RUNNER=odin/s3/multipart/replay .raven/raven quint test odin/s3/multipart/upload.qnt safe 100 60 12345",
+  "RAVEN_RUNNER=odin/s3/multipart/replay bin/raven quint test odin/s3/multipart/upload.qnt safe 100 60 12345",
 ]
 
 [tasks."verify:packages"]
@@ -261,3 +229,30 @@ python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odi
 description = "Run the whole suite as the release check: unoptimized and -o:speed builds"
 env = { ODIN_CHECK_RELEASE = "1" }
 run = "mise run test"
+
+[tasks."verify:formal"]
+depends = ["builds:prepare", "build:tls"]
+description = "Check Soko models, proofs, generated sources and replays"
+run = "bin/raven verify --jobs 2"
+
+[tasks.verify]
+depends = ["verify:formal"]
+description = "Run Soko's formal verification inventory"
+
+[tasks.prove]
+depends = ["builds:prepare"]
+run = "bin/raven verify proofs/Verified.lean"
+
+[tasks.model]
+depends = ["builds:prepare"]
+run = "bin/raven verify specs/counter.qnt"
+
+[tasks.replay]
+depends = ["builds:prepare"]
+run = "bin/raven verify replay"
+
+[tasks."verify:lean"]
+depends = ["builds:prepare"]
+description = "Check the verified core or a standalone Lean proof"
+usage = 'arg "[file]" help="Lean proof file" default="proofs/Verified.lean"'
+run = 'bin/raven lean prove "$usage_file"'

@@ -1,7 +1,7 @@
 package main
 
 import "core:mem"
-import q "../../../vendor/raven/quint-odin"
+import q "../../../quint-odin"
 
 // Decoders for the typed Action and Expected values. Hand-written in the shape
 // of the generated adapters (see types.odin). Nothing here reads implementation

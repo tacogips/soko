@@ -43,6 +43,7 @@ one real call site before moving code.
    directories for optional required or forbidden subtrees.
 
    ```sh
+   mise run builds:prepare
    mise exec -- python .agents/skills/odin-package-design/scripts/deps.py counter
    ```
 

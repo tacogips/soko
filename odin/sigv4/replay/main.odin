@@ -32,7 +32,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
-import q "../../../vendor/raven/quint-odin"
+import q "../../../quint-odin"
 import sigv4 ".."
 
 T_UNIX :: i64(1_369_353_600)

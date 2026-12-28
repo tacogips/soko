@@ -13,7 +13,7 @@ Standalone proofs for the pure algorithms of `odin/objectfs` (see `names.odin`).
   `page_bounds` with a linear-scan oracle over many sizes, limits and cursors).
 
 Check with `mise exec -- raven-lean prove odin/objectfs/proofs/ObjectFs.lean`
-(or `mise run verify:lean odin/objectfs/proofs/ObjectFs.lean`).
+(or `mise exec -- raven verify odin/objectfs/proofs/ObjectFs.lean`).
 -/
 
 namespace ObjectFs

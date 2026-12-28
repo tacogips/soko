@@ -3,7 +3,10 @@
 Use the odin-coding skill for package changes, raven-quint for state machines
 and raven-lean for verified algorithms. Work from a reviewed invariant or theorem,
 implement the smallest change that satisfies it, then run `mise run test`.
-Keep generated traces and binaries under .raven. Check in a minimized failing
+Use `mise run builds:prepare` to bootstrap `bin/raven`, then prepare Raven
+storage and install the Quint support package with `raven init`. Use
+`mise run verify:formal` for the project or `raven verify PATH` for a selection.
+Keep generated traces and verification binaries under .raven. Check in a minimized failing
 trace under tests when it becomes a regression test.
 
 Checks compile without `-o:speed`. Only the release check, `mise run test:release` (`ODIN_CHECK_RELEASE=1`), adds it.
