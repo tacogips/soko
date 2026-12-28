@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:pages", "test:parallel", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:writes", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:pages", "test:parallel", "test:restart", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:writes", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -207,7 +207,7 @@ run = [
 ]
 
 [tasks."test:s3-replay"]
-description = "Check the retry policy and replay the request model on the S3 client"
+description = "Check the retry and restart policy and replay the request model on the S3 client"
 depends = ["build:port-raven", "build:tls"]
 run = [
   "odin test odin/s3/retry -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/retry-native",
@@ -231,6 +231,11 @@ run = [
   "odin build tests/parallel -o:none -vet -out:.raven/parallel-check",
   "python -B tests/signing/parallel.py .raven/parallel-check",
 ]
+
+[tasks."test:restart"]
+description = "Replay downloads that begin again after the object changed, on both real downloads"
+depends = ["build:port-raven", "build:tls"]
+run = "odin test odin/s3/replay_restart -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/restart-replay-tests"
 
 [tasks."test:multipart"]
 depends = ["build:port-raven", "build:tls"]

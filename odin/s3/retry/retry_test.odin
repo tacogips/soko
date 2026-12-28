@@ -66,3 +66,31 @@ next_spends_the_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, next(&b, .Transport, 0, false, false), u64(0))
 	testing.expect_value(t, b, Budget{left = 2, used = 1})
 }
+
+@(test)
+restart_table :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		changed, clean: bool,
+		before:         Budget,
+		allowed:        bool,
+		after:          Budget,
+	} {
+		{false, false, {0, 3}, false, {0, 3}},
+		{false, false, {1, 3}, false, {1, 3}},
+		{false, false, {max(u64), 0}, false, {max(u64), 0}},
+		{false, true, {0, 3}, false, {0, 3}},
+		{false, true, {1, 3}, false, {1, 3}},
+		{false, true, {max(u64), 0}, false, {max(u64), 0}},
+		{true, false, {0, 3}, false, {0, 3}},
+		{true, false, {1, 3}, false, {1, 3}},
+		{true, false, {max(u64), 0}, false, {max(u64), 0}},
+		{true, true, {0, 3}, false, {0, 3}},
+		{true, true, {1, 3}, true, {0, 4}},
+		{true, true, {max(u64), 0}, true, {max(u64) - 1, 1}},
+	}
+	for item in cases {
+		b := item.before
+		got := restart(&b, item.changed, item.clean)
+		testing.expectf(t, got == item.allowed && b == item.after, "%v: got %v and %v", item, got, b)
+	}
+}

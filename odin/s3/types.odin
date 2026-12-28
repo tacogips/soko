@@ -228,6 +228,7 @@ Failure :: struct {
 	// server accepted one although the call failed. Always None for operations that only read.
 	effect: Write_Effect,
 	source_changed: bool, // put_object_file: the file changed while it was copied, nothing was sent
+	restarts: int, // downloads: rounds before the last one, which the other fields describe
 }
 
 failure_destroy :: proc(f: ^Failure) {

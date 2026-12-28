@@ -42,6 +42,19 @@ its place in the file; the two differ when a range is wanted.
 and as one call of `download_file_parallel`. The scripted transport holds every GET until the
 trace answers it, and an event happens only when exactly the expected requests wait.
 
+## Restarted download
+
+`restart.odin` checks the options once and calls `download_file_round` or
+`download_parallel_round` until a round succeeds or `rounds_next` refuses another one. With
+`restarts` 0 the round gets the caller's `Failure` directly. Otherwise `Rounds.last` collects
+each failure, so the decision does not depend on whether the caller passed one, and the last
+failure is moved to the caller. `cleanup_failed` is read only after the round has returned,
+because the round sets it in a `defer`.
+
+`replay_restart` runs each trace of `specs/restart.qnt` as two real calls, with and without a
+`Failure`. It reads the stage before every answer to a GET, so bytes of an earlier round are
+seen even if the download would overwrite them.
+
 ## Round 3: remaining round-2 findings
 
 * **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
@@ -75,6 +88,7 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `page.odin` | `Walk`: keeps and compares the tokens, asks `pages` about each page; `budget_ok`. |
 | `pages/` | The proved counters and decision of the page walk: page, entry, decoded-byte and token-byte budgets, missing token, cycle. |
 | `parallel.odin`, `parallel_plan.odin` | `download_file_parallel`: options, workers, part requests and writes, verification and publication. |
+| `restart.odin` | `download_file` and the loop of both downloads over rounds. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. A transport hook that wraps the network calls `client_transport` (`machine.odin`), which keeps the configured certificate bundle. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
@@ -82,8 +96,8 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `stage.odin` | Stage ownership and execution of the shared publication machine. |
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
-| `retry/` | The proved retry policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk and the parallel download. |
+| `retry/` | The proved retry and restart policy. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download and the restarted download. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

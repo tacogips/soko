@@ -1,5 +1,6 @@
-// Package retry decides whether a failed attempt is repeated and how long to wait first. It
-// does no input or output: the caller describes the failure, sleeps and sends.
+// Package retry decides whether a failed attempt is repeated, how long to wait first, and
+// whether a download begins again after its object changed. It does no input or output: the
+// caller describes the failure, sleeps and sends.
 package retry
 
 // Kind says how an attempt ended.
@@ -49,4 +50,13 @@ next :: proc(b: ^Budget, kind: Kind, status: u32, transient_code: bool, replayab
 	b.left -= 1
 	b.used += 1
 	return wait
+}
+
+// restart charges one new round of a download and allows it. changed: the server said that the
+// object is no longer the one that the round began with. clean: the stage of the round is gone.
+restart :: proc(b: ^Budget, changed: bool, clean: bool) -> bool {
+	if !changed || !clean || b.left == 0 { return false }
+	b.left -= 1
+	b.used += 1
+	return true
 }

@@ -20,7 +20,9 @@ RANGE = (70_000, 900_000)
 CUT = 5 * PART  # first byte of the part that suffers
 LIMIT = 10  # seconds that a request waits for a second one
 # Number of GETs for each object. A stopped download sends an unknown number, below 16.
-EXPECTED = {"whole": 16, "range": 13, "cut-once": 17}
+EXPECTED = {"whole": 16, "range": 13, "cut-once": 17, "moving-file": 2}
+MOVED = 500_001  # bytes of the object that replaces a moving one: eight parts
+HEADS = {"moving": 2, "moving-file": 2, "restless": 3}
 
 
 class Parts(Objects):
@@ -29,14 +31,20 @@ class Parts(Objects):
         if self.command not in ("HEAD", "GET") or not self.valid(b"") or not self.path.startswith(BUCKET + "/"):
             return self.respond(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
         key = unquote(self.path[len(BUCKET) + 1:])
-        data = srv.source
-        tag = '"new"' if key in srv.replaced else '"old"'
+        with srv.lock:
+            version = srv.versions[key]
+            if self.command == "HEAD":
+                srv.heads[key] += 1
+                if key == "restless" or key == "moving-file" and version == 0:
+                    srv.versions[key] += 1  # replaced while this answer is on its way
+        data = srv.moved if key in HEADS and version else srv.source
+        tag = f'"new{version}"' if version else '"old"'
         if self.command == "HEAD":
             return self.respond(200, data, ETag=tag)
         match = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
-        if not match or "If-Match" not in self.headers:
+        if "If-Match" not in self.headers or not match and (key != "moving-file" or "Range" in self.headers):
             return self.respond(400)
-        first, last = map(int, match.groups())
+        first, last = map(int, match.groups()) if match else (0, len(data) - 1)
         with srv.lock:
             srv.gets.append((key, first, last))
             number = sum(k == key for k, *_ in srv.gets)
@@ -51,6 +59,9 @@ class Parts(Objects):
             if self.headers["If-Match"] != tag:
                 self.count_down()
                 return self.respond(412)
+            if not match:
+                self.count_down()
+                return self.respond(200, data, ETag=tag)
             self.send_part(key, first, last, data, tag, number, tries)
         except (BrokenPipeError, ConnectionResetError):
             pass  # a client that stops closes its connections
@@ -80,8 +91,9 @@ class Parts(Objects):
             self.wfile.write(body[half:-1])
         finally:
             self.count_down()
-        if key == "replaced":
-            self.server.replaced.add(key)
+        if key == "replaced" or key == "moving" and tag == '"old"':
+            with self.server.lock:
+                self.server.versions[key] = 1
         self.wfile.write(body[-1:])
 
     do_HEAD = do_GET = do_PUT = do_DELETE = handle_object
@@ -90,20 +102,25 @@ class Parts(Objects):
 def main(binary):
     source = b"".join(sha256(i.to_bytes(4, "big")).digest() for i in range(SIZE // 32 + 1))[:SIZE]
     with server(handler=Parts, cls=ThreadingHTTPServer) as srv, tempfile.TemporaryDirectory(dir=".raven") as root:
-        srv.source, srv.gets, srv.replaced = source, [], set()
+        srv.source, srv.moved, srv.gets = source, source[::-1][:MOVED], []
+        srv.versions, srv.heads = Counter(), Counter()
         srv.lock, srv.second = Lock(), Event()
         srv.active = srv.peak = 0
         srv.met = False
         Path(root, "source.bin").write_bytes(source)
+        Path(root, "moved.bin").write_bytes(srv.moved)
         out = Path(root, "out")
         out.mkdir()
-        for name in ("cut-always", "replaced", "cancel"):
+        for name in ("cut-always", "replaced", "cancel", *HEADS):
             (out / name).write_bytes(b"old file")
         subprocess.run([binary, str(srv.server_port), root], check=True, timeout=60)
 
         count = Counter(key for key, *_ in srv.gets)
         assert {k: count[k] for k in EXPECTED} == EXPECTED, count
         assert 0 < count["replaced"] < 16 and 0 < count["cancel"] < 16, count
+        # The first round of "moving" stops early; the second one fetches eight parts.
+        assert 9 < count["moving"] < 16 + 8 and 3 <= count["restless"] <= 3 * WORKERS, count
+        assert {k: srv.heads[k] for k in HEADS} == HEADS, srv.heads
         for key, span in (("whole", (0, SIZE - 1)), ("range", RANGE), ("cut-once", (0, SIZE - 1))):
             ranges = sorted({(a, b) for k, a, b in srv.gets if k == key})
             ends = [span[0] - 1] + [b for _, b in ranges]
@@ -113,8 +130,9 @@ def main(binary):
         assert srv.met and 2 <= srv.peak <= WORKERS, (srv.met, srv.peak)
         files = {p.name: p.read_bytes() for p in out.iterdir()}
         assert files == {"whole": source, "range": source[RANGE[0]:RANGE[1] + 1], "cut-once": source,
-                         "cut-always": b"old file", "replaced": b"old file", "cancel": b"old file"}, sorted(files)
-        print(f"{len(srv.gets)} signed range requests in 6 parallel downloads, {srv.peak} at once")
+                         "cut-always": b"old file", "replaced": b"old file", "cancel": b"old file",
+                         "moving": srv.moved, "moving-file": srv.moved, "restless": b"old file"}, sorted(files)
+        print(f"{len(srv.gets)} signed GETs in 9 downloads, {srv.peak} at once")
 
 
 if __name__ == "__main__":

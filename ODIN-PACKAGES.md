@@ -37,6 +37,11 @@ sends itself. The runner `odin/s3/replay` drives the public operations of s3
 with scripted hooks and signs each request again with sigv4. It has no
 production callers.
 
+`retry` also decides whether a download begins again after its object changed.
+The loop is `odin/s3/restart.odin`. The runner `odin/s3/replay_restart` drives
+`download_file` and `download_file_parallel` with the traces of one model. It
+imports s3 and http and has no production callers.
+
 The pure `odin/s3/pages` package counts what a paged listing has used and
 decides what follows each page. It is separate for the same reason. It sees
 sizes only: `Walk` in `odin/s3/page.odin` keeps and compares the tokens. The

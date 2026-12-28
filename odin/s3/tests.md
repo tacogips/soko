@@ -43,6 +43,13 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `tests/parallel` with `tests/signing/parallel.py`: signed parts over loopback HTTP from a threaded server: the whole object, a range, a part cut once and always, a replaced object, and a cancel after the first part.
 - `parallel_range_test.odin` (in `test:storage`): the requests, bytes and counters of closed, open, suffix and clamped ranges, small ranges, caps and digests; ranges that are refused before or after the HEAD; failures of the second part; a cancel at every question that one GET asks, the last one before the publication; and an allocation sweep.
 
+## Restarted downloads
+
+- `retry/retry_test.odin` (in `test:s3-replay`): `restart` for both flags with nothing, one and the most left.
+- `replay_restart/replay_test.odin` (`mise run test:restart`): 12 checked-in traces of `specs/restart.qnt`, each one a real call with and without a `Failure`; every prefix of them; six wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `restart_test.odin` (in `test:storage`): `restarts` off, out of range and at the limit; new objects that are shorter, longer, empty or below one part; a suffix range; a digest of the new and of the old object; a second HEAD with 304, 404 or 412; the byte limit; a cancel between two rounds; workers of the first round that must return before the second HEAD; one publication with durability on; close, rename and cleanup faults; a caller's `Failure` that is used again; and an allocation sweep over both calls.
+- `tests/parallel` (in `test:parallel`): objects that the server replaces after the first part, between HEAD and GET, and after every HEAD.
+
 ## Suites
 
 - `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages).
@@ -90,7 +97,7 @@ mise exec -- bin/raven verify odin/s3
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 

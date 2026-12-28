@@ -20,6 +20,7 @@ Parallel_Options :: struct {
 	cancel_user: rawptr, // lifetime: borrowed from the caller for the download
 	durable: bool,
 	range: Maybe(Range_Spec), // nil: the whole object
+	restarts: int, // new rounds allowed after the object changed, up to MAX_DOWNLOAD_RESTARTS
 }
 
 @(private)
@@ -31,6 +32,7 @@ resolve_parallel_options :: proc(opts: Parallel_Options, min_part: u64) -> (Para
 	if o.part_size < min_part || o.part_size > MAX_PART_SIZE || o.workers < 1 || o.workers > MAX_DOWNLOAD_WORKERS {
 		return {}, .Invalid_Input
 	}
+	if !restarts_ok(o.restarts) { return {}, .Invalid_Input }
 	if wanted, has := o.range.?; has {
 		if e := validate_range_spec(wanted); e != .None { return {}, e }
 	}

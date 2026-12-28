@@ -31,6 +31,28 @@ started :: proc(user: rawptr) -> bool {
 	return false
 }
 
+// moving downloads objects that the server replaces by moved.bin while they are fetched.
+moving :: proc(c: ^s3.Client, root, out: string, options: s3.Parallel_Options, f: ^s3.Failure) {
+	moved, re := os.read_entire_file(fmt.tprintf("%s/moved.bin", root), context.allocator)
+	check(re == nil, "read the new object")
+	defer delete(moved)
+	hex := sigv4.digest_hex(sigv4.sha256(moved))
+	o := options
+	o.restarts = 2
+	o.expected_sha256 = string(hex[:])
+	r, e := s3.download_file_parallel(c, BUCKET, "moving", fmt.tprintf("%s/moving", out), o, f)
+	check(e == .None && r.verified && r.restarts == 1 && r.parts == 8 && r.downloaded == u64(len(moved)), "a restarted parallel download")
+	s3.parallel_result_destroy(&r, c.allocator)
+
+	one, oe := s3.download_file(c, BUCKET, "moving-file", fmt.tprintf("%s/moving-file", out), {restarts = 2}, f)
+	check(oe == .None && one.restarts == 1 && one.downloaded == u64(len(moved)), "a restarted download_file")
+	s3.download_result_destroy(&one, c.allocator)
+
+	o.expected_sha256 = nil
+	_, e = s3.download_file_parallel(c, BUCKET, "restless", fmt.tprintf("%s/restless", out), o, f)
+	check(e == .Precondition_Failed && f.restarts == 2 && f.status == 412 && f.operation == .Get_Object, "an object that never rests")
+}
+
 main :: proc() {
 	check(len(os.args) == 3, "usage: parallel <port> <directory>")
 	port, port_ok := strconv.parse_uint(os.args[1], 10)
@@ -81,6 +103,7 @@ main :: proc() {
 	o.cancel, o.cancel_user = started, &out
 	_, e = s3.download_file_parallel(&c, BUCKET, "cancel", fmt.tprintf("%s/cancel", out), o, &f)
 	check(e == .Invalid_Input && f.cancelled && f.part_number == 0, "cancel after the first part")
+	moving(&c, os.args[2], out, options, &f)
 	s3.failure_destroy(&f)
 	fmt.println("parallel ok")
 }

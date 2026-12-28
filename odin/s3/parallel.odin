@@ -16,6 +16,7 @@ Parallel_Result :: struct {
 	parts: u64, // zero: single GET
 	verified: bool, // expected SHA-256 was supplied and agreed
 	durable: bool,
+	restarts: int, // rounds that followed the first one
 }
 
 parallel_result_destroy :: proc(r: ^Parallel_Result, allocator: mem.Allocator) {
@@ -32,19 +33,13 @@ download_file_parallel :: proc(
 	return download_parallel_limits(c, bucket, key, dest, opts, MIN_PART_SIZE, fail)
 }
 
+// download_parallel_round is one round of download_parallel_limits (restart.odin), which has
+// resolved and checked the options. Every worker has been joined when it returns.
 @(private)
-download_parallel_limits :: proc(
-	c: ^Client, bucket, key, dest: string, opts: Parallel_Options, min_part: u64, fail: ^Failure,
+download_parallel_round :: proc(
+	c: ^Client, bucket, key, dest: string, o: ^Parallel_Options, fail: ^Failure,
 ) -> (Parallel_Result, Error) {
-	if e := authorize(c, .Get_Object, fail); e != .None { return {}, e }
-	o, e := resolve_parallel_options(opts, min_part)
-	if e != .None || !valid_dest(dest) {
-		return {}, set_fail(c, fail, .Get_Object, .Invalid_Input, 0, "", "", 0)
-	}
-	if condition, has := o.if_none_match.?; has && !condition_ok(condition) {
-		return {}, set_fail(c, fail, .Get_Object, .Invalid_Header, 0, "", "", 0)
-	}
-	if download_cancelled(&o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
+	if download_cancelled(o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
 	head: Run_Info
 	meta, head_error := head_object_info(c, bucket, key, o.if_none_match, fail, &head)
 	if head_error != .None { return {}, head_error }
@@ -64,16 +59,17 @@ download_parallel_limits :: proc(
 	if (o.max_bytes > 0 && length > o.max_bytes) || length > u64(max(i64)) {
 		return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0)
 	}
-	if download_cancelled(&o) { return {}, download_cancel_failure(c, fail, meta.status, 0, 0) }
+	if download_cancelled(o) { return {}, download_cancel_failure(c, fail, meta.status, 0, 0) }
 
 	pieces: u64
 	durable := false
-	if use_parts(length, o) {
+	e: Error
+	if use_parts(length, o^) {
 		span := parts.Span{first = first, length = length, size = o.part_size}
 		pieces = parts.count(span)
-		e = download_parts(c, bucket, key, dest, &meta, &o, span, pieces, &durable, fail)
+		e = download_parts(c, bucket, key, dest, &meta, o, span, pieces, &durable, fail)
 	} else {
-		e = download_single(c, bucket, key, dest, &meta, first, length, ranged, &o, o.durable, &durable, fail)
+		e = download_single(c, bucket, key, dest, &meta, first, length, ranged, o, o.durable, &durable, fail)
 	}
 	if e != .None { return {}, e }
 	published = true

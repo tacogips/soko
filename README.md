@@ -45,8 +45,15 @@ threads. Set `range` to fetch only those bytes; the file then holds exactly
 the range, and `max_bytes`, `parallel_above` and `expected_sha256` speak
 about it. What is not longer than `parallel_above` or one part is fetched by
 one GET. The destination changes only after every part has arrived and the
-length and the optional digest agree. An object that changes in between ends
-the call with `Precondition_Failed`.
+length and the optional digest agree.
+
+An object that changes during `s3.download_file` or `s3.download_file_parallel`
+ends the call with `Precondition_Failed`, and the old file stays. Set `restarts`
+(up to 100) to let the call begin again with the new object that many times.
+Each new round starts with a HEAD and an empty file and decides the range and
+the limits again, so a call may transfer up to `restarts + 1` times the size.
+The results and `Failure` count the rounds that were needed. See the
+[design and its limits](docs/migration/soko-download-restart.md).
 
 The client's allocator and its hooks must be safe to use from several threads.
 `cancel` is called only on the thread that made the call. It is noticed

@@ -1,7 +1,8 @@
 import Retry
 
 /-! Theorems about the extracted `odin/s3/retry`: the functions that every retry loop of the
-client calls. How a loop classifies an attempt, sleeps and sends is outside these theorems. -/
+client calls, and that decides whether a download begins again. How a loop classifies an attempt,
+sleeps and sends, and how a download sees that the object changed, is outside these theorems. -/
 namespace Retry
 
 /-- C4: the whole policy as one condition. -/
@@ -119,5 +120,91 @@ theorem waits_bounded (l : List Fail) (b : Budget) (hb : b.used.toNat + b.left.t
         rw [this]
         congr 3
         omega
+
+/-- R2: a round is charged exactly when the object changed, its stage is gone and a restart is
+left. A refusal changes nothing. -/
+theorem restart_exact (b : Budget) (changed clean : Bool) :
+    restart b changed clean =
+      if changed = true ∧ clean = true ∧ b.left ≠ 0
+      then ({ left := b.left - 1, used := b.used + 1 }, true) else (b, false) := by
+  cases changed <;> cases clean <;> by_cases h : b.left = 0 <;>
+    simp [restart, Id.run, pure, h]
+
+/-- How one round of a download failed. -/
+structure Round where
+  changed : Bool
+  clean : Bool
+
+/-- The budget at the end of a call that begins again exactly when `restart` says so, and the
+number of rounds that followed the first one. -/
+def rounds : Budget → List Round → Budget × Nat
+  | b, [] => (b, 0)
+  | b, r :: l =>
+    match restart b r.changed r.clean with
+    | (b', true) => ((rounds b' l).1, (rounds b' l).2 + 1)
+    | (b', false) => (b', 0)
+
+/-- R2: whatever happens to the object, at most `left` rounds follow the first, `used` counts
+them, no unit is lost, and each of them follows a round that ended with a change and cleanly. -/
+theorem rounds_bounded (l : List Round) (b : Budget) (hb : b.used.toNat + b.left.toNat < 2 ^ 64) :
+    (rounds b l).2 ≤ b.left.toNat ∧
+      (rounds b l).1.used.toNat = b.used.toNat + (rounds b l).2 ∧
+      (rounds b l).1.left.toNat + (rounds b l).2 = b.left.toNat ∧
+      ∀ r ∈ l.take (rounds b l).2, r.changed = true ∧ r.clean = true := by
+  induction l generalizing b with
+  | nil => simp [rounds]
+  | cons r l ih =>
+    by_cases h : r.changed = true ∧ r.clean = true ∧ b.left ≠ 0
+    · have hl : 0 < b.left.toNat := by
+        rcases Nat.eq_zero_or_pos b.left.toNat with h0 | h0
+        · exact absurd (UInt64.toNat_inj.mp (by simpa using h0)) h.2.2
+        · exact h0
+      have hleft : (b.left - 1).toNat = b.left.toNat - 1 := by
+        rw [UInt64.toNat_sub_of_le]
+        · rfl
+        · rw [UInt64.le_iff_toNat_le]; exact hl
+      have hused : (b.used + 1).toNat = b.used.toNat + 1 := by
+        rw [UInt64.toNat_add]
+        simp
+        omega
+      have hs : restart b r.changed r.clean = ({ left := b.left - 1, used := b.used + 1 }, true) := by
+        rw [restart_exact, ite_eq_left h]
+      have hr := ih { left := b.left - 1, used := b.used + 1 } (by simp only [hleft, hused]; omega)
+      simp only [hleft, hused] at hr
+      simp only [rounds, hs, List.take_succ_cons, List.mem_cons]
+      refine ⟨by omega, by omega, by omega, ?_⟩
+      rintro x (hx | hx)
+      · subst hx; exact ⟨h.1, h.2.1⟩
+      · exact hr.2.2.2 x hx
+    · have hs : restart b r.changed r.clean = (b, false) := by
+        rw [restart_exact, ite_eq_right h]
+      simp [rounds, hs]
+
+/-- A final list of rounds that all changed uses the whole budget: the bound is reached. -/
+theorem rounds_reach (n : Nat) (b : Budget) (hb : b.used.toNat + b.left.toNat < 2 ^ 64)
+    (hn : b.left.toNat ≤ n) :
+    (rounds b (List.replicate n ⟨true, true⟩)).2 = b.left.toNat := by
+  induction n generalizing b with
+  | zero => simp [rounds]; omega
+  | succ n ih =>
+    by_cases h : b.left = 0
+    · simp [List.replicate_succ, rounds, restart_exact, h]
+    · have hl : 0 < b.left.toNat := by
+        rcases Nat.eq_zero_or_pos b.left.toNat with h0 | h0
+        · exact absurd (UInt64.toNat_inj.mp (by simpa using h0)) h
+        · exact h0
+      have hleft : (b.left - 1).toNat = b.left.toNat - 1 := by
+        rw [UInt64.toNat_sub_of_le]
+        · rfl
+        · rw [UInt64.le_iff_toNat_le]; exact hl
+      have hused : (b.used + 1).toNat = b.used.toNat + 1 := by
+        rw [UInt64.toNat_add]
+        simp
+        omega
+      have hr := ih { left := b.left - 1, used := b.used + 1 }
+        (by simp only [hleft, hused]; omega) (by simp only [hleft]; omega)
+      simp only [hleft] at hr
+      simp [List.replicate_succ, rounds, restart_exact, h, hr]
+      omega
 
 end Retry

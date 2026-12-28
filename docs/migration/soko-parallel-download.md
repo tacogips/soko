@@ -163,5 +163,5 @@ Once, in a scratch copy, change the shipped code and record in `implementation.m
 
 - Cancel does not interrupt a connect, a TLS handshake or a silent read; it waits for the time limit. That needs a handle in the HTTP client.
 - Every part opens its own connection. Nothing here claims a speed.
-- A changed object ends the download; a restart is batch 7. A later run cannot resume; that is batch 8.
+- A changed object ends the download unless the caller allows [restarts](soko-download-restart.md). A later run cannot resume; that is batch 8.
 - The model has no failing write, thread or allocation. The replay's transport is scripted; the loopback program covers real HTTP, but not TLS.

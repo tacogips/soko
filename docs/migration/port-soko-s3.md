@@ -16,7 +16,7 @@ AddressSanitizer and ThreadSanitizer. All five mutation controls were detected.
 | Bukko refuses `custom_ca_path` and `parallel_ranges`, calls `download_file` with `{}`, and has an exhaustive `switch` over `s3.Error`. | Bukko `odin/storage/store.odin:251`, `:405`, `:893` |
 
 The last row means that a new `Error` member would break Bukko. **No enum member is added.**
-The Rust client (`download.rs`, `transport.rs` before `6d85972`) used 4 MiB parts, parallel above 8 MiB, 8 workers (1 to 64), system roots plus the PEM. It restarted when the ETag changed; here a change ends the transfer.
+The Rust client (`download.rs`, `transport.rs` before `6d85972`) used 4 MiB parts, parallel above 8 MiB, 8 workers (1 to 64), system roots plus the PEM. It restarted when the ETag changed; here a change ends the transfer unless the caller allows [restarts](soko-download-restart.md).
 
 ## User journey
 A user with a private S3 server names its CA file; the reader connects, and public servers still work. A large book arrives over several connections. The old file stays until the new one is complete. Cancel, a changed object or a wrong digest leaves the old file and no stage file.
@@ -78,7 +78,7 @@ download_file_parallel :: proc(c: ^Client, bucket, key, dest: string, opts: Para
 
 | End | `Error` | Extra |
 |---|---|---|
-| Object changed (412, other ETag) | `Precondition_Failed`, never retried | `part_number` |
+| Object changed (412, other ETag) | `Precondition_Failed`; the request is never retried, the download only if `restarts` allows it | `part_number` |
 | Object deleted / range refused | `Not_Found_Object` / `Invalid_Range` | `part_number` |
 | Server ignores Range (200) | `Invalid_Response`; the caller may use `download_file` | `part_number` |
 | Cancel | `Invalid_Input` | `cancelled` |

@@ -514,12 +514,14 @@ Download_Options :: struct {
 	if_none_match: Maybe(string),
 	max_bytes:     u64, // zero applies no extra cap beyond the object length
 	durable:       bool,
+	restarts:      int, // new rounds allowed after the object changed, up to MAX_DOWNLOAD_RESTARTS
 }
 
 Download_Result :: struct {
 	meta:       Object_Meta, // from the HEAD, owned
 	downloaded: u64,
 	durable: bool,
+	restarts: int, // rounds that followed the first one
 }
 
 download_result_destroy :: proc(r: ^Download_Result, allocator: mem.Allocator) {
@@ -563,22 +565,11 @@ prepare_sink :: proc(user: rawptr, attempt: int) -> Error {
 	return .None
 }
 
-download_file :: proc(
-	c: ^Client,
-	bucket, key, dest: string,
-	opts: Download_Options = {},
-	fail: ^Failure = nil,
+// download_file_round is one round of download_file (restart.odin), which has checked the options.
+@(private)
+download_file_round :: proc(
+	c: ^Client, bucket, key, dest: string, opts: Download_Options, fail: ^Failure,
 ) -> (res: Download_Result, err: Error) {
-	if e := authorize(c, .Get_Object, fail); e != .None { return {}, e }
-	// Local validation first: a bad range, destination or condition never
-	// reaches the network and creates no stage.
-	if spec, ok := opts.range.?; ok {
-		if e := validate_range_spec(spec); e != .None { return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
-	}
-	if !valid_dest(dest) { return {}, set_fail(c, fail, .Get_Object, .Invalid_Input, 0, "", "", 0) }
-	if v, ok := opts.if_none_match.?; ok && !condition_ok(v) {
-		return {}, set_fail(c, fail, .Get_Object, .Invalid_Header, 0, "", "", 0)
-	}
 	// 1. HEAD with the optional condition. A 304 leaves no stage.
 	head: Run_Info
 	meta, he := head_object_info(c, bucket, key, opts.if_none_match, fail, &head)
