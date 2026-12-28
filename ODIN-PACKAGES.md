@@ -63,6 +63,14 @@ owns the files and their lock. The runner `odin/s3/replay_resume` drives
 `download_file_parallel` several times for one destination with the traces of
 one model. It imports s3, http and sigv4 and has no production callers.
 
+Three models of older packages have a runner too. `odin/s3xml/replay` drives
+the phase machine and `parse_document` of s3xml. `odin/s3/multipart/replay`
+drives the upload controller of s3 and also offers it the events that the model
+does not allow. `odin/sigv4/replay` drives the signing calls. They import the
+package that they check and have no production callers. Their tests share
+`odin/tracecheck`, which replays a trace held in memory, cut or changed. Only
+tests import it.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -79,6 +87,7 @@ mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xm
 mise exec -- python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3xml --forbid odin/s3 --forbid odin/sigv4 --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 ```

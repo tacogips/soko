@@ -2,10 +2,12 @@
 
 ## Verification
 
-Run `mise run test:signing` for 49 native tests, Raven's Lean audit
-(77 encoding and 37 sorting theorems), deterministic Quint tests,
-1,000 simulations and 100 ITF traces replayed against Odin (up to 60
-steps, seed 12345). These checks passed. `mise run parity:signing`
+Run `mise run test:signing` for the 49 native tests and the controls of the
+replay, and `mise exec -- bin/raven verify odin/sigv4` for the Lean audit (77
+encoding and 37 sorting theorems), the Quint model and its replays. The model
+has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
+complete TLC search; generated traces and 4 checked-in ones are replayed on the
+real calls. `mise run parity:signing`
 also passed for 768 synthetic cases in debug and speed builds.
 
 Added in Round 3:
@@ -13,7 +15,9 @@ Added in Round 3:
 - `oom_sweep_test.odin`: `test_allocation_failure_sweep_payloads_and_trace`
   (all four payload kinds, trace on and off, every failing index) and
   `test_allocation_failure_presign_with_trace`.
-- `replay/`: ITF replay driver (see `implementation.md`).
+- `replay/`: ITF replay driver (see `implementation.md`). `replay_test.odin`
+  replays the checked-in traces and each beginning of them, and has 7 wrong
+  executors, 7 changed values and 8 damaged traces as controls.
 - `proofs/Sort.lean`: uniqueness, comparator and `omit_signature` theorems.
 
 ## Commands to run

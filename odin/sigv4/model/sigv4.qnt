@@ -261,7 +261,9 @@ module sigv4 {
   val inv_rejected_is_empty: bool =
     phase == "rejected" implies (result == "none" and digest == 0 and not(out_token))
 
-  // The caller's head is never modified by any phase.
+  // The caller's head is never modified by any phase. No action here writes it, so
+  // this says little about the model: the evidence is the replay, which compares
+  // the real head with a copy.
   val inv_head_preserved: bool =
     phase != "init" implies head_id == orig_head
 
@@ -330,8 +332,46 @@ module sigv4 {
     .then(validateInput("presign", true, true, "derived", "zero", false, "unsigned", 1))
     .expect(inv_all and not(witness_rejected))
 
+  // The token of a presigned URL is signed and part of the URL.
+  run presignTokenTest = init
+    .then(validateInput("presign", true, true, "derived", "valid", false, "unsigned", 1))
+    .then(canonicalize).then(sign).then(finish)
+    .expect(inv_all and result == "url" and out_token and digest == 2)
+
   run postSignFailureTest = init
     .then(validateInput("sign_headers", true, true, "supplied", "valid", false, "digest", 3))
     .then(canonicalize).then(sign).then(compute_fail)
     .expect(inv_all and not(witness_rejected))
+
+  // ---- Wrong rules: each breaks the named invariant ----
+
+  // Every variable of the call; the rest stays.
+  action bent(ph: str, h: int, ct: bool, cs: bool, d: int, r: str, o: bool): bool = all {
+    phase' = ph, op' = op, in_valid' = in_valid, in_token' = in_token, in_host' = in_host,
+    in_expiry' = in_expiry, in_prior_auth' = in_prior_auth, in_payload' = in_payload,
+    head_id' = h, orig_head' = orig_head, canon_token' = ct, canon_has_signature' = cs,
+    digest' = d, result' = r, out_token' = o, keep_calls, last' = last,
+  }
+  action call(o: str, tok: bool, prior: bool): bool = validateInput(o, true, tok, "derived", "valid", prior, "body", 1)
+
+  run wrong_early_result_run = init.then(call("sign_headers", true, false)).then(canonicalize)
+    .then(bent("signed", 1, true, false, 2, "head", false)).expect(not(inv_result_only_when_returned))
+  run wrong_kind_run = init.then(call("sign_headers", true, false)).then(canonicalize).then(sign)
+    .then(bent("returned", 1, true, false, 2, "url", true)).expect(not(inv_result_matches_op))
+  run wrong_partial_run = init.then(call("sign_headers", true, false)).then(canonicalize).then(sign)
+    .then(bent("rejected", 1, false, false, 2, "none", false)).expect(not(inv_rejected_is_empty))
+  run wrong_writes_head_run = init.then(call("sign_headers", true, true)).then(canonicalize)
+    .then(bent("canonical", 2, true, false, 0, "none", false)).expect(not(inv_head_preserved))
+  run wrong_token_late_run = init.then(call("presign", true, false))
+    .then(bent("canonical", 1, false, false, 0, "none", false)).then(sign)
+    .expect(not(inv_token_before_signing))
+  run wrong_signs_itself_run = init.then(call("sign_headers", false, true)).then(canonicalize)
+    .then(bent("signed", 1, false, true, 1, "none", false)).expect(not(inv_no_self_signature))
+  run wrong_leak_run = init.then(call("presign", true, false)).then(canonicalize).then(sign).then(finish).then(reset)
+    .then(call("presign", false, false)).then(canonicalize).then(sign)
+    .then(bent("returned", 1, false, false, 1, "url", prev_returned_token)).expect(not(inv_token_not_leaked))
+  run wrong_reset_run = init.then(call("presign", true, false)).then(compute_fail)
+    .then(bent("init", 0, false, false, 0, "none", false)).expect(not(inv_reset_clean))
+  run wrong_lenient_run = init.then(validateInput("presign", false, true, "derived", "valid", false, "body", 1))
+    .then(bent("validated", 1, false, false, 0, "none", false)).expect(not(inv_valid_before_canonical))
 }

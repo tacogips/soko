@@ -21,7 +21,7 @@ See the independent [review](review.md) and local `.raven/co-fullmp-r2.log`.
 | `odin/s3/multipart_test.odin` | Core tests. |
 | `odin/s3/multipart/Upload.lean` | Standalone proofs of the pure arithmetic. |
 | `odin/s3/multipart/upload.qnt` | Quint model of the controller. |
-| `odin/s3/multipart/replay/` | Replay driver that applies ITF traces to the real `Ctl`. |
+| `odin/s3/multipart/replay/` | Replay driver that applies ITF traces to the real `Ctl`. `decode.odin` reads them strictly with `quint-odin`; `raven verify` generates them. |
 
 No change to `mise.toml`, dependencies, servers, CLI or other packages.
 

@@ -135,8 +135,12 @@ run = [
 ]
 
 [tasks."test:signing"]
+description = "Test S3 signing and the controls of its replay"
 depends = ["builds:prepare"]
-run = "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native"
+run = [
+  "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native",
+  "odin test odin/sigv4/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/signing-replay-tests",
+]
 
 [tasks."test:tls"]
 depends = ["build:port-raven", "build:tls"]
@@ -162,11 +166,11 @@ run = [
 ]
 
 [tasks."test:s3xml"]
+description = "Test the S3 XML codec and replay its phase model on the parser"
 depends = ["build:port-raven"]
 run = [
-  "mkdir -p .raven/s3xml-itf",
-  "quint run odin/s3xml/parser.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/s3xml-itf/trace_{seq}.itf.json' --backend rust",
-  "odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:XML_ITF_COUNT=100 -out:.raven/xml-tests",
+  "odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/xml-tests",
+  "odin test odin/s3xml/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/xml-replay-tests",
 ]
 
 [tasks."test:storage"]
@@ -248,20 +252,9 @@ run = [
 ]
 
 [tasks."test:multipart"]
+description = "Replay the multipart upload model on the controller, with its controls"
 depends = ["build:port-raven", "build:tls"]
-shell = "bin/raven builds run -- sh -e -c"
-run = [
-  "odin test odin/s3/multipart/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/multipart-replay-tests",
-  '''set -eu
-  traces="$RAVEN_RUN_DIR"
-  odin build odin/s3/multipart/replay -vet -vet-packages:main -out:"$traces/replay"
-  quint test odin/s3/multipart/upload.qnt --match '_run$' --backend rust --seed=12345 --out-itf "$traces/{test}.itf.json"
-  set -- "$traces"/*_run.itf.json
-  test "$#" -ge 13
-  "$traces/replay" "$@"
-  ''',
-  "RAVEN_RUNNER=odin/s3/multipart/replay bin/raven quint test odin/s3/multipart/upload.qnt safe 100 60 12345",
-]
+run = "odin test odin/s3/multipart/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/multipart-replay-tests"
 
 [tasks."test:writes"]
 description = "Check what the S3 client reports after a failed write: rule, replay and loopback HTTP"
@@ -287,6 +280,7 @@ python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid od
 python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/s3xml --forbid odin/s3 --forbid odin/sigv4 --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 '''

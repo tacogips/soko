@@ -7,10 +7,12 @@ no network, clock, credential discovery, curl, Rust runtime or server verifier.
 
 ## Verification and replay
 
-Run `mise run test:signing` for 49 native tests, Raven's Lean audit
-(77 encoding and 37 sorting theorems), deterministic Quint tests,
-1,000 simulations and 100 ITF traces replayed against Odin (up to 60
-steps, seed 12345). These checks passed. `mise run parity:signing`
+Run `mise run test:signing` for the 49 native tests and the controls of the
+replay, and `mise exec -- bin/raven verify odin/sigv4` for the Lean audit (77
+encoding and 37 sorting theorems), the Quint model and its replays. The model
+has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
+complete TLC search; generated traces and 4 checked-in ones are replayed on the
+real calls. `mise run parity:signing`
 also passed for 768 synthetic cases in debug and speed builds.
 
 - **Quint ITF replay** (`replay/`, package `main`; `types.odin`, `adapter.odin`,
@@ -21,8 +23,7 @@ also passed for 768 synthetic cases in debug and speed builds.
   real package and compared with the trace; no expected field is copied into
   the harness. `canonicalize` now sets `canon_has_signature` to
   `in_prior_auth and op == "sign_headers"` because a presigned URL has no
-  caller head. Trace generation (seed 12345, 100 traces of up to 60 steps) is
-  in `tests.md`.
+  caller head. `raven verify odin/sigv4` generates the traces.
   - The decoders in `adapter.odin` follow the generated shape but are
     **hand-written**, because `raven-quint codegen` could not be run. There is
     no manifest and no fingerprint. Replace them with generated files once
@@ -182,4 +183,7 @@ Invariants: result only when returned and exactly one of head/URL; rejection is
 empty; the caller head is never changed; the token participates before signing;
 the signature never signs itself; no token leaks across calls; reset is clean.
 The deterministic runs check header and URL results, rejection,
-removal of prior authorization and token isolation across calls.
+removal of prior authorization, a token in a presigned URL and token isolation
+across calls. Each invariant is broken by one of the 9 wrong runs. No action of the
+model writes the head of the caller, so `inv_head_preserved` says little there: the
+evidence is the runner, which compares the real head with a copy.

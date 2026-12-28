@@ -4,15 +4,15 @@ Implements `design.md` for the offline S3 client XML codec (Odin `dev-2026-12`, 
 
 ## Verification
 
-Run `mise run test:s3xml`. The coordinator verified 42 native tests and
-35 Lean theorems through Raven. Quint sampled 1,000 histories at depth 60.
-The gate requires 100 generated ITF traces and replays them through the
-Odin phase machine. The run log is `.raven/xml-real-itf.log`.
+Run `mise run test:s3xml` for the native tests and the controls of the replay,
+and `mise exec -- bin/raven verify odin/s3xml` for the 35 Lean theorems, the
+Quint model and its replays. The model has 17 right runs and 12 wrong ones,
+1,000 sampled histories and a complete TLC search. `replay/` drives
+`machine_step` and `parse_document` with 300 generated and 17 checked-in
+traces.
 
-The ITF reader accepts decimal JSON integers and tagged `#bigint` values
-for counters and stack names. The embedded examples use escaped format
-braces. Missing generated traces fail the gate. The parser keeps ownership
-of partially built documents until success, including allocation failures.
+The parser keeps ownership of partially built documents until success,
+including allocation failures.
 
 ## Files
 
@@ -24,9 +24,10 @@ of partially built documents until success, including allocation failures.
 | `parser.odin` | Bounded non-recursive scanner → flat node arena (`Document`) |
 | `decode.odin` | `parse_list_objects_v2`, `parse_list_buckets`, `parse_delete_objects`, `parse_copy_object`, `parse_create_multipart`, `parse_complete_multipart`, `parse_error` |
 | `encode.odin` | `encode_delete_objects_request`, `encode_complete_multipart_request` |
-| `codec_test.odin`, `machine_test.odin`, `regress_test.odin`, `itf_replay_test.odin`, `pagination_test.odin` | Offline tests (no network, no sockets) |
+| `codec_test.odin`, `machine_test.odin`, `regress_test.odin`, `itf_replay_test.odin`, `limits_test.odin`, `pagination_test.odin` | Offline tests (no network, no sockets) |
 | `proofs/Verified.lean` | Standalone Lean proofs of pure algorithms |
 | `parser.qnt` | Quint model of the phase machine |
+| `replay/` | Replays traces of the model on the machine and on `parse_document` |
 
 
 ## API summary
@@ -108,9 +109,18 @@ sequence up to length 5 (about 270 000), checking phase, depth, nodes and verdic
 after each step and the `safe` invariant. It covers phases, bounded stack,
 counts, declaration eligibility, absorbing failure and Error-root exclusion
 from success. It excludes lexical correctness, UTF-8, entities, namespaces,
-typed shapes and memory safety. `itf_replay_*` additionally replays ITF traces
-(embedded hand-derived ones always; real `quint run` ones when generated under
-`.raven/s3xml-itf`). No failing trace exists, so none was minimized or saved.
+typed shapes and memory safety. `itf_replay_embedded_traces` replays traces
+derived by hand.
+
+`replay/` replays the traces of Quint. Each event is one `machine_step`, and the
+text of all events so far goes to `parse_document` with the limits of the model
+(`max_depth` 2, `max_nodes` 3). The failure, the verdict and the number of nodes
+must be those of the model. The document of a failed trace is mostly cut as
+well, so a parser that misses the error can still answer `Malformed`;
+`crossed_run` and `limits_test.odin` cover crossed tags for that reason.
+
+`max_depth` and `max_nodes` of `parse_document` are optional and can only lower
+the limits. They are clamped because `Parser.stack` has `MAX_DEPTH` places.
 
 **Proof scope (Lean).** `Verified.lean` proves the digit-guard equivalence, exact
 representability of the guarded digit fold, inversion of escaping by a

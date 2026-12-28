@@ -163,16 +163,9 @@ Rust clamps small parts and file concurrency and exposes reduced reader limits. 
 Run from the repository root with installed tools offline after the corresponding sources exist. Use a fresh evidence directory under `.raven`. For each command redirect combined output to its own complete log and record command, absolute log path and final exit status after process exit. Missing or partial logs are unverified. No background processes.
 
 ```sh
-export MISE_OFFLINE=1
-mkdir -p .raven/s3-multipart
-mise exec -- lean odin/s3/multipart/Upload.lean
-mise exec -- raven-quint check odin/s3/multipart/upload.qnt
-mise exec -- quint test odin/s3/multipart/upload.qnt --backend typescript --match '.*_run$' --out-itf '.raven/s3-multipart/{test}.itf.json'
-mise exec -- quint run odin/s3/multipart/upload.qnt --invariant=safe --seed=12345 --max-samples=1000 --max-steps=80 --out-itf=.raven/s3-multipart/sample.itf.json
-mise exec -- odin test odin/s3 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-multipart/s3-tests
-mise exec -- odin test odin/s3/multipart/replay -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-multipart/replay-tests
-mise exec -- odin build odin/s3/multipart/replay -out:.raven/s3-multipart/replay
-.raven/s3-multipart/replay .raven/s3-multipart/*.itf.json
+mise run test:multipart
+mise run test:storage
+mise exec -- bin/raven verify odin/s3/multipart
 ```
 
 The coordinator additionally runs `mise run test` and records the independent loopback command and evidence. No suite run is assigned to this design step.

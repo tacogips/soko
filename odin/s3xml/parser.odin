@@ -201,15 +201,24 @@ lookup_ns :: proc(p: ^Parser, prefix: []u8) -> (uri: []u8, ok: bool) {
 }
 
 // parse_document validates the whole body and builds the tree. On failure
-// nothing is owned by the caller.
-parse_document :: proc(input: []u8, allocator: mem.Allocator) -> (Document, Failure) {
+// nothing is owned by the caller. The limits can only be lowered: they are
+// clamped to 0..MAX_DEPTH, the size of Parser.stack, and 0..MAX_NODES.
+parse_document :: proc(
+	input: []u8,
+	allocator: mem.Allocator,
+	max_depth := MAX_DEPTH,
+	max_nodes := MAX_NODES,
+) -> (
+	Document,
+	Failure,
+) {
 	if len(input) > MAX_BYTES {return {}, .Limit}
 	if !valid_xml_text(input) {return {}, .Malformed}
 	doc: Document
 	transferred := false
 	p: Parser
 	p.in_ = input
-	p.m = machine_init()
+	p.m = machine_init(clamp(max_depth, 0, MAX_DEPTH), clamp(max_nodes, 0, MAX_NODES))
 	p.doc = &doc
 	doc.input = input
 	defer {

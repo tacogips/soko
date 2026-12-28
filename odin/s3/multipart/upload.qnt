@@ -15,10 +15,9 @@
 // slot for Single and Probe uploads and min(concurrency, N) for known multipart
 // files, so the model has PROBE1 (one slot, as production) next to PROBE (two
 // slots, a superset kept for the fixed run tests) and two slots for files.
-// Sampling and the run tests check finite histories only.
+// TLC visits every state for these capacities.
 //
-// Check:  mise exec -- raven-quint check odin/s3/multipart/upload.qnt
-//         mise exec -- quint run odin/s3/multipart/upload.qnt --invariant=safe --seed=12345 --max-samples=1000 --max-steps=80
+// Check:  mise exec -- bin/raven verify odin/s3/multipart
 module upload {
   pure val MAXP = 3
   pure val D = 2
@@ -443,57 +442,68 @@ module upload {
 
   // ------------------------------------------------------------ safety
 
-  // Written from the invariants, not from the guards.
-  pure def isSafe(s: State): bool = {
-    val live = s.issued_set.exclude(s.acked_set).exclude(s.dead_set)
-    and {
-      s.issued_set.forall(i => i >= 1 and i <= s.issued_n),
-      size(s.issued_set) == s.issued_n,
-      s.issued_n <= MAXP,
-      s.acked_set.subseteq(s.issued_set),
-      s.dead_set.subseteq(s.issued_set),
-      s.acked_set.intersect(s.dead_set) == Set(),
-      s.in_flight == size(live),
-      s.in_flight <= s.workers,
-      s.workers >= 1 and s.workers <= W,
-      s.acked_n == size(s.acked_set),
-      s.bytes <= s.issued_n * D,
-      1.to(MAXP).forall(i => s.part_tries.get(i) <= RETRIES),
-      s.req_retries <= RETRIES,
-      s.attempts <= RETRIES + 1,
-      s.completes <= RETRIES + 1,
-      s.aborts <= 1,
-      // Authorization precedes any activity.
-      s.phase == "init" or s.authorized or (s.phase == "failed" and s.cause == "denied"),
-      s.authorized or (s.issued_n == 0 and s.session == "none" and s.bytes == 0),
-      // Session ownership.
-      s.session != "armed" or s.phase == "parts" or s.phase == "completing" or s.phase == "draining" or s.phase == "aborting",
-      not(terminal(s)) or (s.session != "armed" and s.in_flight == 0),
-      s.phase != "aborting" or (s.in_flight == 0 and s.session == "armed" and s.failed),
-      s.phase != "draining" or (s.in_flight > 0 and s.failed),
-      s.session != "unknown" or s.effect == "session_unknown",
-      s.effect != "session_unknown" or (s.session == "unknown" and s.failed),
-      // Completion evidence.
-      s.completes == 0 or (s.eof_seen and s.verified and s.issued_n >= 1 and s.acked_n == s.issued_n and size(s.dead_set) == 0),
-      s.phase != "completing" or (not(s.failed) and s.in_flight == 0 and s.session == "armed"),
-      s.phase != "succeeded" or (
-        not(s.failed) and s.effect == "committed" and s.abort == "unneeded" and s.aborts == 0 and
-        (if (s.completes > 0) s.session == "disarmed" else s.session == "none")
-      ),
-      // A proven commit never coexists with cleanup. It may be a failure only
-      // as the terminal post-commit local failure.
-      s.effect != "committed" or (s.abort == "unneeded" and s.session != "armed"),
-      s.effect != "committed" or not(s.failed) or (
-        s.phase == "failed" and s.cause == "local" and s.aborts == 0 and
-        (if (s.completes > 0) s.session == "disarmed" else s.session == "none")
-      ),
-      s.effect != "commit_unknown" or s.failed,
-      s.phase != "failed" or (s.failed and s.cause != "none"),
-      not(s.failed) or s.cause != "none",
-      s.abort == "unneeded" or (s.failed and s.effect != "committed" and s.aborts == 1),
-      s.failed or not(s.cancelled) or s.phase == "completing" or s.phase == "single_put" or
-        s.phase == "creating" or s.phase == "succeeded"
-    }
+  // Written from the invariants, not from the guards. Each line is broken by at
+  // least one wrong run at the end of this file.
+  pure def identities(s: State): bool = and {
+    s.issued_set == 1.to(s.issued_n),
+    s.issued_n <= MAXP,
+    s.acked_set.subseteq(s.issued_set),
+    s.dead_set.subseteq(s.issued_set),
+    s.acked_set.intersect(s.dead_set) == Set(),
+    s.in_flight == size(s.issued_set.exclude(s.acked_set).exclude(s.dead_set)),
+    s.acked_n == size(s.acked_set),
+    s.in_flight <= s.workers,
+    s.bytes <= s.issued_n * D
+  }
+
+  pure def budgets(s: State): bool = and {
+    1.to(MAXP).forall(i => s.part_tries.get(i) <= RETRIES),
+    s.req_retries <= RETRIES,
+    s.attempts <= RETRIES + 1,
+    s.completes <= RETRIES + 1,
+    s.aborts <= 1
+  }
+
+  // Authorization precedes any activity.
+  pure def permission(s: State): bool = and {
+    s.phase == "init" or s.authorized or (s.phase == "failed" and s.cause == "denied"),
+    s.authorized or (s.issued_n == 0 and s.session == "none" and s.bytes == 0)
+  }
+
+  // An open session or a live part always has somebody who ends it.
+  pure def ownership(s: State): bool = and {
+    s.session != "armed" or s.phase == "parts" or s.phase == "completing" or s.phase == "draining" or s.phase == "aborting",
+    not(terminal(s)) or s.in_flight == 0,
+    s.phase != "aborting" or (s.in_flight == 0 and s.session == "armed" and s.failed),
+    s.phase != "draining" or (s.in_flight > 0 and s.failed),
+    s.session != "unknown" or s.effect == "session_unknown",
+    s.effect != "session_unknown" or (s.session == "unknown" and s.failed)
+  }
+
+  pure def evidence(s: State): bool = and {
+    s.completes == 0 or (s.eof_seen and s.verified),
+    s.completes == 0 or (s.issued_n >= 1 and s.acked_n == s.issued_n),
+    s.phase != "completing" or (not(s.failed) and s.in_flight == 0 and s.session == "armed")
+  }
+
+  // A proven commit never meets cleanup. It is a failure only as the terminal
+  // local failure after the commit.
+  pure def outcome(s: State): bool = and {
+    s.phase != "succeeded" or (not(s.failed) and s.effect == "committed"),
+    s.effect != "committed" or terminal(s),
+    s.effect != "committed" or (if (s.completes > 0) s.session == "disarmed" else s.session == "none"),
+    s.effect != "committed" or not(s.failed) or s.cause == "local",
+    s.effect != "committed" or s.aborts == 0,
+    s.effect != "commit_unknown" or s.failed,
+    s.phase != "failed" or s.failed,
+    not(s.failed) or s.cause != "none",
+    s.abort == "unneeded" or (s.failed and s.aborts == 1),
+    s.failed or not(s.cancelled) or s.phase == "completing" or s.phase == "single_put" or
+      s.phase == "creating" or s.phase == "succeeded"
+  }
+
+  pure def isSafe(s: State): bool = and {
+    identities(s), budgets(s), permission(s), ownership(s), evidence(s), outcome(s)
   }
 
   val safe = isSafe(st)
@@ -632,7 +642,7 @@ module upload {
       .expect(safe and st.phase == "failed" and st.cause == "rejected" and st.abort == "failed" and
               st.effect == "none" and st.aborts == 1)
 
-  // ---- round 2 additions (the thirteen runs above are unchanged)
+  // ---- round 2 additions (the runs above are unchanged)
 
   action idleCancel = advance("cancel", 0, 0, true, false, "ok", "none")
 
@@ -711,4 +721,140 @@ module upload {
       .then(disp(2, 2, true, false)).then(part("part_ack", 2))
       .then(plain("begin_complete")).then(resu("complete_result", "ok"))
       .expect(safe and st.phase == "succeeded" and st.workers == 1 and st.bytes == 4)
+
+  // ---- runs for the operations and causes that no run above reaches
+
+  action localFail(cause: str): bool = advance("local_fail", 0, 0, false, false, "ok", cause)
+
+  // The end of the input is found by an empty read, after a full part.
+  run end_input_run =
+    start(PROBE)
+      .then(authz(true)).then(probe(false)).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(part("part_ack", 1)).then(plain("end_input"))
+      .then(plain("begin_complete")).then(resu("complete_result", "ok"))
+      .expect(safe and st.phase == "succeeded" and st.bytes == 2 and st.issued_n == 1)
+
+  // A failed read with a live part, which then fails too: the first cause stays.
+  // The reply of the abort is lost.
+  run read_failed_run =
+    start(FILE5)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(localFail("source_io"))
+      .then(pfail(1, "exhausted")).then(resu("abort_result", "lost"))
+      .expect(safe and st.phase == "failed" and st.cause == "source_io" and st.abort == "unknown" and
+              st.aborts == 1 and st.dead_set == Set(1))
+
+  // The reader broke its contract before anything was sent: nothing to clean up.
+  run bad_reader_run =
+    start(PROBE)
+      .then(authz(true)).then(localFail("invalid"))
+      .expect(safe and st.phase == "failed" and st.cause == "invalid" and st.session == "none" and
+              st.abort == "unneeded")
+
+  // ------------------------------------------------------------ wrong rules
+
+  // One wrong step after right ones; each breaks one line of the named group.
+  action bent(s: State): bool = all {
+    st' = s, op' = "bent", in_part' = 0, in_n' = 0, in_flag' = false, in_flag2' = false, in_res' = "ok", in_cause' = "none"
+  }
+
+  run wrong_gap_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, issued_set: Set(1, 3), issued_n: 3, in_flight: 2 })).expect(not(identities(st)))
+  run wrong_fourth_part_run = start(PROBE).then(authz(true)).then(probe(false)).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(part("part_ack", 1)).then(disp(2, 2, false, false)).then(part("part_ack", 2))
+    .then(disp(3, 2, false, false)).then(part("part_ack", 3))
+    .then(bent({ ...st, issued_set: 1.to(4), issued_n: 4, in_flight: 1 })).expect(not(identities(st)))
+  run wrong_ack_unsent_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, acked_set: Set(2), acked_n: 1 })).expect(not(identities(st)))
+  run wrong_fail_unsent_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, dead_set: Set(2) })).expect(not(identities(st)))
+  run wrong_ack_and_fail_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(part("part_ack", 1))
+    .then(bent({ ...st, dead_set: Set(1) })).expect(not(identities(st)))
+  run wrong_slot_kept_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, acked_set: Set(1), acked_n: 1 })).expect(not(identities(st)))
+  run wrong_ack_twice_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(part("part_ack", 1))
+    .then(bent({ ...st, acked_n: 2 })).expect(not(identities(st)))
+  run wrong_window_run = start(PROBE1).then(authz(true)).then(probe(false)).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, issued_set: Set(1, 2), issued_n: 2, in_flight: 2, bytes: 4 })).expect(not(identities(st)))
+  run wrong_long_part_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(bent({ ...st, issued_set: Set(1), issued_n: 1, in_flight: 1, bytes: 3 })).expect(not(identities(st)))
+  run wrong_part_retries_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(part("part_retry", 1))
+    .then(bent({ ...st, part_tries: st.part_tries.put(1, 2) })).expect(not(budgets(st)))
+  run wrong_create_retries_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "retryable"))
+    .then(bent({ ...st, req_retries: 2 })).expect(not(budgets(st)))
+  run wrong_extra_send_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "retryable"))
+    .then(bent({ ...st, attempts: 3 })).expect(not(budgets(st)))
+  run wrong_complete_retries_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete")).then(resu("complete_result", "retryable"))
+    .then(bent({ ...st, completes: 3 })).expect(not(budgets(st)))
+  run wrong_abort_twice_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok")).then(plain("cancel")).then(resu("abort_result", "lost"))
+    .then(bent({ ...st, aborts: 2 })).expect(not(budgets(st)))
+  run wrong_denied_goes_on_run = start(FILE5)
+    .then(bent({ ...st, phase: "ready" })).expect(not(permission(st)))
+  run wrong_denied_reads_run = start(PROBE).then(authz(false))
+    .then(bent({ ...st, bytes: 1 })).expect(not(permission(st)))
+  run wrong_no_abort_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok")).then(plain("cancel"))
+    .then(bent({ ...st, phase: "failed" })).expect(not(ownership(st)))
+  run wrong_no_drain_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, failed: true, cause: "cancelled", session: "disarmed", phase: "failed" })).expect(not(ownership(st)))
+  run wrong_abort_early_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false))
+    .then(bent({ ...st, failed: true, cause: "cancelled", phase: "aborting" })).expect(not(ownership(st)))
+  run wrong_drain_forever_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(plain("cancel"))
+    .then(bent({ ...st, acked_set: Set(1), acked_n: 1, in_flight: 0 })).expect(not(ownership(st)))
+  run wrong_lost_create_hidden_run = start(FILE5).then(authz(true)).then(plain("begin_create"))
+    .then(bent({ ...st, session: "unknown", failed: true, cause: "ambiguous", phase: "failed" })).expect(not(ownership(st)))
+  run wrong_lost_create_invented_run = start(FILE5).then(authz(true)).then(plain("begin_create"))
+    .then(bent({ ...st, effect: "session_unknown", failed: true, cause: "rejected", phase: "failed" })).expect(not(ownership(st)))
+  run wrong_unchecked_source_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(bent({ ...st, phase: "completing", completes: 1 })).expect(not(evidence(st)))
+  run wrong_missing_ack_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(check(true))
+    .then(bent({ ...st, phase: "parts", completes: 1 })).expect(not(evidence(st)))
+  run wrong_complete_unarmed_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete"))
+    .then(bent({ ...st, session: "disarmed" })).expect(not(evidence(st)))
+  run wrong_empty_success_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete"))
+    .then(bent({ ...st, phase: "succeeded", session: "disarmed" })).expect(not(outcome(st)))
+  run wrong_commit_goes_on_run = start(SINGLE).then(authz(true)).then(probe(true))
+    .then(bent({ ...st, effect: "committed" })).expect(not(outcome(st)))
+  run wrong_commit_unowned_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete"))
+    .then(bent({ ...st, phase: "succeeded", effect: "committed" })).expect(not(outcome(st)))
+  run wrong_commit_rejected_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete")).then(plain("commit_local"))
+    .then(bent({ ...st, cause: "rejected" })).expect(not(outcome(st)))
+  run wrong_commit_aborted_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete")).then(plain("commit_local"))
+    .then(bent({ ...st, aborts: 1 })).expect(not(outcome(st)))
+  run wrong_doubt_hidden_run = start(FILE3).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 1, true, false)).then(part("part_ack", 1)).then(part("part_ack", 2))
+    .then(check(true)).then(plain("begin_complete"))
+    .then(bent({ ...st, effect: "commit_unknown" })).expect(not(outcome(st)))
+  run wrong_quiet_end_run = start(SINGLE).then(authz(true)).then(probe(true))
+    .then(bent({ ...st, phase: "failed" })).expect(not(outcome(st)))
+  run wrong_no_cause_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(bent({ ...st, failed: true, phase: "aborting" })).expect(not(outcome(st)))
+  run wrong_abort_uncounted_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok")).then(plain("cancel"))
+    .then(bent({ ...st, abort: "succeeded", session: "disarmed", phase: "failed" })).expect(not(outcome(st)))
+  run wrong_cancel_ignored_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(bent({ ...st, cancelled: true })).expect(not(outcome(st)))
 }

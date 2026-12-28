@@ -17,15 +17,13 @@
 // recomputes safety independently of both the model and s3.ctl_safe. Actual
 // values always come from the controller, never from the expected fields.
 //
-// Exit status: 0 when every trace replays, 1 on the first divergence, 2 on
-// usage or decoding errors (malformed trace, unknown operation, bad types).
+// Exit status: 0 when every trace replays, 1 on the first divergence or on a
+// trace that does not decode, 2 on usage, 3 on a leak or a bad free.
 package main
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:os"
-import "core:strconv"
-import "core:strings"
+import q "../../../../quint-odin"
 import s3 "../.."
 
 // Capacities of the model (upload.qnt: MAXP, D, W, RETRIES).
@@ -33,178 +31,6 @@ MODEL_MAXP :: 3
 MODEL_D :: 2
 MODEL_W :: 2
 MODEL_RETRIES :: 1
-
-// Exp is one decoded trace state. Strings are copies owned by the temp arena.
-Exp :: struct {
-	op:                                                        string,
-	in_part, in_n:                                             int,
-	in_flag, in_flag2:                                         bool,
-	in_res, in_cause:                                          string,
-	cfg_mode, mode, phase, session, cause, effect, abort:      string,
-	known, needs_check, authorized, failed, cancelled:         bool,
-	eof_seen, verified, carry:                                 bool,
-	size, issued_n, acked_n, in_flight, bytes:                 int,
-	attempts, req_retries, completes, aborts:                  int,
-	workers:                                                   int,
-	issued_set, acked_set, dead_set:                           u32, // bit i = part i
-	tries:                                                     [32]int,
-}
-
-// ---------------------------------------------------------------------------------------
-// ITF decoding
-// ---------------------------------------------------------------------------------------
-
-Rd :: struct {
-	ok: bool,
-}
-
-as_int :: proc(v: json.Value) -> (n: int, ok: bool) {
-	#partial switch x in v {
-	case json.Integer:
-		return int(x), true
-	case json.Float:
-		if f64(i64(x)) == f64(x) {
-			return int(x), true
-		}
-	case json.Object:
-		if s, is_s := x["#bigint"].(json.String); is_s {
-			return strconv.parse_int(string(s))
-		}
-	}
-	return 0, false
-}
-
-rd_int :: proc(r: ^Rd, o: json.Object, k: string) -> int {
-	n, ok := as_int(o[k])
-	if !ok {
-		r.ok = false
-	}
-	return n
-}
-
-rd_bool :: proc(r: ^Rd, o: json.Object, k: string) -> bool {
-	b, ok := o[k].(json.Boolean)
-	if !ok {
-		r.ok = false
-	}
-	return bool(b)
-}
-
-rd_str :: proc(r: ^Rd, o: json.Object, k: string) -> string {
-	s, ok := o[k].(json.String)
-	if !ok {
-		r.ok = false
-		return ""
-	}
-	// Copy: the parsed document is borrowed.
-	return strings.clone(string(s), context.temp_allocator)
-}
-
-// rd_set decodes {"#set": [ints]} into a bit mask of part numbers 1..30.
-rd_set :: proc(r: ^Rd, o: json.Object, k: string) -> u32 {
-	obj, is_obj := o[k].(json.Object)
-	arr, is_arr := obj["#set"].(json.Array)
-	if !is_obj || !is_arr {
-		r.ok = false
-		return 0
-	}
-	mask: u32
-	for item in arr {
-		n, ok := as_int(item)
-		if !ok || n < 1 || n > 30 {
-			r.ok = false
-			return 0
-		}
-		// A set cannot list an element twice.
-		if mask & (u32(1) << u32(n)) != 0 {
-			r.ok = false
-			return 0
-		}
-		mask |= u32(1) << u32(n)
-	}
-	return mask
-}
-
-// rd_tries decodes {"#map": [[part, count], ...]}.
-rd_tries :: proc(r: ^Rd, o: json.Object, k: string, out: ^[32]int) {
-	obj, is_obj := o[k].(json.Object)
-	arr, is_arr := obj["#map"].(json.Array)
-	if !is_obj || !is_arr {
-		r.ok = false
-		return
-	}
-	seen: u32
-	for item in arr {
-		kv, is_kv := item.(json.Array)
-		if !is_kv || len(kv) != 2 {
-			r.ok = false
-			return
-		}
-		key, kok := as_int(kv[0])
-		val, vok := as_int(kv[1])
-		if !kok || !vok || key < 1 || key > 30 || val < 0 {
-			r.ok = false
-			return
-		}
-		// A map cannot bind a key twice.
-		if seen & (u32(1) << u32(key)) != 0 {
-			r.ok = false
-			return
-		}
-		seen |= u32(1) << u32(key)
-		out[key] = val
-	}
-}
-
-decode_state :: proc(v: json.Value) -> (e: Exp, ok: bool) {
-	top, is_obj := v.(json.Object)
-	if !is_obj {
-		return {}, false
-	}
-	st, is_st := top["st"].(json.Object)
-	if !is_st {
-		return {}, false
-	}
-	r := Rd{ok = true}
-	e.op = rd_str(&r, top, "op")
-	e.in_part = rd_int(&r, top, "in_part")
-	e.in_n = rd_int(&r, top, "in_n")
-	e.in_flag = rd_bool(&r, top, "in_flag")
-	e.in_flag2 = rd_bool(&r, top, "in_flag2")
-	e.in_res = rd_str(&r, top, "in_res")
-	e.in_cause = rd_str(&r, top, "in_cause")
-
-	e.cfg_mode = rd_str(&r, st, "cfg_mode")
-	e.mode = rd_str(&r, st, "mode")
-	e.phase = rd_str(&r, st, "phase")
-	e.session = rd_str(&r, st, "session")
-	e.cause = rd_str(&r, st, "cause")
-	e.effect = rd_str(&r, st, "effect")
-	e.abort = rd_str(&r, st, "abort")
-	e.known = rd_bool(&r, st, "known")
-	e.needs_check = rd_bool(&r, st, "needs_check")
-	e.authorized = rd_bool(&r, st, "authorized")
-	e.failed = rd_bool(&r, st, "failed")
-	e.cancelled = rd_bool(&r, st, "cancelled")
-	e.eof_seen = rd_bool(&r, st, "eof_seen")
-	e.verified = rd_bool(&r, st, "verified")
-	e.carry = rd_bool(&r, st, "carry")
-	e.size = rd_int(&r, st, "size")
-	e.issued_n = rd_int(&r, st, "issued_n")
-	e.acked_n = rd_int(&r, st, "acked_n")
-	e.in_flight = rd_int(&r, st, "in_flight")
-	e.bytes = rd_int(&r, st, "bytes")
-	e.attempts = rd_int(&r, st, "attempts")
-	e.req_retries = rd_int(&r, st, "req_retries")
-	e.completes = rd_int(&r, st, "completes")
-	e.aborts = rd_int(&r, st, "aborts")
-	e.workers = rd_int(&r, st, "workers")
-	e.issued_set = rd_set(&r, st, "issued_set")
-	e.acked_set = rd_set(&r, st, "acked_set")
-	e.dead_set = rd_set(&r, st, "dead_set")
-	rd_tries(&r, st, "part_tries", &e.tries)
-	return e, r.ok
-}
 
 // ---------------------------------------------------------------------------------------
 // Names (the model's string enums)
@@ -302,26 +128,35 @@ res_of :: proc(s: string) -> (r: s3.Xfer_Result, ok: bool) {
 	return .Ok, false
 }
 
+op_name :: proc(op: s3.Ctl_Op) -> string {
+	switch op {
+	case .Authorize: return "authorize"
+	case .Probe: return "probe"
+	case .Begin_Create: return "begin_create"
+	case .Create_Result: return "create_result"
+	case .Dispatch: return "dispatch"
+	case .End_Input: return "end_input"
+	case .Source_Check: return "source_check"
+	case .Overflow: return "overflow"
+	case .Part_Ack: return "part_ack"
+	case .Part_Retry: return "part_retry"
+	case .Part_Fail: return "part_fail"
+	case .Local_Fail: return "local_fail"
+	case .Cancel: return "cancel"
+	case .Begin_Complete: return "begin_complete"
+	case .Complete_Result: return "complete_result"
+	case .Single_Result: return "single_result"
+	case .Abort_Result: return "abort_result"
+	case .Commit_Local: return "commit_local"
+	}
+	return "?"
+}
+
 op_of :: proc(s: string) -> (op: s3.Ctl_Op, ok: bool) {
-	switch s {
-	case "authorize": return .Authorize, true
-	case "probe": return .Probe, true
-	case "begin_create": return .Begin_Create, true
-	case "create_result": return .Create_Result, true
-	case "dispatch": return .Dispatch, true
-	case "end_input": return .End_Input, true
-	case "source_check": return .Source_Check, true
-	case "overflow": return .Overflow, true
-	case "part_ack": return .Part_Ack, true
-	case "part_retry": return .Part_Retry, true
-	case "part_fail": return .Part_Fail, true
-	case "local_fail": return .Local_Fail, true
-	case "cancel": return .Cancel, true
-	case "begin_complete": return .Begin_Complete, true
-	case "complete_result": return .Complete_Result, true
-	case "single_result": return .Single_Result, true
-	case "abort_result": return .Abort_Result, true
-	case "commit_local": return .Commit_Local, true
+	for o in s3.Ctl_Op {
+		if op_name(o) == s {
+			return o, true
+		}
 	}
 	return .Authorize, false
 }
@@ -376,45 +211,6 @@ config_of :: proc(e: ^Exp) -> (cfg: s3.Ctl_Config, ok: bool) {
 // ---------------------------------------------------------------------------------------
 // Comparison
 // ---------------------------------------------------------------------------------------
-
-Rp :: struct {
-	label:  string,
-	index:  int,
-	op:     string,
-	failed: bool,
-}
-
-diverge :: proc(r: ^Rp, field: string, want, got: any) {
-	if r.failed {
-		return
-	}
-	r.failed = true
-	fmt.eprintfln("DIVERGE %s state %d (op %s): %s expected %v, controller has %v", r.label, r.index, r.op, field, want, got)
-}
-
-ne_s :: proc(r: ^Rp, field, want, got: string) {
-	if want != got {
-		diverge(r, field, want, got)
-	}
-}
-
-ne_i :: proc(r: ^Rp, field: string, want, got: int) {
-	if want != got {
-		diverge(r, field, want, got)
-	}
-}
-
-ne_b :: proc(r: ^Rp, field: string, want, got: bool) {
-	if want != got {
-		diverge(r, field, want, got)
-	}
-}
-
-ne_m :: proc(r: ^Rp, field: string, want, got: u32) {
-	if want != got {
-		diverge(r, field, want, got)
-	}
-}
 
 popcount :: proc(m: u32) -> int {
 	n := 0
@@ -519,139 +315,149 @@ independent_safe :: proc(c: ^s3.Ctl) -> bool {
 	return true
 }
 
-compare :: proc(r: ^Rp, e: ^Exp, c: ^s3.Ctl) {
-	ne_s(r, "phase", e.phase, phase_name(c.phase))
-	ne_s(r, "session", e.session, session_name(c.session))
-	ne_s(r, "cause", e.cause, cause_name(c.cause))
-	ne_s(r, "effect", e.effect, effect_name(c.effect))
-	ne_s(r, "abort", e.abort, abort_name(c.abort))
-	ne_s(r, "mode", e.mode, mode_name(c.mode))
-	ne_b(r, "known", e.known, c.cfg.known)
-	ne_i(r, "size", e.size, int(c.cfg.size))
-	ne_b(r, "needs_check", e.needs_check, c.cfg.needs_check)
-	ne_i(r, "workers", e.workers, c.cfg.workers)
-	ne_b(r, "authorized", e.authorized, c.authorized)
-	ne_b(r, "failed", e.failed, c.failed)
-	ne_b(r, "cancelled", e.cancelled, c.cancelled)
-	ne_b(r, "eof_seen", e.eof_seen, c.eof_seen)
-	ne_b(r, "verified", e.verified, c.verified)
-	ne_b(r, "carry", e.carry, c.carry)
-	ne_i(r, "issued_n", e.issued_n, int(c.issued))
-	ne_i(r, "acked_n", e.acked_n, int(c.acked))
-	ne_i(r, "in_flight", e.in_flight, c.in_flight)
-	ne_i(r, "bytes", e.bytes, int(c.bytes))
-	ne_i(r, "attempts", e.attempts, c.attempts)
-	ne_i(r, "req_retries", e.req_retries, c.req_retries)
-	ne_i(r, "completes", e.completes, c.completes)
-	ne_i(r, "aborts", e.aborts, c.aborts)
+PART_OPS :: bit_set[s3.Ctl_Op]{.Dispatch, .Part_Ack, .Part_Retry, .Part_Fail}
+RESULT_OPS :: bit_set[s3.Ctl_Op]{.Create_Result, .Complete_Result, .Single_Result, .Abort_Result}
+
+// other_events tries every event on a copy of the controller, also those that the
+// model does not allow here: a trace alone would not show a guard that lets too
+// much pass. A refused event changes nothing and an accepted one stays safe. The
+// result names the first event for which this is not so.
+other_events :: proc(c: ^s3.Ctl) -> string {
+	parts: [MODEL_MAXP]s3.Ctl_Part
+	tries: [MODEL_MAXP]u32
+	if len(c.parts) > MODEL_MAXP || len(c.part_tries) != len(c.parts) { return "too many parts" }
+	for op in s3.Ctl_Op {
+		for flags in 0 ..< 4 {
+			for res in s3.Xfer_Result {
+				for part in 0 ..= u32(MODEL_MAXP + 1) {
+					for n in 0 ..= u64(MODEL_D + 1) {
+						// Each operation gets only the inputs that it reads.
+						if op != .Dispatch && (n > 0 || flags > 1) { continue }
+						if part > 0 && op not_in PART_OPS { continue }
+						if res != .Ok && op not_in RESULT_OPS { continue }
+						try := c^
+						try.parts, try.part_tries = parts[:len(c.parts)], tries[:len(c.parts)]
+						copy(try.parts, c.parts)
+						copy(try.part_tries, c.part_tries)
+						ev := s3.Ctl_Event{op = op, flag = flags & 1 != 0, flag2 = flags & 2 != 0, part = part, n = n, res = res}
+						good: bool
+						if s3.ctl_apply(&try, ev) {
+							good = independent_safe(&try) && s3.ctl_safe(&try)
+						} else {
+							good = same(&try, c)
+						}
+						if !good { return fmt.tprintf("%v", ev) }
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// same compares two controllers with their parts, not with the addresses of them.
+same :: proc(a, b: ^s3.Ctl) -> bool {
+	if len(a.parts) != len(b.parts) || len(a.part_tries) != len(b.part_tries) { return false }
+	for p, i in a.parts { if p != b.parts[i] { return false } }
+	for n, i in a.part_tries { if n != b.part_tries[i] { return false } }
+	return a.cfg == b.cfg && a.mode == b.mode && a.phase == b.phase && a.session == b.session &&
+		a.authorized == b.authorized && a.failed == b.failed && a.cause == b.cause && a.effect == b.effect &&
+		a.abort == b.abort && a.cancelled == b.cancelled && a.eof_seen == b.eof_seen && a.verified == b.verified &&
+		a.carry == b.carry && a.issued == b.issued && a.acked == b.acked && a.in_flight == b.in_flight &&
+		a.bytes == b.bytes && a.attempts == b.attempts && a.req_retries == b.req_retries &&
+		a.completes == b.completes && a.aborts == b.aborts
+}
+
+compare :: proc(state: ^State, e: Exp, diffs: ^[dynamic]q.Field_Diff) -> bool {
+	c := &state.c
+	q.check_field(diffs, "phase", e.phase, phase_name(c.phase))
+	q.check_field(diffs, "session", e.session, session_name(c.session))
+	q.check_field(diffs, "cause", e.cause, cause_name(c.cause))
+	q.check_field(diffs, "effect", e.effect, effect_name(c.effect))
+	q.check_field(diffs, "abort", e.abort, abort_name(c.abort))
+	q.check_field(diffs, "mode", e.mode, mode_name(c.mode))
+	q.check_field(diffs, "known", e.known, c.cfg.known)
+	q.check_field(diffs, "size", e.size, int(c.cfg.size))
+	q.check_field(diffs, "needs_check", e.needs_check, c.cfg.needs_check)
+	q.check_field(diffs, "workers", e.workers, c.cfg.workers)
+	q.check_field(diffs, "authorized", e.authorized, c.authorized)
+	q.check_field(diffs, "failed", e.failed, c.failed)
+	q.check_field(diffs, "cancelled", e.cancelled, c.cancelled)
+	q.check_field(diffs, "eof_seen", e.eof_seen, c.eof_seen)
+	q.check_field(diffs, "verified", e.verified, c.verified)
+	q.check_field(diffs, "carry", e.carry, c.carry)
+	q.check_field(diffs, "issued_n", e.issued_n, int(c.issued))
+	q.check_field(diffs, "acked_n", e.acked_n, int(c.acked))
+	q.check_field(diffs, "in_flight", e.in_flight, c.in_flight)
+	q.check_field(diffs, "bytes", e.bytes, int(c.bytes))
+	q.check_field(diffs, "attempts", e.attempts, c.attempts)
+	q.check_field(diffs, "req_retries", e.req_retries, c.req_retries)
+	q.check_field(diffs, "completes", e.completes, c.completes)
+	q.check_field(diffs, "aborts", e.aborts, c.aborts)
 	iss, ack, dead := identities(c)
-	ne_m(r, "issued_set", e.issued_set, iss)
-	ne_m(r, "acked_set", e.acked_set, ack)
-	ne_m(r, "dead_set", e.dead_set, dead)
+	q.check_field(diffs, "issued_set", e.issued_set, iss)
+	q.check_field(diffs, "acked_set", e.acked_set, ack)
+	q.check_field(diffs, "dead_set", e.dead_set, dead)
 	for k in 1 ..= MODEL_MAXP {
 		got := 0
 		if k <= len(c.part_tries) {
 			got = int(c.part_tries[k - 1])
 		}
-		ne_i(r, fmt.tprintf("part_tries[%d]", k), e.tries[k], got)
+		q.check_field(diffs, fmt.tprintf("part_tries[%d]", k), e.tries[k], got)
 	}
-	if !s3.ctl_safe(c) {
-		diverge(r, "ctl_safe", true, false)
-	}
-	if !independent_safe(c) {
-		diverge(r, "independent safety", true, false)
-	}
+	q.check_field(diffs, "ctl_safe", true, s3.ctl_safe(c))
+	q.check_field(diffs, "independent safety", true, independent_safe(c))
+	q.check_field(diffs, "other events", "", other_events(c))
+	return len(diffs) == 0
 }
 
 // ---------------------------------------------------------------------------------------
 // Trace driver
 // ---------------------------------------------------------------------------------------
 
-replay_doc :: proc(label: string, data: []u8) -> (code: int) {
-	root, perr := json.parse(data, parse_integers = true)
-	if perr != .None {
-		fmt.eprintfln("%s: unparsable ITF: %v", label, perr)
-		return 2
-	}
-	defer json.destroy_value(root)
-	doc, is_doc := root.(json.Object)
-	states, has_states := doc["states"].(json.Array)
-	if !is_doc || !has_states || len(states) == 0 {
-		fmt.eprintfln("%s: not an ITF trace", label)
-		return 2
-	}
-
-	c: s3.Ctl
-	inited := false
-	defer if inited {
-		s3.ctl_destroy(&c, context.allocator)
-	}
-	for sv, i in states {
-		e, dok := decode_state(sv)
-		if !dok {
-			fmt.eprintfln("%s: state %d does not decode", label, i)
-			return 2
-		}
-		rp := Rp{label = label, index = i, op = e.op}
-		if i == 0 {
-			if e.op != "init" {
-				fmt.eprintfln("%s: the first state must be init, got %q", label, e.op)
-				return 2
-			}
-			cfg, cok := config_of(&e)
-			if !cok {
-				fmt.eprintfln("%s: bad configuration in the init state", label)
-				return 2
-			}
-			if ierr := s3.ctl_init(&c, cfg, context.allocator); ierr != .None {
-				fmt.eprintfln("%s: ctl_init failed: %v", label, ierr)
-				return 2
-			}
-			inited = true
-		} else {
-			if e.op == "init" {
-				fmt.eprintfln("%s: state %d repeats init", label, i)
-				return 2
-			}
-			ev, eok := event_of(&e)
-			if !eok {
-				fmt.eprintfln("%s: state %d has unknown or out-of-range inputs", label, i)
-				return 2
-			}
-			if !s3.ctl_apply(&c, ev) {
-				diverge(&rp, "action accepted", true, false)
-			}
-		}
-		compare(&rp, &e, &c)
-		if rp.failed {
-			fmt.eprintfln("FAIL %s at state %d (op %s)", label, i, e.op)
-			return 1
-		}
-	}
-	fmt.printfln("ok   %s: %d states replayed", label, len(states))
-	return 0
+State :: struct {
+	c:      s3.Ctl,
+	inited: bool,
 }
 
-replay_trace :: proc(path: string) -> int {
-	data, rerr := os.read_entire_file(path, context.allocator)
-	if rerr != nil {
-		fmt.eprintfln("cannot read %s", path)
-		return 2
+apply_init :: proc(s: ^State, act: Action) -> bool {
+	cfg, is_init := act.(s3.Ctl_Config)
+	if !is_init { return false }
+	s.inited = s3.ctl_init(&s.c, cfg, context.allocator) == .None
+	return s.inited
+}
+
+// The model recorded the event as taken, so the controller has to accept it.
+apply_step :: proc(s: ^State, act: Action) -> bool {
+	ev, is_event := act.(s3.Ctl_Event)
+	return is_event && s3.ctl_apply(&s.c, ev)
+}
+
+cleanup :: proc(s: ^State) {
+	if s.inited { s3.ctl_destroy(&s.c, context.allocator) }
+	s^ = {}
+}
+
+action_name :: proc(act: Action) -> string {
+	if ev, is_event := act.(s3.Ctl_Event); is_event { return op_name(ev.op) }
+	return "init"
+}
+
+Driver :: q.Driver(State, Exp, Action)
+
+driver :: proc() -> Driver {
+	return {
+		name            = "s3-multipart",
+		decode_action   = decode_action,
+		decode_expected = decode_expected,
+		apply_init      = apply_init,
+		apply_step      = apply_step,
+		compare         = compare,
+		action_name     = action_name,
+		cleanup         = cleanup,
 	}
-	defer delete(data)
-	return replay_doc(path, data)
 }
 
 main :: proc() {
-	if len(os.args) < 2 {
-		fmt.eprintln("usage: replay TRACE.itf.json...")
-		os.exit(2)
-	}
-	for path in os.args[1:] {
-		code := replay_trace(path)
-		free_all(context.temp_allocator)
-		if code != 0 {
-			os.exit(code)
-		}
-	}
+	os.exit(q.run_cli(driver()))
 }

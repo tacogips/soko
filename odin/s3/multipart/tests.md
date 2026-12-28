@@ -36,29 +36,21 @@ All in `multipart_test.odin` unless noted. Mock additions: `single_mode`, `abort
 | descriptors | `test_file_uploads_do_not_leak_descriptors` | Six file scenarios (success multipart/single, change, part failure, cancel after open, rejected plan) repeated 30 times; open descriptors do not grow. |
 | scopes | `test_concurrent_clients_keep_their_own_scopes` | Two clients with different region/key/secret upload concurrently on two threads; each captured request verifies against its own secret by the independent verifier. |
 | M5, L2 | `upload.qnt` | New runs `commit_local_run`, `commit_local_single_run`, `idle_cancel_create_run`, `idle_cancel_single_run`, `idle_cancel_complete_run`, `cancel_retryable_complete_run`, `cancel_commit_wins_run`, `serial_probe_run`; the thirteen original runs are textually unchanged. `step` is now an `any` of per-operation draws and a repeated no-change `cancel` is not a transition. Model configurations carry `workers`; `PROBE1` has the one slot production uses. |
-| L2 | `replay/` | `commit_local` op, `workers` input, independent checks of retry budgets, `eof_seen`/`verified`, `session == Unknown <-> effect == Session_Unknown`, cleanup/commit exclusion, duplicate set elements and map keys rejected (exit 2); tests `test_commit_local_trace_replays`, `test_idle_cancel_trace_replays`, `test_duplicate_set_and_map_entries_are_malformed`, `test_worker_count_is_validated`, `test_independent_safety_checks_budgets_and_effects`. |
+| L2 | `replay/` | `commit_local` op, `workers` input, independent checks of retry budgets, `eof_seen`/`verified`, `session == Unknown <-> effect == Session_Unknown`, cleanup/commit exclusion, duplicate set elements and map keys rejected; tests `test_commit_local_trace_replays`, `test_idle_cancel_trace_replays`, `test_duplicate_set_and_map_entries_are_malformed`, `test_worker_count_is_validated`, `test_independent_safety_checks_budgets_and_effects`. |
+| later | `replay/traces_test.odin` | The checked-in traces reach every operation, cause, effect and abort value. 6 wrong executors, 8 changed values and 11 damaged traces are caught. |
 | L2 | `Upload.lean` | `size_fits_int`, `counts_fit_int`, `probe_split`, `probe_single_iff`, `probe_consumed`. |
 
-## Commands (repository root, offline, foreground, one log per command)
+## Commands
 
 ```sh
-export MISE_OFFLINE=1
-mkdir -p .raven/s3-multipart
-mise exec -- lean odin/s3/multipart/Upload.lean                      > .raven/s3-multipart/lean.log 2>&1
-mise exec -- raven-quint check odin/s3/multipart/upload.qnt          > .raven/s3-multipart/quint-check.log 2>&1
-mise exec -- quint test odin/s3/multipart/upload.qnt --backend typescript --match '.*_run$' \
-  --out-itf '.raven/s3-multipart/{test}.itf.json'                     > .raven/s3-multipart/quint-test.log 2>&1
-mise exec -- quint run odin/s3/multipart/upload.qnt --invariant=safe --seed=12345 --max-samples=1000 \
-  --max-steps=80 --out-itf=.raven/s3-multipart/sample.itf.json        > .raven/s3-multipart/quint-run.log 2>&1
-mise exec -- odin test odin/s3 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
-  -out:.raven/s3-multipart/s3-tests                                   > .raven/s3-multipart/s3-tests.log 2>&1
-mise exec -- odin test odin/s3/multipart/replay -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
-  -out:.raven/s3-multipart/replay-tests                               > .raven/s3-multipart/replay-tests.log 2>&1
-mise exec -- odin build odin/s3/multipart/replay -out:.raven/s3-multipart/replay > .raven/s3-multipart/replay-build.log 2>&1
-.raven/s3-multipart/replay .raven/s3-multipart/*.itf.json             > .raven/s3-multipart/replay.log 2>&1
+mise run test:multipart
+mise run test:storage
+mise exec -- bin/raven verify odin/s3/multipart
 ```
 
-Also, with the coordinator's task definitions (not edited here): `mise run test:multipart` and `mise run test:storage`. Add `-o:speed` and `-vet -vet-packages:main` variants as the review did (`odin check odin/s3 -vet -no-entry-point`, `odin check odin/s3/multipart/replay -vet`).
+`raven verify` proves `Upload.lean`, runs the 24 right and 35 wrong runs of the
+model, samples 1,000 histories, searches all states with TLC and replays 300
+generated and 24 checked-in traces on the real controller.
 
 The Odin test directory is `.raven/s3/multipart-files` (created by the tests). The coordinator additionally runs `mise run test` and the independent loopback check.
 
@@ -67,8 +59,8 @@ The Odin test directory is `.raven/s3/multipart-files` (created by the tests). T
 | Artifact | Scope | Does not cover |
 | --- | --- | --- |
 | `Upload.lean` | `ceilDiv` (equals (n+d−1)/d, minimal upper bound), D and N feasibility through M×5 GiB, rejection above it, extent adjacency and exact total, positive final length, nonfinal length D, `W×D ≤ B ↔ D ≤ B/W`, u64/u32/int fit hypotheses, a list model of reader fill with a carried probe element (prefix preserved, at most M parts, excess detected without part M+1), boundary examples by `decide`. | State machine, SHA-256, XML, HTTP, OS, threads. |
-| `upload.qnt` | Controller transitions: small capacities (3 parts, D=2, two slots, one retry), out-of-order acks, retry depletion, EOF/carry, source failure, cancellation, ambiguous create/complete, abort outcomes. `safe` is written over issued/acked/dead sets and does not call guards. Runs: `single_run`, `carry_run`, `reverse_run`, `cap_run`, `overflow_run`, `denied_run`, `changed_run`, `retry_run`, `exhausted_run`, `cancel_run`, `lost_create_run`, `lost_complete_run`, `abort_failed_run`. | Real I/O, byte contents, digests, signing. Bounded sampling only checks finite histories. |
-| `replay/` | Applies decoded ITF inputs only (op and inputs) to the real `s3.Ctl` through `ctl_apply`, compares every observable after init and each step, recomputes safety twice (`ctl_safe` and an independent bitmask check), exits 1 on divergence (including a model action the controller rejects) and 2 on malformed input. | Network, files, threads. |
+| `upload.qnt` | Controller transitions: small capacities (3 parts, D=2, two slots, one retry), out-of-order acks, retry depletion, EOF/carry, source failure, cancellation, ambiguous create/complete, abort outcomes. `safe` is written over issued/acked/dead sets and does not call guards. Runs: `single_run`, `carry_run`, `reverse_run`, `cap_run`, `overflow_run`, `denied_run`, `changed_run`, `retry_run`, `exhausted_run`, `cancel_run`, `lost_create_run`, `lost_complete_run`, `abort_failed_run`, those of round 2 above, and `end_input_run`, `read_failed_run` and `bad_reader_run`. Each line of `safe` is broken by a wrong run. | Real I/O, byte contents, digests, signing. TLC is complete for the small capacities only. |
+| `replay/` | Applies decoded ITF inputs only (op and inputs) to the real `s3.Ctl` through `ctl_apply`, compares every observable after init and each step, recomputes safety twice (`ctl_safe` and an independent bitmask check), exits 1 on divergence (including a model action the controller rejects) or on a malformed trace, 2 on usage and 3 on a leak. After each state it also offers every event to a copy of the controller: a refused one must change nothing and an accepted one must stay safe. | Network, files, threads. |
 | `multipart_test.odin` | See the list below. | See "Not covered". |
 
 ## Odin tests in `multipart_test.odin`

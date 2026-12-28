@@ -44,7 +44,7 @@ short entry points. They hold no list of checks of their own.
 | `model` | `check specs/counter.qnt` (TLC). |
 | `replay` | `build replay` and `replay replay (specs/counter.qnt)`. The 10 traces, 30 steps and seed 42 carry over. |
 | `test:quint` freshness and model checks | The two `codegen` entries and the TLC checks for `specs/counter.qnt` and `specs/kv_lease.qnt`. Clean and mutant runs with seed 7, negative codegen, shrinking and tampering remain in the test driver. |
-| `test:signing` formal commands | `proof` entries for `Encoding.lean` and `Sort.lean`, the `sigv4.qnt` model with `inv_all` and its three named runs, and `build` and `replay` entries for `odin/sigv4/replay`. The native signing tests and exported oracle stay. |
+| `test:signing` formal commands | `proof` entries for `Encoding.lean` and `Sort.lean`, the `sigv4.qnt` model with `inv_all`, its four named runs, wrong-rule runs and TLC, and `build` and generated and checked-in `replay` entries for `odin/sigv4/replay`. `test:signing` runs the native tests and the replay mutation controls. The exported oracle stays. |
 | `test:storage-proofs` and `test:s3-replay` formal commands | ObjectFS and S3 `proof` and `model` entries, plus `build` and generated and checked-in `replay` entries for `odin/objectfs/replay` and `odin/s3/replay`. TLC checks `objectfs.qnt`. The native replay tests with their mutation controls stay. |
 | Paged listing | `odin/objectfs/paging/proofs/Paging.lean` extraction, definitions and vectors, `Page.lean` proof, `listing.qnt` simulation and TLC, and generated and checked-in replays with `odin/objectfs/replay_listing`. |
 | S3 requests | `odin/s3/retry/proofs/Retry.lean` extraction, definitions and vectors, `Bounded.lean` proof, `s3.qnt` simulation, wrong-rule runs and TLC, and generated and checked-in replays of real client calls with `odin/s3/replay`. `test:s3-replay` runs the native policy tests and the replay mutation controls. |
@@ -53,13 +53,12 @@ short entry points. They hold no list of checks of their own.
 | Restarted download | `restart` in the extraction and proofs of `odin/s3/retry` (above), `restart.qnt` simulation, wrong-rule runs and TLC, and generated and checked-in replays on `download_file` and `download_file_parallel` with `odin/s3/replay_restart`. `test:restart` runs the replay mutation controls, `test:s3-replay` the native table and `test:parallel` the loopback HTTP cases. |
 | Resumed download | `odin/s3/partial/proofs/Partial.lean` extraction, definitions and vectors, `Frame.lean` proof, `resume.qnt` simulation, wrong-rule runs and TLC, and generated and checked-in replays of several calls of `download_file_parallel` with `odin/s3/replay_resume`. `test:resume` runs the native table, the replay mutation controls and the loopback case with a killed client. |
 | Effect of a failed write | `odin/s3/effect/proofs/Effect.lean` extraction, definitions and vectors, `Honest.lean` proof, `effect.qnt` simulation, wrong-rule runs and TLC, and generated and checked-in replays with `odin/s3/replay_effect`. `test:writes` runs the native rule tests, the replay mutation controls and the loopback HTTP cases. |
-| `test:s3xml` proof and model check | `proof odin/s3xml/proofs/Verified.lean` and `model odin/s3xml/parser.qnt`. The native test still generates and consumes its own 100 traces. |
+| `test:s3xml` proof and model check | `proof odin/s3xml/proofs/Verified.lean`, `parser.qnt` simulation, wrong-rule runs and TLC, and generated and checked-in replays on the phase machine and on `parse_document` with `odin/s3xml/replay`. `test:s3xml` runs the native tests and the replay mutation controls. |
 | Durable file publication | `odin/publish/proofs/Machine.lean` extraction and vectors, `Order.lean` proof, `publish.qnt` simulation and TLC, and generated and checked-in replays on both filesystem executors. `test:publish` exercises the native transition table and replay mutation controls. |
-| `test:multipart` proof and model check | `proof odin/s3/multipart/Upload.lean` and `model odin/s3/multipart/upload.qnt`. The native tests and both replay batches stay in `test:multipart`. |
+| `test:multipart` proof and model check | `proof odin/s3/multipart/Upload.lean`, `upload.qnt` simulation, wrong-rule runs and TLC, and generated and checked-in replays on the upload controller with `odin/s3/multipart/replay`. `test:multipart` runs the replay mutation controls. |
 
 The pinned verifier discovers replay programs through their `quint-odin`
-import. Multipart uses `core:encoding/json`, so its existing
-native replay commands remain necessary. The nested HTTP client keeps
+import, and every model of a Soko package has one. The nested HTTP client keeps
 its own verification and TLS source preparation. IR extraction smoke
 checks continue in `test` because their outputs are generated on demand.
 Raven builds the IR worker with `-o:minimal`, which is Odin's default mode.

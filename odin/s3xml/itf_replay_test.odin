@@ -2,7 +2,6 @@ package s3xml
 
 import "core:encoding/json"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import "core:strconv"
 import "core:testing"
@@ -14,17 +13,11 @@ import "core:testing"
 // compares phase, stack depth, node count, declaration eligibility, root
 // kind and verdict after `init` and after every step.
 //
-// Two sources:
-//   * embedded traces, hand-derived from parser.qnt, always replayed (they
-//     exercise the replayer itself and the limit/mismatch/decl branches);
-//   * quint-generated traces under .raven/s3xml-itf/trace_<n>.itf.json,
-//     replayed when present (see implementation.md for the command). Absent
-//     files are reported, not failed, because .raven output is not checked in.
+// The traces here are embedded and derived by hand from parser.qnt; they test
+// the limit, mismatch and declaration branches. The traces of Quint are replayed
+// by the runner in replay/, on machine_step and on parse_document.
 //
 // Scope: abstract phase machine only; not lexical or memory behaviour.
-
-@(private = "file")
-ITF_DIR :: #directory + "/../../.raven/s3xml-itf"
 
 @(private = "file")
 state_json :: proc(phase, stack: string, nodes: int, fresh: bool, rk: int, verdict, op: string, arg: int) -> string {
@@ -350,22 +343,4 @@ replay_diverges :: proc(trace: string) -> bool {
 		if m.phase != phase {return true}
 	}
 	return false
-}
-
-@(test)
-itf_replay_quint_traces :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	replayed, steps := 0, 0
-	required := #config(XML_ITF_COUNT, 0)
-	for n in 0 ..< required {
-		path := fmt.tprintf("%s/trace_%d.itf.json", ITF_DIR, n)
-		data, err := os.read_entire_file(path, context.temp_allocator)
-		if !testing.expect(t, err == nil, path) {return}
-		got := replay_trace(t, data, path)
-		if got < 0 {return}
-		replayed += 1
-		steps += got
-	}
-	testing.expect_value(t, replayed, required)
-	if required > 0 {testing.expect(t, steps >= required)}
 }

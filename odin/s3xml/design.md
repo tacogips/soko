@@ -66,11 +66,9 @@ Use literal Rust fixture inputs and independently specified expected values or b
 
 - Standalone Lean in `odin/s3xml/proofs/Verified.lean`. Prove the digit guard equivalent to `10*a+d ≤ M` for natural numbers with d < 10 and M ≥ 9, then prove the fold returns exactly the representable decimal value. Prove single-pass entity decoding inverts escaping for XML-valid scalar lists and successful URL decoding never increases byte length. No sorry, admits, new axioms or FFI. Check Odin against the same boundary vectors. These theorems cover pure functions only.
 - Quint in `odin/s3xml/parser.qnt`. Model initial, open, root-closed, accepted and failed phases with bounded name stack, counts, declaration eligibility and root kind. Exercise declaration, whitespace, start, empty, text, close, invalid event and EOF. Record op and inputs from init onward. Check `safe` for bounded counts, matching closes, one complete root before acceptance, absorbing failure and exclusion of Error from success. Use small bounds to reach both sides of limits. Compare independent Odin observables after init and each step, retaining seed and minimized failing trace under `.raven`. Model coverage excludes lexical correctness and memory safety.
-- Proposed foreground commands from the repository root once sources exist, using installed tools offline. Keep binaries, traces and complete logs under `.raven`. Record each exit status alongside its log path after termination. The coordinator owns full-suite execution and task integration.
+- Foreground commands from the repository root, using installed tools offline. Keep binaries, traces and complete logs under `.raven`. Record each exit status alongside its log path after termination. The coordinator owns full-suite execution and task integration.
 
 ```sh
-mise exec -- lean odin/s3xml/proofs/Verified.lean
-mise exec -- quint typecheck odin/s3xml/parser.qnt
-mise exec -- quint run odin/s3xml/parser.qnt --invariant=safe --max-steps=100 --max-samples=10000 --seed=42
-mise exec -- odin test odin/s3xml -out:.raven/s3xml-test
+mise exec -- bin/raven verify odin/s3xml
+mise run test:s3xml
 ```

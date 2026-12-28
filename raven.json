@@ -10,6 +10,10 @@
       {"samples": 1000, "steps": 20, "seed": 12345, "runs": "^(durable|parent_sync_failed|remove|plain_may_tear)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
     ],
+    "odin/s3/multipart/upload.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
+    ],
     "odin/s3/specs/effect.qnt": [
       {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_(lost_is_none|busy_is_refused|sent_is_committed)_run$"}
@@ -34,7 +38,14 @@
       {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(whole|stray|cycle|missing|pages|entries|entries_edge|tokens|size|room|room_edge|spent|gone|garbage)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_(missing_is_done|forgets|late_check|partial)_run$"}
     ],
-    "odin/sigv4/model/sigv4.qnt": {"invariant": "inv_all"},
+    "odin/s3xml/parser.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(nested|declared|error_child|depth|depth_empty|nodes|nodes_edge|mismatch|crossed|late_decl|text_before|text_after|second_root|stray_end|unclosed|nothing|invalid)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
+    ],
+    "odin/sigv4/model/sigv4.qnt": [
+      {"invariant": "inv_all", "runs": "^(tokenIsolation|presignToken|expiry|postSignFailure)Test$", "verify": ["--backend", "tlc"]},
+      {"invariant": "inv_all", "samples": 1, "steps": 10, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
+    ],
     "specs/counter.qnt": {"traces": 10, "steps": 30, "seed": 42, "verify": ["--backend", "tlc"]},
     "specs/kv_lease.qnt": {"verify": ["--backend", "tlc"]}
   },
@@ -42,12 +53,15 @@
     "odin/objectfs/replay": {"models": ["odin/objectfs/model/objectfs.qnt"]},
     "odin/objectfs/replay_listing": {"models": ["odin/objectfs/model/listing.qnt"]},
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
+    "odin/s3/multipart/replay": {"models": ["odin/s3/multipart/upload.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
     "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},
     "odin/s3/replay_restart": {"models": ["odin/s3/specs/restart.qnt"]},
     "odin/s3/replay_resume": {"models": ["odin/s3/specs/resume.qnt"]},
     "odin/s3/replay_walk": {"models": ["odin/s3/specs/walk.qnt"]},
+    "odin/s3xml/replay": {"models": ["odin/s3xml/parser.qnt"]},
+    "odin/sigv4/replay": {"models": ["odin/sigv4/model/sigv4.qnt"]},
     "replay": {"models": ["specs/counter.qnt"]}
   },
   "traces": {

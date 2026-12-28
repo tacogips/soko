@@ -1,16 +1,21 @@
 #+build darwin
 package main
 
-// Tests of the replay driver itself with in-memory ITF documents.
-//   mise exec -- odin test odin/s3/multipart/replay -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-multipart/replay-tests
+// Tests of the replay driver itself with in-memory ITF documents. traces_test.odin
+// replays the checked-in traces.
 
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import q "../../../../quint-odin"
+import tc "../../../tracecheck"
 import s3 "../.."
 
-raw_bytes :: proc(s: string) -> []u8 {
-	return transmute([]u8)s
+// replay_doc returns how a document ends; .None means that it agrees.
+replay_doc :: proc(doc: string) -> q.Failure_Kind {
+	f := tc.run(driver(), doc)
+	defer q.destroy_failure(&f)
+	return f.kind
 }
 
 mask_json :: proc(m: u32) -> string {
@@ -47,9 +52,9 @@ state_json :: proc(e: Exp) -> string {
 	)
 }
 
-doc_json :: proc(states: []Exp) -> []u8 {
+doc_json :: proc(states: []Exp) -> string {
 	sb := strings.builder_make(context.temp_allocator)
-	strings.write_string(&sb, `{"#meta":{"format":"ITF"},"vars":["st"],"states":[`)
+	strings.write_string(&sb, `{"#meta":{"format":"ITF"},"vars":["op","in_part","in_n","in_flag","in_flag2","in_res","in_cause","st"],"states":[`)
 	for s, i in states {
 		if i > 0 {
 			strings.write_string(&sb, ",")
@@ -57,7 +62,7 @@ doc_json :: proc(states: []Exp) -> []u8 {
 		strings.write_string(&sb, state_json(s))
 	}
 	strings.write_string(&sb, "]}")
-	return transmute([]u8)strings.to_string(sb)
+	return strings.to_string(sb)
 }
 
 // Expected states are written by hand from the model's rules, not produced by
@@ -84,7 +89,7 @@ single_trace :: proc() -> [4]Exp {
 @(test)
 test_happy_single_trace_replays :: proc(t: ^testing.T) {
 	tr := single_trace()
-	testing.expect_value(t, replay_doc("happy", doc_json(tr[:])), 0)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.None)
 }
 
 @(test)
@@ -93,23 +98,23 @@ test_denied_trace_replays :: proc(t: ^testing.T) {
 	s1 := s0
 	s1.op, s1.in_flag, s1.phase, s1.failed, s1.cause = "authorize", false, "failed", true, "denied"
 	tr := [2]Exp{s0, s1}
-	testing.expect_value(t, replay_doc("denied", doc_json(tr[:])), 0)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.None)
 }
 
 @(test)
 test_corrupted_expected_state_diverges :: proc(t: ^testing.T) {
 	tr := single_trace()
 	tr[2].phase = "ready" // the controller is in single_put
-	testing.expect_value(t, replay_doc("corrupt-phase", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 	tr = single_trace()
 	tr[3].effect = "none" // a success must report the committed effect
-	testing.expect_value(t, replay_doc("corrupt-effect", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 	tr = single_trace()
 	tr[1].issued_set = u32(1) << 1 // identity the controller never issued
-	testing.expect_value(t, replay_doc("corrupt-set", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 	tr = single_trace()
 	tr[3].tries[2] = 1
-	testing.expect_value(t, replay_doc("corrupt-tries", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 }
 
 @(test)
@@ -118,33 +123,33 @@ test_action_the_controller_rejects_diverges :: proc(t: ^testing.T) {
 	s1 := s0
 	s1.op = "begin_complete" // illegal from init: the model could not have taken it
 	tr := [2]Exp{s0, s1}
-	testing.expect_value(t, replay_doc("rejected-action", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Action_Rejected)
 }
 
 @(test)
-test_malformed_inputs_are_usage_errors :: proc(t: ^testing.T) {
-	testing.expect_value(t, replay_doc("junk", raw_bytes("{not json")), 2)
-	testing.expect_value(t, replay_doc("no-states", raw_bytes(`{"states":[]}`)), 2)
-	testing.expect_value(t, replay_doc("not-object", raw_bytes(`{"states":[1]}`)), 2)
+test_malformed_inputs_are_refused :: proc(t: ^testing.T) {
+	testing.expect_value(t, replay_doc("{not json"), q.Failure_Kind.Parse)
+	testing.expect_value(t, replay_doc(`{"states":[]}`), q.Failure_Kind.Bad_Trace)
+	testing.expect_value(t, replay_doc(`{"states":[1]}`), q.Failure_Kind.Parse)
 
 	tr := single_trace()
 	tr[1].op = "teleport"
-	testing.expect_value(t, replay_doc("unknown-op", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Decode)
 	tr = single_trace()
 	tr[0].op = "authorize"
-	testing.expect_value(t, replay_doc("first-not-init", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Action_Rejected)
 	tr = single_trace()
 	tr[2].op = "init"
-	testing.expect_value(t, replay_doc("repeated-init", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Action_Rejected)
 	tr = single_trace()
 	tr[0].cfg_mode = "bogus"
-	testing.expect_value(t, replay_doc("bad-config", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Decode)
 	tr = single_trace()
 	tr[1].in_res = "maybe"
-	testing.expect_value(t, replay_doc("bad-result", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Decode)
 	tr = single_trace()
 	tr[1].in_part = -1
-	testing.expect_value(t, replay_doc("negative-part", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Decode)
 }
 
 @(test)
@@ -152,9 +157,9 @@ test_bigint_and_missing_fields :: proc(t: ^testing.T) {
 	// part_tries[1] is written as {"#bigint":"0"} by state_json; a document with a
 	// field removed must not decode.
 	tr := single_trace()
-	good := string(doc_json(tr[:]))
+	good := doc_json(tr[:])
 	broken, _ := strings.replace(good, `"carry":false,`, "", 1, context.temp_allocator)
-	testing.expect_value(t, replay_doc("missing-field", raw_bytes(broken)), 2)
+	testing.expect_value(t, replay_doc(broken), q.Failure_Kind.Decode)
 }
 
 @(test)
@@ -187,13 +192,13 @@ test_commit_local_trace_replays :: proc(t: ^testing.T) {
 	s3 := s2
 	s3.op, s3.in_flag, s3.phase, s3.failed, s3.cause, s3.effect = "commit_local", false, "failed", true, "local", "committed"
 	tr := [4]Exp{s0, s1, s2, s3}
-	testing.expect_value(t, replay_doc("commit-local", doc_json(tr[:])), 0)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.None)
 	// A model that claimed cleanup after the commit must diverge.
 	tr[3].abort = "succeeded"
-	testing.expect_value(t, replay_doc("commit-local-abort", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 	tr[3].abort = "unneeded"
 	tr[3].effect = "commit_unknown"
-	testing.expect_value(t, replay_doc("commit-local-unknown", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 }
 
 // A cancellation observed while idle in the retry backoff stops the request.
@@ -209,35 +214,35 @@ test_idle_cancel_trace_replays :: proc(t: ^testing.T) {
 	s4 := s3
 	s4.op, s4.in_flag, s4.in_res, s4.phase, s4.failed, s4.cancelled, s4.cause = "cancel", true, "ok", "failed", true, true, "cancelled"
 	tr := [5]Exp{s0, s1, s2, s3, s4}
-	testing.expect_value(t, replay_doc("idle-cancel", doc_json(tr[:])), 0)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.None)
 	// The same event without the idle flag only records the cancellation.
 	tr[4].in_flag = false
-	testing.expect_value(t, replay_doc("busy-cancel-diverges", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 }
 
 @(test)
 test_duplicate_set_and_map_entries_are_malformed :: proc(t: ^testing.T) {
 	tr := single_trace()
-	good := string(doc_json(tr[:]))
+	good := doc_json(tr[:])
 	dup_set, _ := strings.replace(good, `"issued_set":{"#set":[]}`, `"issued_set":{"#set":[1,1]}`, 1, context.temp_allocator)
 	testing.expect(t, dup_set != good)
-	testing.expect_value(t, replay_doc("dup-set", raw_bytes(dup_set)), 2)
+	testing.expect_value(t, replay_doc(dup_set), q.Failure_Kind.Parse)
 	dup_map, _ := strings.replace(good, `[2,0]`, `[1,0]`, 1, context.temp_allocator)
 	testing.expect(t, dup_map != good)
-	testing.expect_value(t, replay_doc("dup-map", raw_bytes(dup_map)), 2)
+	testing.expect_value(t, replay_doc(dup_map), q.Failure_Kind.Parse)
 }
 
 @(test)
 test_worker_count_is_validated :: proc(t: ^testing.T) {
 	tr := single_trace()
 	tr[0].workers = 0
-	testing.expect_value(t, replay_doc("zero-workers", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Decode)
 	tr = single_trace()
 	tr[0].workers = MODEL_W + 1
-	testing.expect_value(t, replay_doc("too-many-workers", doc_json(tr[:])), 2)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.Decode)
 	tr = single_trace()
 	tr[0].workers = 1 // a different slot budget than the later states claim
-	testing.expect_value(t, replay_doc("workers-mismatch", doc_json(tr[:])), 1)
+	testing.expect_value(t, replay_doc(doc_json(tr[:])), q.Failure_Kind.State_Mismatch)
 }
 
 @(test)
