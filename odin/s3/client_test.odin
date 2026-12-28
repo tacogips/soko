@@ -110,7 +110,7 @@ script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
 	return resp, {}
 }
 
-@(private = "file")
+@(private)
 test_config :: proc() -> Config {
 	cfg := default_config()
 	cfg.endpoint = "http://127.0.0.1:9"
@@ -130,7 +130,7 @@ new_client :: proc(t: ^testing.T, s: ^Script, cfg: Config) -> Client {
 	return c
 }
 
-@(private = "file")
+@(private)
 field_of :: proc(f: []http.Field, name: string) -> string {
 	for x in f { if strings.equal_fold(x.name, name) { return x.value } }
 	return ""
@@ -588,7 +588,7 @@ test_list_prefix_and_failures :: proc(t: ^testing.T) {
 
 TEST_DIR :: ".raven/s3/test-files"
 
-@(private = "file")
+@(private)
 fresh_dir :: proc(name: string) -> string {
 	dir := strings.concatenate({TEST_DIR, "/", name}, context.temp_allocator)
 	os.remove_all(dir)
@@ -596,7 +596,7 @@ fresh_dir :: proc(name: string) -> string {
 	return dir
 }
 
-@(private = "file")
+@(private)
 dir_count :: proc(dir: string) -> int {
 	infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator)
 	if err != nil { return -1 }
@@ -780,10 +780,12 @@ test_config_validation :: proc(t: ^testing.T) {
 	c: Client
 	cfg := test_config()
 	cfg.ca_cert_pem = "-----BEGIN CERTIFICATE-----"
-	testing.expect_value(t, client_init(&c, cfg), Error.Unsupported)
+	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
 	cfg = test_config()
-	cfg.ca_cert_path = "/etc/ca.pem"
-	testing.expect_value(t, client_init(&c, cfg), Error.Unsupported)
+	dir := fresh_dir("config-ca")
+	defer os.remove_all(dir)
+	cfg.ca_cert_path = strings.concatenate({dir, "/missing.pem"}, context.temp_allocator)
+	testing.expect_value(t, client_init(&c, cfg), Error.File_Io)
 	cfg = test_config()
 	cfg.connect_timeout = -1
 	testing.expect_value(t, client_init(&c, cfg), Error.Invalid_Input)
@@ -1193,7 +1195,7 @@ fault_proc :: proc(
 	return f.inner.procedure(f.inner.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-@(private = "file")
+@(private)
 fault_allocator :: proc(f: ^Fault) -> mem.Allocator {
 	return mem.Allocator{procedure = fault_proc, data = f}
 }

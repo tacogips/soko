@@ -13,6 +13,7 @@ foreign import libsystem "system:System.framework"
 O_RDONLY :: c.int(0x0000)
 O_WRONLY :: c.int(0x0001)
 O_RDWR :: c.int(0x0002)
+O_NONBLOCK :: c.int(0x0004)
 O_NOFOLLOW :: c.int(0x0100)
 O_CREAT :: c.int(0x0200)
 O_EXCL :: c.int(0x0800)
@@ -71,6 +72,8 @@ foreign libsystem {
 	sys_write :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
 	@(link_name = "pread")
 	sys_pread :: proc(fd: c.int, buf: rawptr, n: uint, offset: i64) -> int ---
+	@(link_name = "pwrite")
+	sys_pwrite :: proc(fd: c.int, buf: rawptr, n: uint, offset: i64) -> int ---
 	@(link_name = "fsync")
 	sys_fsync :: proc(fd: c.int) -> c.int ---
 	@(link_name = LN_FSTAT)

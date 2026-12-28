@@ -40,3 +40,15 @@ git archive in the sibling Bukko checkout (src/storage, src/domain/object.rs,
 src/config_toml.rs and src/config_toml). Keep generated data in .raven.
 The optional mise run oracle:signing task uses cached Rust build dependencies
 and Python to produce a checked TSV corpus under .raven/signing-oracle.
+
+## S3 transfer parity
+
+| Item | Status |
+| --- | --- |
+| Per-client supplemental CA trust | Implemented in `odin/s3`. Loopback TLS checks cover the configured CA, unrelated CA, absent bundle and wrong host. System-root fallback and its shared deadline are covered by a scripted dialer. |
+| Parallel ranged file downloads | Implemented as opt-in `download_file_parallel`. Native tests cover bounded workers, per-part retries, cancellation, changed objects, and length and digest checks before publication. |
+| Bukko adoption | Open. Bukko needs to forward its CA path and parallel range settings to the new S3 APIs. |
+
+Run `mise run --jobs 2 verify:soko-s3` for the S3 package and loopback
+TLS checks. See [the slice design](docs/migration/port-soko-s3.md) for the
+remaining HTTP integration gaps.

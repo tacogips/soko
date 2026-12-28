@@ -222,7 +222,7 @@ stage_create :: proc(dest: string, allocator: mem.Allocator) -> (s: Stage, err: 
 		cn, ce := cstr(name, allocator)
 		delete(name, allocator)
 		if ce != .None { delete(dest_c, allocator); return s, ce }
-		fd := sys_open(cn, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, c.int(0o600))
+		fd := sys_open(cn, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, c.int(0o600))
 		en := last_errno()
 		if fd >= 0 {
 			s.fd = fd
@@ -253,7 +253,7 @@ stage_close :: proc(s: ^Stage) -> bool {
 stage_discard :: proc(s: ^Stage) -> Error {
 	res := Error.None
 	if s.armed {
-		stage_close(s)
+		if !stage_close(s) { res = .Cleanup_Failed }
 		s.armed = false
 		if sys_unlink(s.path_c) != 0 { res = .Cleanup_Failed }
 	}
@@ -288,4 +288,98 @@ stage_free :: proc(s: ^Stage) {
 	if s.dest_c != nil { delete(s.dest_c, s.allocator) }
 	s.path_c = nil
 	s.dest_c = nil
+}
+
+// Returns an owned, exact-length copy of a regular file. A read beyond the
+// original extent detects growth without increasing the allocation.
+@(private)
+read_bounded_file :: proc(path: string, cap_bytes: int, allocator: mem.Allocator) -> ([]u8, Error) {
+	cp, path_error := cstr(path, allocator)
+	if path_error != .None { return nil, path_error }
+	defer delete(cp, allocator)
+	fd := sys_open(cp, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+	if fd < 0 { return nil, .File_Io }
+	data, err := read_bounded_fd(fd, cap_bytes, allocator)
+	closed := sys_close(fd) == 0
+	if err != .None { return nil, err }
+	if !closed {
+		delete(data, allocator)
+		return nil, .File_Io
+	}
+	return data, .None
+}
+
+@(private = "file")
+read_bounded_fd :: proc(fd: c.int, cap_bytes: int, allocator: mem.Allocator) -> ([]u8, Error) {
+	st: Stat
+	if sys_fstat(fd, &st) != 0 || st.mode & S_IFMT != S_IFREG || st.size < 0 { return nil, .File_Io }
+	if st.size > i64(cap_bytes) { return nil, .Limit }
+	data, ae := make([]u8, int(st.size), allocator)
+	if ae != nil { return nil, .Allocation }
+	valid := false
+	defer if !valid { delete(data, allocator) }
+	for offset := 0; offset < len(data); {
+		n := sys_read(fd, raw_data(data[offset:]), uint(len(data)) - uint(offset))
+		if n < 0 && last_errno() == EINTR { continue }
+		if n <= 0 { return nil, .File_Io }
+		offset += n
+	}
+	extra: u8
+	for {
+		n := sys_read(fd, &extra, 1)
+		if n < 0 && last_errno() == EINTR { continue }
+		if n < 0 { return nil, .File_Io }
+		if n > 0 { return nil, .Limit if st.size == i64(cap_bytes) else .File_Io }
+		break
+	}
+	valid = true
+	return data, .None
+}
+
+@(private)
+stage_length :: proc(stage: ^Stage) -> (u64, Error) {
+	st: Stat
+	if sys_fstat(stage.fd, &st) != 0 || st.size < 0 { return 0, .File_Io }
+	return u64(st.size), .None
+}
+
+// The caller has checked the stage length. It owns the descriptor throughout
+// the read. Invalid_Input signals cancellation.
+@(private)
+stage_sha256 :: proc(stage: ^Stage, length: u64, opts: ^Parallel_Options) -> ([64]u8, Error) {
+	buffer: [SCRATCH_BYTES]u8
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	next_poll: u64
+	for offset := u64(0); offset < length; {
+		if offset >= next_poll {
+			if download_cancelled(opts) { return {}, .Invalid_Input }
+			next_poll = offset + (1 << 20)
+		}
+		count := min(u64(len(buffer)), length - offset, next_poll - offset)
+		n := sys_pread(stage.fd, &buffer, uint(count), i64(offset))
+		if n < 0 && last_errno() == EINTR { continue }
+		if n <= 0 { return {}, .File_Io }
+		sha2.update(&hash, buffer[:n])
+		offset += u64(n)
+	}
+	digest: [32]u8
+	sha2.final(&hash, digest[:])
+	out: [64]u8
+	sigv4.hex_lower(digest[:], out[:])
+	return out, .None
+}
+
+// The caller owns the descriptor and has bounded offset + len(data) by max(i64).
+@(private)
+pwrite_all :: proc(fd: c.int, offset: u64, data: []u8) -> bool {
+	written := 0
+	for written < len(data) {
+		rest := data[written:]
+		n := sys_pwrite(fd, raw_data(rest), uint(len(rest)), i64(offset + u64(written)))
+		if n < 0 && last_errno() == EINTR { continue }
+		if n <= 0 { return false }
+		written += n
+	}
+	return true
 }
