@@ -28,6 +28,15 @@ denied is left out and counted: in `List_Page.omitted`, or through the
 optional `omitted` parameter of `object_list_ids`. Set `strict` to get
 `Access_Denied` instead. A listing is not a snapshot of a changing directory.
 
+`s3.list_all` returns the whole listing or an error with nothing in it. It
+stops at four limits of the client: `max_pages`, `max_entries` (objects and
+common prefixes together), `max_decoded_bytes` and `max_token_bytes`. Reaching
+the page, entry or token limit too early gives `Page_Budget`. An answer larger
+than `max_response_bytes`, or than what is left of the decoded bytes, gives
+`Limit`, because the client stops reading it. A truncated page without a new
+token is an error too. The client trusts the server's statement that a page is
+the last one. See the [design and its limits](docs/migration/soko-page-walk.md).
+
 ## Failed writes
 
 A PUT or DELETE can fail after the server has done the work, for example

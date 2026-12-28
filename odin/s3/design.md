@@ -64,7 +64,7 @@ Gate the sink on one Content-Range matching `bytes first-last/total` with case-i
 
 Expose one owned page unchanged. The Bukko walk omits empty prefix, requests max-keys 1000, retains order and keeps the same bucket and filters. Do not derive allocation sizes from XML counts. Charge every accepted page, including empty ones, against a positive page limit. Also require finite per-response, cumulative decoded byte, entry and retained token byte budgets. Count contents and common prefixes before filtering. Check remaining budgets before growth. HTTP enforces the smaller of response and remaining byte caps for successful pages.
 
-Stop on false IsTruncated even with a stray token. On true require a nonempty unseen next token and remaining budget before another request. Copy the opaque decoded token before page destruction, track exact bytes including any initial cursor and escape once on the next request. Reject cycles, missing tokens and exhaustion explicitly. This tightens Bukko's missing-token termination to avoid reporting an incomplete list as complete. Release accumulated output on failure. With P pages and R retries per request there are at most P × (R+1) exchanges, using separate counters to avoid product overflow.
+Stop on false IsTruncated even with a stray token. On true require a nonempty unseen next token and remaining budget before another request. Copy the opaque decoded token before page destruction, track exact bytes including any initial cursor and escape once on the next request. Reject cycles, missing tokens and exhaustion explicitly. This tightens Bukko's missing-token termination to avoid reporting an incomplete list as complete. Release accumulated output on failure. An answer over the remaining byte room ends with `Limit`, because HTTP stops reading it before the walk sees the page. With P pages and R retries per request there are at most P × (R+1) exchanges, using separate counters to avoid product overflow.
 
 ## Verification obligations
 
@@ -72,7 +72,9 @@ Stop on false IsTruncated even with a stray token. On true require a nonempty un
 
 **Lean on extracted code** in `retry/proofs` proves the retry policy, the waits and the budget of the shipped `retry` package.
 
-**Quint** in `specs/s3.qnt` models one call of `get_object_bytes`, `download_file` or `list_all` as a sequence of exchanges: which failures are repeated and after which wait, where a body may go, the stage and its cleanup, and the page walk. `replay` drives the real client with each trace and compares requests, signatures, sleeps, stages, errors, counters and results. Preserve seed and ITF under `.raven`, shrink divergences and replay before and after fixes. Only confirmed minimized regressions belong in package tests.
+The same in `pages/proofs` proves the page, entry, byte and token budgets and the decision after each page of the shipped `pages` package.
+
+**Quint** in `specs/s3.qnt` models one call of `get_object_bytes`, `download_file` or `list_all` as a sequence of exchanges: which failures are repeated and after which wait, where a body may go, the stage and its cleanup, and the page walk. `replay` drives the real client with each trace and compares requests, signatures, sleeps, stages, errors, counters and results. `specs/walk.qnt` models the page walk alone, with all four budgets and common prefixes, and `replay_walk` drives `Walk` and `list_all` with each trace; see [the page walk design](../../docs/migration/soko-page-walk.md). Preserve seed and ITF under `.raven`, shrink divergences and replay before and after fixes. Only confirmed minimized regressions belong in package tests.
 
 ## Offline acceptance matrix
 

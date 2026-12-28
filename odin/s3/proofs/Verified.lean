@@ -4,7 +4,8 @@ obligations"). No runtime linkage, no `sorry`, no `admit`, no new axioms.
 
 Scope: natural-number models of
   1. range resolution (range.odin: resolve_range),
-  2. the remaining-budget guard (page.odin: budget_ok),
+  2. the remaining-budget guard (page.odin: budget_ok). This covers only the model below. The
+     shipped guard and the whole page decision are proved in ../pages/proofs,
   3. the checked decimal digit step (meta.odin: parse_u64_dec),
   4. the page/retry exchange bound (page.odin and machine.odin: run). This covers only the
      model below. The retry policy is proved on the shipped code in ../retry/proofs, and

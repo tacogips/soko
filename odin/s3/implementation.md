@@ -19,6 +19,17 @@ refuse.
 `replay` runs traces of `specs/s3.qnt` through the public operations. It replaced a runner for
 a separate transition function that the client never called.
 
+## Page walk
+
+`walk_accept` looks for the token among those already used, passes sizes and flags to
+`pages.accept` and writes the counters back. The token's length is charged only after the
+walk owns its copy, so a failed copy leaves `token_bytes` and `seen` as they were.
+`walk_response_cap` and `walk_can_request` are `pages.room` and `pages.may_ask`.
+
+`replay_walk` runs each trace of `specs/walk.qnt` twice: step by step on `Walk`, and as one
+call of `list_all` with a scripted transport. It compares the counters, the room before each
+request, the whole URI, the error, and the objects and prefixes in their order.
+
 ## Round 3: remaining round-2 findings
 
 * **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
@@ -38,7 +49,7 @@ a separate transition function that the client never called.
 | 7 | Missing tests | See `tests.md`. Added: capability defaults, config validation, timeout plumbing, conditional PUT, injection before I/O in both modes, anonymous unsigned requests, 403/304 codes, failure bookkeeping, request id on 200 `<Error>`, local range/destination validation, stage lifecycle with failed rename and failed unlink, empty upload/download, retry cleanup keeping the cause, and allocation-fault sweeps for `stage_create`, `client_init` and `list_all`. |
 | 8 | Hygiene | Stack buffer for the virtual-host name check, leading-zero ports rejected (also in the smoke parser), `validate_received` guards `last == max(u64)`, layout `#assert`s for `Header_Pair` vs `http.Field`. `error_details` now uses `s3xml.parse_error` (the sibling added it). |
 
-Still open from the review, deliberately: the extra Lean theorems (`foldDigits_none`, nonempty wrapper, `resolve_open_exact`), a streaming SHA-256 in `sigv4` (still `core:crypto/sha2` in `files.odin`), and the mixed-case duplicate header and Bukko 3/3/1 + 8 list fixture tests. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
+Still open from the review, deliberately: the extra Lean theorems (`foldDigits_none`, nonempty wrapper, `resolve_open_exact`), a streaming SHA-256 in `sigv4` (still `core:crypto/sha2` in `files.odin`). The mixed-case duplicate header and list fixture tests exist now; see `tests.md`. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
 
 ## Files
 
@@ -49,7 +60,8 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `meta.odin` | Strict read metadata (`parse_object_meta`), ETag, `parse_u64_dec`, the three HTTP date formats with calendar and weekday checks, tolerant `put_etag`, Bukko content-type default. |
 | `status.odin` | `map_status`, `fallback_code`, the wrappers of `retry` (`should_retry`, `retryable_status`, `backoff_ms`, `retry_next`), `Retry_Budget`, `max_exchanges`. |
 | `range.odin` | `resolve_range` (closed, open, suffix), `Range:` formatting, `parse_content_range`, `validate_range_head` (gate before any write), `validate_received`. |
-| `page.odin` | `Walk`: page, entry, decoded-byte and token-byte budgets, cycle and missing-token rejection, `budget_ok`. |
+| `page.odin` | `Walk`: keeps and compares the tokens, asks `pages` about each page; `budget_ok`. |
+| `pages/` | The proved counters and decision of the page walk: page, entry, decoded-byte and token-byte budgets, missing token, cycle. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
 | `files.odin`, `sys_darwin.odin` | Upload snapshot with change detection, stage verification reads and Darwin file bindings. |
@@ -57,7 +69,7 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry policy. |
-| `proofs/Verified.lean`, `specs/s3.qnt` | Standalone proofs and the Quint model. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect and the page walk. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

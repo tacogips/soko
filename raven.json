@@ -18,6 +18,10 @@
       {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)?run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats_412|any_head|endless|unchecked)_run$"}
     ],
+    "odin/s3/specs/walk.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(whole|stray|cycle|missing|pages|entries|entries_edge|tokens|size|room|room_edge|spent|gone|garbage)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_(missing_is_done|forgets|late_check|partial)_run$"}
+    ],
     "odin/sigv4/model/sigv4.qnt": {"invariant": "inv_all"},
     "specs/counter.qnt": {"traces": 10, "steps": 30, "seed": 42, "verify": ["--backend", "tlc"]},
     "specs/kv_lease.qnt": {"verify": ["--backend", "tlc"]}
@@ -28,6 +32,7 @@
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
+    "odin/s3/replay_walk": {"models": ["odin/s3/specs/walk.qnt"]},
     "replay": {"models": ["specs/counter.qnt"]}
   },
   "traces": {

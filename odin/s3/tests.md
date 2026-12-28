@@ -11,6 +11,16 @@ and TLS are outside the replay driver. See [review.md](review.md) for the indepe
 - `request_test.odin`: error bodies over the cap, exactly at the cap, cut and empty, 401 and 416 with and without a code, server text that must not reach `Failure`, a clock that fails on the first or second attempt of eight operations, the attempts of a refused HEAD in both downloads, a capability lost between two attempts, an allocation sweep over a get with one repeat, and the wrappers of `retry` for negative and huge numbers.
 - `test_part_retries_an_oversize_503` and the `Busy_Over_Once` case of `test_parallel_download_retry_and_rollback`: the same answer for a multipart part and a parallel part.
 
+## Page walk
+
+`mise run test:pages` runs the first two:
+
+- `pages/pages_test.odin`: `accept` for every small input against a table with sums in `i128`, and `fits`, `room` and `accept` at both ends of `u64`.
+- `replay_walk/replay_test.odin`: 14 checked-in traces of `specs/walk.qnt`, each replayed on `Walk` and on `list_all`; every prefix of them; each limit met exactly and exceeded; seven wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `page_test.odin`: `Walk` with the largest limits, a negative count and a failed copy or append of a token; a listing of three pages with common prefixes and all filters, its entry budget, a last page that is gone and an allocation sweep; repeated fields in mixed case for HEAD, GET and ranges; range bodies that are too short or too long; a virtual host of 253 and 254 bytes.
+
+Pages of 3/3/1 objects under a prefix and eight objects without one are in `tests/storage/parity_test.odin`, `A->B->A` in `test_list_nonadjacent_token_cycle_cleanup`, and the budgets of one page in `core_test.odin`.
+
 ## Supplemental trust and parallel downloads
 
 `mise run --jobs 2 verify:soko-s3` passed 114 native tests and four loopback
@@ -70,12 +80,11 @@ mise exec -- bin/raven verify odin/s3
 
 ## Still to add
 
-- Mixed-case duplicate headers, virtual-host names over 253 bytes, short/excess range bodies, the Bukko 3/3/1 + 8 list fixture, and `CommonPrefixes`/`A->B->A`/budget cases through `list_all`.
 - Allocation sweeps for `build_target`, `parse_object_meta` and `download_file` alone.
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry policy and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry policy, the budgets and decision of the page walk, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 

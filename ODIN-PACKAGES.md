@@ -37,6 +37,12 @@ sends itself. The runner `odin/s3/replay` drives the public operations of s3
 with scripted hooks and signs each request again with sigv4. It has no
 production callers.
 
+The pure `odin/s3/pages` package counts what a paged listing has used and
+decides what follows each page. It is separate for the same reason. It sees
+sizes only: `Walk` in `odin/s3/page.odin` keeps and compares the tokens. The
+runner `odin/s3/replay_walk` drives `Walk` and `list_all` with the traces of
+one model. It imports s3, http and s3xml and has no production callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -49,6 +55,7 @@ mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay -
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
