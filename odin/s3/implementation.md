@@ -76,7 +76,7 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `pages/` | The proved counters and decision of the page walk: page, entry, decoded-byte and token-byte budgets, missing token, cycle. |
 | `parallel.odin`, `parallel_plan.odin` | `download_file_parallel`: options, workers, part requests and writes, verification and publication. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
-| `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. |
+| `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. A transport hook that wraps the network calls `client_transport` (`machine.odin`), which keeps the configured certificate bundle. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
 | `files.odin`, `sys_darwin.odin` | Upload snapshot with change detection, stage verification reads and Darwin file bindings. |
 | `stage.odin` | Stage ownership and execution of the shared publication machine. |

@@ -4,6 +4,7 @@ package s3
 // exchange of the package goes through send_once. The policy (what is repeated, and after which
 // wait) is the proved package ./retry. ./replay runs traces of specs/s3.qnt through this code.
 
+import "core:mem"
 import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 import "../s3xml"
@@ -420,8 +421,16 @@ do_sleep :: proc(c: ^Client, ms: u64) {
 @(private)
 do_transport :: proc(c: ^Client, req: http.Request) -> (http.Response, http.Failure) {
 	if c.hooks.transport != nil { return c.hooks.transport(c.hooks.user, req, c.allocator) }
+	return client_transport(c, req, c.allocator)
+}
+
+// client_transport sends one request as a client without a transport hook does, with the configured
+// certificate bundle. A transport hook that adds its own thread or time limit calls this, not
+// http.perform, which does not know the bundle. It only reads the client, so another thread may
+// call it as long as the client outlives the call.
+client_transport :: proc(c: ^Client, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
 	if c.trust != nil {
-		return http.perform_with(req, {user = c.trust, dial = trust_dial}, c.allocator)
+		return http.perform_with(req, {user = c.trust, dial = trust_dial}, allocator)
 	}
-	return http.perform(req, c.allocator)
+	return http.perform(req, allocator)
 }

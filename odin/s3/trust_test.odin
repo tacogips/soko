@@ -135,3 +135,27 @@ test_ca_bundle_dial_fallback :: proc(t: ^testing.T) {
 		if fixture.tls && e == .None { testing.expect_value(t, conn.start, Maybe(i64)(initial)) }
 	}
 }
+
+@(test)
+test_transport_hook_keeps_ca_bundle :: proc(t: ^testing.T) {
+	log := Dial_Log{errors = {.Connect, .None}, phases = {.Dial, .Handshake}}
+	trust := Trust{dial = record_trust_dial, tick = proc() -> i64 {
+		// lifetime: the test case owns the context log through do_transport.
+		return (^Dial_Log)(context.user_ptr).tick
+	}}
+	client := Client{trust = &trust, allocator = context.allocator}
+	client.hooks = {user = &client, transport = proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
+		// lifetime: the test case owns the client through do_transport.
+		return client_transport((^Client)(user), req, allocator)
+	}}
+	// lifetime: this invocation owns the context log.
+	saved_user := context.user_ptr
+	context.user_ptr = &log
+	// The reserved name keeps a transport that ignores the bundle away from any real server.
+	response, failure := do_transport(&client, http.new_request(.GET, "https://bucket.invalid/key"))
+	context.user_ptr = saved_user
+	if failure.err == .None { http.response_destroy(&response) }
+	testing.expect_value(t, failure.err, http.Error.Connect)
+	testing.expect_value(t, log.calls, 1)
+	testing.expect(t, log.stores[0] == rawptr(&trust.store), "the hook dials with the configured bundle")
+}
