@@ -223,6 +223,11 @@ Failure :: struct {
 	digest_mismatch: bool,
 	part_number: u64, // one-based, zero when no part failed
 	published: bool, // the destination changed before a durability error
+	// PUT and DELETE: what this call may have done to the object. Unknown means that a request
+	// may have been carried out although its answer was lost or temporary; Committed that the
+	// server accepted one although the call failed. Always None for operations that only read.
+	effect: Write_Effect,
+	source_changed: bool, // put_object_file: the file changed while it was copied, nothing was sent
 }
 
 failure_destroy :: proc(f: ^Failure) {

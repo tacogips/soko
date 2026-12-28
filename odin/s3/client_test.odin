@@ -20,6 +20,7 @@ Step :: struct {
 	fields: []http.Field,
 	body:   string,
 	fail:   http.Error,
+	phase:  Maybe(http.Phase), // of a failure; nil is Handshake, so nothing was sent
 }
 
 Captured :: struct {
@@ -41,7 +42,7 @@ Script :: struct {
 	clock_at: int,
 }
 
-@(private = "file")
+@(private)
 script_clock :: proc(user: rawptr) -> (i64, bool) {
 	s := (^Script)(user)
 	if len(s.clocks) == 0 { return 1767225600, true }
@@ -50,14 +51,14 @@ script_clock :: proc(user: rawptr) -> (i64, bool) {
 	return s.clocks[i], true
 }
 
-@(private = "file")
+@(private)
 script_sleep :: proc(user: rawptr, ms: u64) {
 	s := (^Script)(user)
 	if cap(s.sleeps) == 0 {s.sleeps = make([dynamic]u64, 0, 8, context.temp_allocator)}
 	append(&s.sleeps, ms)
 }
 
-@(private = "file")
+@(private)
 script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
 	s := (^Script)(user)
 	ta := context.temp_allocator
@@ -67,6 +68,15 @@ script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
 	if b, ok := req.source.([]u8); ok {
 		cap.body = make([]u8, len(b), ta)
 		copy(cap.body, b)
+	} else if region, is_file := req.source.(http.File_Region); is_file {
+		cap.body = make([]u8, int(region.length), ta)
+		at := 0
+		for at < len(cap.body) {
+			rest := cap.body[at:]
+			n := sys_pread(region.fd, raw_data(rest), uint(len(rest)), i64(region.offset) + i64(at))
+			if n <= 0 { return {}, http.Failure{err = .File_Io, phase = .Send} }
+			at += n
+		}
 	}
 	if len(s.captured) == 0 {s.captured = make([dynamic]Captured, 0, 8, ta)}
 	append(&s.captured, cap)
@@ -74,7 +84,7 @@ script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
 
 	step := s.steps[min(s.next, len(s.steps) - 1)]
 	s.next += 1
-	if step.fail != .None { return {}, http.Failure{err = step.fail, phase = .Handshake} }
+	if step.fail != .None { return {}, http.Failure{err = step.fail, phase = step.phase.? or_else .Handshake, status = step.status} }
 
 	head := http.Head{status = step.status}
 	head.raw = make([]u8, 1, allocator)
@@ -91,11 +101,11 @@ script_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocat
 	if req.method == .HEAD { body = nil }
 	if e, has := dec.expected.?; has && e != u64(len(body)) {
 		http.head_destroy(&head, allocator)
-		return {}, http.Failure{err = .Length_Mismatch, phase = .Head}
+		return {}, http.Failure{err = .Length_Mismatch, phase = .Head, status = step.status}
 	}
 	if u64(len(body)) > dec.limit {
 		http.head_destroy(&head, allocator)
-		return {}, http.Failure{err = .Limit, phase = .Body}
+		return {}, http.Failure{err = .Limit, phase = .Body, status = step.status}
 	}
 	resp := http.Response{head = head, count = u64(len(body)), allocator = allocator}
 	if dec.action == .File {

@@ -47,6 +47,7 @@ Client :: struct {
 	idle_to:     time.Duration,
 	hooks:       Hooks,
 	stage_fault: ^Stage_Fault, // borrowed test hook for file downloads
+	snapshot_fault: ^Snapshot_Fault, // borrowed test hook for file uploads, used on the calling thread
 	trust:       ^Trust, // lifetime: owned by this Client until client_destroy
 }
 
@@ -505,6 +506,7 @@ Run_Info :: struct {
 	attempts: int,
 	retries:  int,
 	now:      i64,
+	effect:   Write_Effect, // PUT and DELETE only
 }
 
 // Prev remembers the retryable failure of the previous attempt so a failing
@@ -537,6 +539,8 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 	attempts := 0
 	prev: Prev
 	info^ = {}
+	// set_fail clears the struct, so the effect is added on every way out.
+	defer if err != .None && fail != nil { fail.effect = info.effect }
 	for {
 		info.attempts = attempts
 		info.retries = budget.used
@@ -582,6 +586,7 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 		if signed.headers != nil { sigv4.signed_head_destroy(&signed) }
 
 		if hf.err != .None {
+			add_reply(info, s.op, reply_of_failure(hf))
 			e, kind := classify_http(hf.err, s.gate)
 			if should_retry(kind, hf.status, "", s.replayable, budget.remaining) {
 				prev_set(&prev, e, hf.status, "", "")
@@ -594,11 +599,13 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 
 		status := r.head.status
 		if is_success_status(status) {
+			add_reply(info, s.op, reply_of_status(status, ""))
 			info.retries = budget.used
 			return r, .None
 		}
 
 		d := error_details(c, s.op, s.method, &r)
+		add_reply(info, s.op, reply_of_status(status, d.code))
 		e := map_status(s.op, status, d.code)
 		if should_retry(.Status, status, d.code, s.replayable, budget.remaining) {
 			prev_set(&prev, e, status, d.code, d.rid)
@@ -879,12 +886,13 @@ put_object_bytes :: proc(
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
 	res, pe := put_finish(c, &r, u64(len(data)), hex)
-	if pe != .None { return {}, set_fail(c, fail, .Put_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
+	if pe != .None { return {}, fail_after_write(c, fail, .Put_Object, pe, r.head.status, &info) }
 	return res, .None
 }
 
 // put_object_file uploads a regular file through a private snapshot so the
-// reported digest always matches the bytes sent, even if the source changes.
+// reported digest always matches the bytes sent. A source that changes while it is
+// copied is refused with File_Io and Failure.source_changed; later changes do no harm.
 // Every header and the target are validated before the source is opened.
 put_object_file :: proc(
 	c: ^Client,
@@ -901,8 +909,12 @@ put_object_file :: proc(
 	if te != .None { return {}, set_fail(c, fail, .Put_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
 
-	snap, se := snapshot_file(path, c.max_upload, c.scratch_dir, c.allocator)
-	if se != .None { return {}, set_fail(c, fail, .Put_Object, se, 0, "", "", 0) }
+	snap, se := snapshot_file(path, c.max_upload, c.scratch_dir, c.allocator, c.snapshot_fault)
+	if se != .None {
+		set_fail(c, fail, .Put_Object, se, 0, "", "", 0)
+		if fail != nil { fail.source_changed = snap.source_changed }
+		return {}, se
+	}
 	defer snapshot_close(&snap)
 
 	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
@@ -916,7 +928,7 @@ put_object_file :: proc(
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
 	res, pe := put_finish(c, &r, snap.length, snap.digest)
-	if pe != .None { return {}, set_fail(c, fail, .Put_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
+	if pe != .None { return {}, fail_after_write(c, fail, .Put_Object, pe, r.head.status, &info) }
 	return res, .None
 }
 

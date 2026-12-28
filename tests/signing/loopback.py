@@ -146,8 +146,8 @@ class Objects(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def server(page_cap=None, tokens=()):
-    with HTTPServer(("127.0.0.1", 0), Objects) as srv:
+def server(page_cap=None, tokens=(), handler=Objects):
+    with HTTPServer(("127.0.0.1", 0), handler) as srv:
         srv.objects = {}
         srv.events = []
         srv.cursors = {}

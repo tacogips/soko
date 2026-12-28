@@ -28,6 +28,19 @@ denied is left out and counted: in `List_Page.omitted`, or through the
 optional `omitted` parameter of `object_list_ids`. Set `strict` to get
 `Access_Denied` instead. A listing is not a snapshot of a changing directory.
 
+## Failed writes
+
+A PUT or DELETE can fail after the server has done the work, for example
+when only the answer is lost. `s3.Failure.effect` says what the call may
+have done to the object: `None` (nothing), `Unknown` (perhaps) or
+`Committed` (the server accepted the write, although the call failed).
+With `Unknown` or `Committed`, a "precondition failed" or "not found" answer
+may be the result of an earlier attempt of the same call.
+
+`put_object_file` refuses a file that changes while it is copied, with
+`File_Io` and `Failure.source_changed`, and sends nothing. See the
+[design and its limits](docs/migration/soko-write-effect.md).
+
 ## Durable file publication
 
 Set `durable = true` on S3 download options or pass it to objectfs

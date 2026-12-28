@@ -10,6 +10,10 @@
       {"samples": 1000, "steps": 20, "seed": 12345, "runs": "^(durable|parent_sync_failed|remove|plain_may_tear)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
     ],
+    "odin/s3/specs/effect.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_(lost_is_none|busy_is_refused|sent_is_committed)_run$"}
+    ],
     "odin/sigv4/model/sigv4.qnt": {"invariant": "inv_all"},
     "specs/counter.qnt": {"traces": 10, "steps": 30, "seed": 42, "verify": ["--backend", "tlc"]},
     "specs/kv_lease.qnt": {"verify": ["--backend", "tlc"]}
@@ -18,6 +22,8 @@
     "odin/objectfs/replay": {"models": ["odin/objectfs/model/objectfs.qnt"]},
     "odin/objectfs/replay_listing": {"models": ["odin/objectfs/model/listing.qnt"]},
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
+    "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
+    "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
     "replay": {"models": ["specs/counter.qnt"]}
   },
   "traces": {

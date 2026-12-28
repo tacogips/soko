@@ -57,6 +57,49 @@ File_Snapshot :: struct {
 	fd:     c.int,
 	length: u64,
 	digest: [64]u8, // lowercase hex
+	source_changed: bool, // set with File_Io when the source changed while it was copied
+}
+
+Snapshot_Step :: enum {
+	None,
+	Block, // after each copied block
+	Probe, // before the read that looks for growth
+	Stat, // before the last fstat
+}
+
+// Snapshot_Fault is a test hook. It and `user` are borrowed for one call and used on the
+// calling thread. `fail` makes the probe or the last fstat report an I/O error.
+Snapshot_Fault :: struct {
+	on_step: proc(user: rawptr, step: Snapshot_Step, copied: u64),
+	user:    rawptr,
+	fail:    Snapshot_Step,
+}
+
+@(private = "file")
+snapshot_step :: proc(f: ^Snapshot_Fault, step: Snapshot_Step, copied: u64) -> (ok: bool) {
+	if f == nil { return true }
+	if f.on_step != nil { f.on_step(f.user, step, copied) }
+	return f.fail != step
+}
+
+// source_unchanged looks for a change after the first `before.size` bytes were copied:
+// growth, or another size or modification time. A write that keeps both is not seen.
+@(private = "file")
+source_unchanged :: proc(src: c.int, before: Stat, fault: ^Snapshot_Fault) -> (same: bool, err: Error) {
+	copied := u64(before.size)
+	if !snapshot_step(fault, .Probe, copied) { return false, .File_Io }
+	extra: u8
+	for {
+		n := sys_read(src, &extra, 1)
+		if n < 0 && last_errno() == EINTR { continue }
+		if n < 0 { return false, .File_Io }
+		if n > 0 { return false, .None }
+		break
+	}
+	if !snapshot_step(fault, .Stat, copied) { return false, .File_Io }
+	after: Stat
+	if sys_fstat(src, &after) != 0 { return false, .File_Io }
+	return after.size == before.size && after.mtim == before.mtim, .None
 }
 
 snapshot_close :: proc(s: ^File_Snapshot) {
@@ -65,13 +108,15 @@ snapshot_close :: proc(s: ^File_Snapshot) {
 }
 
 // snapshot_file copies a regular source file (at most max_bytes) into a
-// private snapshot in scratch_dir and hashes it. Short reads, oversize or
-// snapshot failures are errors; nothing is left behind.
+// private snapshot in scratch_dir and hashes it. Oversize and snapshot failures are errors.
+// A source that shrinks, grows or is rewritten during the copy gives File_Io with
+// source_changed. On every error the descriptor is -1 and nothing is left behind.
 snapshot_file :: proc(
 	path: string,
 	max_bytes: u64,
 	scratch_dir: string,
 	allocator: mem.Allocator,
+	fault: ^Snapshot_Fault = nil,
 ) -> (snap: File_Snapshot, err: Error) {
 	snap.fd = -1
 	cp := cstr(path, allocator) or_return
@@ -128,11 +173,21 @@ snapshot_file :: proc(
 			if last_errno() == EINTR { continue }
 			return snap, .File_Io
 		}
-		if n == 0 { return snap, .File_Io } // short read: the source shrank
+		if n == 0 { // the source shrank
+			snap.source_changed = true
+			return snap, .File_Io
+		}
 		chunk := scratch[:n]
 		if !write_all_fd(fd, chunk) { return snap, .File_Io }
 		sha2.update(&ctx, chunk)
 		copied += u64(n)
+		if !snapshot_step(fault, .Block, copied) { return snap, .File_Io }
+	}
+	same, check_error := source_unchanged(src, st, fault)
+	if check_error != .None { return snap, check_error }
+	if !same {
+		snap.source_changed = true
+		return snap, .File_Io
 	}
 	sum: [32]u8
 	sha2.final(&ctx, sum[:])

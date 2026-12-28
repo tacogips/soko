@@ -79,9 +79,8 @@ mise exec -- quint run odin/s3/specs/s3.qnt --invariant=safe --seed=42 --max-sam
 
 ## Still to add
 
-- Add a replay that drives the real client rather than `machine.odin`.
-- Loopback tests driving `put_object_file`/`download_file` through the real `http.perform`; source mutation and shrinking mid-copy; descriptor-count balance.
-- 1 MiB / 1 MiB + 1 error-body cap, malformed non-2xx XML, 401/416 with and without `<Code>`, secret-bearing `<Message>` exclusion, mixed-case duplicate headers, `Clock` returning false, virtual-host names over 253 bytes, short/excess range bodies, the Bukko 3/3/1 + 8 list fixture, and `CommonPrefixes`/`A->B->A`/budget cases through `list_all`.
+- Extend the replay of the real client (`replay_effect`, PUT and DELETE only) to GET, download and list.
+- 1 MiB / 1 MiB + 1 error-body cap, malformed non-2xx XML, 401/416 with and without `<Code>`, secret-bearing `<Message>` exclusion, mixed-case duplicate headers, virtual-host names over 253 bytes, short/excess range bodies, the Bukko 3/3/1 + 8 list fixture, and `CommonPrefixes`/`A->B->A`/budget cases through `list_all`.
 - Allocation sweeps for `build_target`, `parse_object_meta`, `get_object_bytes` and `download_file`.
 
 ## Coverage limits
@@ -96,3 +95,16 @@ cleanup and allocation failure. It exercises single GET and three-part
 parallel publication. The signed loopback storage round trip downloads both
 whole and ranged files with durability enabled. The shared Quint replay
 advances the real stage executor through one operation at a time.
+
+## Effect of a failed write
+
+`mise run test:writes` runs the parts outside this package:
+
+- `effect/effect_test.odin`: `judge` for statuses 0 to 999 with all flags, and all 12 cells of `add`.
+- `replay_effect`: seven checked-in Quint traces, each one real call of `put_object_bytes` or `delete_object`, and five wrong executors that must be caught in a named field.
+- `tests/signing/writes.py` with `tests/writes`: real files over real HTTP, with lost and cut answers, a closed port and interrupted downloads.
+
+`write_effect_test.odin` in this package covers the error, the attempts and the effect of
+each kind of failure, operations that only read, requests that were never sent, local
+failures after a lost reply, and a source that changes at each step of the copy. It checks
+that no scratch file and no descriptor is left, also in an allocation sweep.

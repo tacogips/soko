@@ -24,6 +24,12 @@ its core fragment has no strings. `objectfs` keeps the key comparison. The
 runners `odin/objectfs/replay` and `odin/objectfs/replay_listing` import
 objectfs and have no production callers.
 
+The pure `odin/s3/effect` package decides what a failed PUT or DELETE may have
+done, from the evidence of each attempt. It is separate because Raven extracts
+whole packages. `odin/s3` translates HTTP failures and answers into that
+evidence. The runner `odin/s3/replay_effect` imports s3 and has no production
+callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -35,6 +41,7 @@ mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-
 mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 ```

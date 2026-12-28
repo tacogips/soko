@@ -65,7 +65,8 @@ Still open from the review, deliberately: Quint ITF trace replay and guarded `st
 | `range.odin` | `resolve_range` (closed, open, suffix), `Range:` formatting, `parse_content_range`, `validate_range_head` (gate before any write), `validate_received`. |
 | `page.odin` | `Walk`: page, entry, decoded-byte and token-byte budgets, cycle and missing-token rejection, `budget_ok`. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), the per-attempt sign/exchange/retry loop, and the operations below. |
-| `files.odin`, `sys_darwin.odin` | Upload snapshot, stage verification reads and Darwin file bindings. |
+| `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
+| `files.odin`, `sys_darwin.odin` | Upload snapshot with change detection, stage verification reads and Darwin file bindings. |
 | `stage.odin` | Stage ownership and execution of the shared publication machine. |
 | `machine.odin` | Pure transition function mirroring `specs/s3.qnt`. |
 | `proofs/Verified.lean`, `specs/s3.qnt` | Standalone proofs and the Quint model. |
@@ -132,7 +133,7 @@ Scope of what was verified in round 2 (Lean 75 theorems with standard axioms onl
 * **Lean.** Scope: range resolution, budget guard, decimal digit step and fold, and the `P * (R+1)` exchange bound. Signing, parsing and OS behavior are out of scope.
 * **Quint.** Mirrors `machine.odin` action for action. The Odin exhaustive search `test_machine_exhaustive_safety` explores the same bounds, independently of Quint. ITF replay is written in round 3 (`replay/`) and is unrun; see Round 3.
 * **Tests that touch the filesystem** write under `.raven/s3/test-files/`.
-* **Not covered by tests:** allocation-failure injection at each ownership transfer, source-file mutation between snapshot and send, failed `close`/`rename`/`unlink` injection (the model covers them, the Odin code paths do not have injection tests), real TLS, and real HTTP timeouts.
+* **Not covered by tests:** allocation-failure injection at each ownership transfer, failed `close`/`rename`/`unlink` injection (the model covers them, the Odin code paths do not have injection tests), real TLS, and real HTTP timeouts.
 
 Model coverage and proof scope are separate: the proofs cover only the four pure algorithms above; the Quint model covers control flow with opaque digests; neither covers lexical parsing, TLS or file-system behavior.
 
@@ -144,3 +145,19 @@ destination parent descriptor for creation, cleanup and rename. Publication
 starts only after transfer validation and, for ranged workers, after all
 workers join. The transfer reports the shared machine's outcome through
 `result.durable` on success or `Failure.published` after a post-rename error.
+
+## Effect of a failed write
+
+`run` adds one reply to `Run_Info.effect` after every return of the transport
+for `Put_Object` and `Delete_Object`, before it decides about a retry. One
+`defer` copies the effect into `Failure` on every error return, including
+clock, signing and allocation failures before a later attempt.
+`fail_after_write` does the same when the result of an accepted PUT cannot be
+built. An answer that the retry policy would repeat counts as unknown, also
+when no retry is left. `run_once` and multipart uploads are not changed:
+`Upload_Failure` keeps its own report.
+
+`snapshot_file` probes for one byte past the first size and compares size and
+modification time with a second `fstat`. A rewrite that keeps both is not
+seen; the bytes sent still match the reported digest.
+`Client.snapshot_fault` is a test hook and nil in normal use.
