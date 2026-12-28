@@ -21,6 +21,9 @@ Parallel_Options :: struct {
 	durable: bool,
 	range: Maybe(Range_Spec), // nil: the whole object
 	restarts: int, // new rounds allowed after the object changed, up to MAX_DOWNLOAD_RESTARTS
+	// Keep the parts of a failed or killed call beside dest, and go on with them in the next one.
+	// Then everything but an empty object goes by parts. download_discard removes what is left.
+	resume: bool,
 }
 
 @(private)
@@ -47,5 +50,6 @@ resolve_parallel_options :: proc(opts: Parallel_Options, min_part: u64) -> (Para
 
 @(private)
 use_parts :: proc(length: u64, opts: Parallel_Options) -> bool {
+	if opts.resume { return length > 0 }
 	return length > opts.parallel_above && length > opts.part_size
 }

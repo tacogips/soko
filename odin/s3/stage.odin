@@ -23,6 +23,9 @@ Stage_Fault :: struct {
 	deny_cleanup: bool,
 	sync: disk.Sync_Proc,
 	on_stage: proc(user: rawptr, stage: ^Stage),
+	on_lock: proc(user: rawptr), // the table of a download with `resume` is open and not locked yet
+	on_table: proc(user: rawptr, fd: c.int), // the table is locked, and the data file is open
+	on_reuse: proc(user: rawptr, index, done: u64), // on a worker, before each block read from the data file
 	user: rawptr,
 }
 
@@ -75,20 +78,18 @@ mkdir_all :: proc(dir: string, allocator: mem.Allocator) -> Error {
 	return .None
 }
 
-// stage_create ensures the parent exists and exclusively creates a unique
-// stage beside dest. It never opens or truncates dest. Every allocation for
-// the stage happens before its file exists or is released by the same call.
-stage_create :: proc(
-	dest: string, allocator: mem.Allocator, durable := false, fault: ^Stage_Fault = nil,
-) -> (Stage, Error) {
+// stage_prepare checks dest and ensures that its parent exists. The stage has no file yet; end it
+// with stage_release. On an error nothing is held.
+@(private)
+stage_prepare :: proc(dest: string, allocator: mem.Allocator, durable: bool, fault: ^Stage_Fault) -> (Stage, Error) {
 	s := Stage{fd = -1, allocator = allocator, parent_fd = -1, pub = publish.begin_replace(durable), fault = fault}
 	if !valid_dest(dest) { return s, .Invalid_Input }
 	dir, _ := split_parent(dest)
 	dest_c, dest_error := cstr(dest, allocator)
 	if dest_error != .None { return s, dest_error }
 	s.dest_c = dest_c
-	created := false
-	defer if !created { stage_free(&s) }
+	ready := false
+	defer if !ready { stage_free(&s) }
 	if e := mkdir_all(dir, allocator); e != .None { return {}, e }
 	if durable {
 		dir_c, e := cstr(dir, allocator)
@@ -97,21 +98,35 @@ stage_create :: proc(
 		delete(dir_c, allocator)
 		if e != .None { return {}, e }
 	}
+	ready = true
+	return s, .None
+}
 
+// stage_sibling returns the owned path of a file beside dest, which is valid.
+@(private)
+stage_sibling :: proc(dest, prefix, suffix: string, allocator: mem.Allocator) -> (cstring, Error) {
+	dir, _ := split_parent(dest)
 	bare := dir == "." && !strings.has_prefix(dest, "./")
-	sep := "" if dir == "/" else "/"
+	sep := "" if dir == "/" || bare else "/"
+	name, ne := strings.concatenate({"" if bare else dir, sep, prefix, suffix}, allocator)
+	if ne != nil { return nil, .Allocation }
+	defer delete(name, allocator)
+	return cstr(name, allocator)
+}
+
+// stage_create ensures the parent exists and exclusively creates a unique
+// stage beside dest. It never opens or truncates dest. Every allocation for
+// the stage happens before its file exists or is released by the same call.
+stage_create :: proc(
+	dest: string, allocator: mem.Allocator, durable := false, fault: ^Stage_Fault = nil,
+) -> (Stage, Error) {
+	s, prepare_error := stage_prepare(dest, allocator, durable, fault)
+	if prepare_error != .None { return s, prepare_error }
+	created := false
+	defer if !created { stage_free(&s) }
 	for _ in 0 ..< NAME_ATTEMPTS {
 		h := random_hex16()
-		name: string
-		ne: mem.Allocator_Error
-		if bare {
-			name, ne = strings.concatenate({STAGE_PREFIX, string(h[:])}, allocator)
-		} else {
-			name, ne = strings.concatenate({dir, sep, STAGE_PREFIX, string(h[:])}, allocator)
-		}
-		if ne != nil { return {}, .Allocation }
-		cn, ce := cstr(name, allocator)
-		delete(name, allocator)
+		cn, ce := stage_sibling(dest, STAGE_PREFIX, string(h[:]), allocator)
 		if ce != .None { return {}, ce }
 		flags := O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
 		fd: c.int
@@ -145,7 +160,7 @@ stage_open_parent :: proc(path: cstring) -> (c.int, Error) {
 	}
 }
 
-@(private = "file")
+@(private)
 stage_leaf :: proc(path: cstring) -> cstring {
 	text := string(path)
 	i := strings.last_index_byte(text, '/') + 1
@@ -184,6 +199,14 @@ stage_discard :: proc(s: ^Stage) -> Error {
 	}
 	if !stage_free(s) { res = .Cleanup_Failed }
 	return res
+}
+
+// stage_release closes the stage and leaves its file, if there is one, where it is.
+@(private)
+stage_release :: proc(s: ^Stage) {
+	stage_close(s)
+	s.armed = false
+	stage_free(s)
 }
 
 @(private = "file")

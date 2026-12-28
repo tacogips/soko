@@ -153,5 +153,5 @@ Once, in a scratch copy, change the shipped code and record in `implementation.m
 - Only a 412 or another ETag counts as a change. A server that ignores `If-Match` and answers a single ranged GET with another total gives `Invalid_Response`; one that has become too short may give 416. Both are safe and final.
 - A server that gives two contents the same strong ETag is not noticed, except by `expected_sha256`.
 - An object that is replaced faster than it can be fetched uses up the budget. A big download may then transfer `restarts + 1` times its size.
-- A later run cannot resume; that is batch 8.
+- A later call can go on with the parts of a parallel download only with [`resume`](soko-resume-download.md). `download_file` cannot.
 - The model has one worker and no failing write or allocation; the tests above cover those only at the places they name.

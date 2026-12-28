@@ -55,6 +55,14 @@ and the writes. The runner `odin/s3/replay_parallel` drives `parts` and
 `download_file_parallel` with the traces of one model. It imports s3, parts,
 http and sigv4 and has no production callers.
 
+The pure `odin/s3/partial` package belongs to downloads that a later call goes
+on with. It gives the place of an entry in the table file, the bytes of a length
+before it is hashed, and the files that stay when a call ends. It is separate
+for the same reason. `odin/s3/partial_id.odin` hashes and `odin/s3/resume.odin`
+owns the files and their lock. The runner `odin/s3/replay_resume` drives
+`download_file_parallel` several times for one destination with the traces of
+one model. It imports s3, http and sigv4 and has no production callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -68,6 +76,7 @@ mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/htt
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

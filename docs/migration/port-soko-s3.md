@@ -146,4 +146,4 @@ optimization modes through `scripts/check_modes.py`.
 ## Left open
 - Vendor requests: a cancel handle on `http.Request` that shuts the socket down; a dialer that checks extra and system roots in one handshake; an error that separates an unknown authority from other certificate failures.
 - Bukko adoption: map `custom_ca_path` and `parallel_ranges` in `store_open_s3`, with `ca_bundle_check` for a clear cause.
-- Resume after restart, checksum headers and connection reuse. `client.odin` is already above 1,000 lines (1,340); splitting it is a separate change.
+- Checksum headers and connection reuse. `client.odin` is already above 1,000 lines (1,340); splitting it is a separate change.

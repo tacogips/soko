@@ -55,6 +55,21 @@ because the round sets it in a `defer`.
 `Failure`. It reads the stage before every answer to a GET, so bytes of an earlier round are
 seen even if the download would overwrite them.
 
+## Resumed download
+
+`resume_open` (`resume.odin`) takes the table and its lock, then the data file, and returns the
+data file as a `Stage`. The table is never renamed and goes last, so its lock covers the whole
+call, also the time between the close of the data file and the rename. A worker that has claimed
+a part calls `reuse_part` first and sends `Finish` without a request if the entry agrees. During a
+fetch each accepted chunk goes into the `Entry_Hash` of that attempt, and `record_part` writes the
+entry before `Finish`. `run_parts` checks before the rename that both names still lead to the files
+of this call. `resume_end` asks `partial.leave` which files stay. `download_parallel_limits` sets
+`Failure.resumable`, because a later round may end before it takes the files of an earlier one.
+
+`replay_resume` runs each trace of `specs/resume.qnt` in one directory with one real call for each
+`call`. It checks every request against its own arithmetic, damages bytes or entries between the
+calls, and compares results, failures, the destination and the files after each call.
+
 ## Round 3: remaining round-2 findings
 
 * **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
@@ -89,6 +104,8 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `pages/` | The proved counters and decision of the page walk: page, entry, decoded-byte and token-byte budgets, missing token, cycle. |
 | `parallel.odin`, `parallel_plan.odin` | `download_file_parallel`: options, workers, part requests and writes, verification and publication. |
 | `restart.odin` | `download_file` and the loop of both downloads over rounds. |
+| `resume.odin`, `partial_id.odin` | The files, the lock and the hashes of a download that a later call goes on with; `download_discard`. |
+| `partial/` | The proved numbers and the rule for the files of such a download. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. A transport hook that wraps the network calls `client_transport` (`machine.odin`), which keeps the configured certificate bundle. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
@@ -97,7 +114,7 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry and restart policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download and the restarted download. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download and the resumed download. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

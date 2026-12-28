@@ -55,6 +55,17 @@ the limits again, so a call may transfer up to `restarts + 1` times the size.
 The results and `Failure` count the rounds that were needed. See the
 [design and its limits](docs/migration/soko-download-restart.md).
 
+Set `resume` to keep the parts of a parallel download that fails or is killed.
+They lie in two hidden files beside the destination, `.soko-s3-part-<hash>` and
+the same name with `.table`. The next call with the same destination, object,
+range and part size reads them again, checks a hash for each part and fetches
+only what is missing. `Failure.resumable` says that parts were left, and
+`Parallel_Result.reused` how many bytes were not fetched. Call
+`s3.download_discard` to give a download up; nothing else removes the files of a
+download that is not repeated. If another call is using the files, or they are
+not private files of the same user, the call goes on without them. See the
+[design and its limits](docs/migration/soko-resume-download.md).
+
 The client's allocator and its hooks must be safe to use from several threads.
 `cancel` is called only on the thread that made the call. It is noticed
 between chunks, attempts and parts, not while a connection is being opened or

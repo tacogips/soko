@@ -21,6 +21,10 @@ O_CLOEXEC :: c.int(0x1000000)
 
 EEXIST :: c.int(17)
 EINTR :: c.int(4)
+EWOULDBLOCK :: c.int(35)
+
+LOCK_EX :: c.int(2)
+LOCK_NB :: c.int(4)
 
 S_IFMT :: u16(0o170000)
 S_IFREG :: u16(0o100000)
@@ -84,6 +88,8 @@ foreign libsystem {
 	sys_unlink :: proc(path: cstring) -> c.int ---
 	@(link_name = "rename")
 	sys_rename :: proc(from: cstring, to: cstring) -> c.int ---
+	@(link_name = "flock")
+	sys_flock :: proc(fd: c.int, operation: c.int) -> c.int ---
 	@(link_name = "arc4random_buf")
 	sys_arc4random_buf :: proc(buf: rawptr, n: uint) ---
 }

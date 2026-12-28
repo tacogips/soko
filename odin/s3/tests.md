@@ -50,6 +50,15 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `restart_test.odin` (in `test:storage`): `restarts` off, out of range and at the limit; new objects that are shorter, longer, empty or below one part; a suffix range; a digest of the new and of the old object; a second HEAD with 304, 404 or 412; the byte limit; a cancel between two rounds; workers of the first round that must return before the second HEAD; one publication with durability on; close, rename and cleanup faults; a caller's `Failure` that is used again; and an allocation sweep over both calls.
 - `tests/parallel` (in `test:parallel`): objects that the server replaces after the first part, between HEAD and GET, and after every HEAD.
 
+## Resumed downloads
+
+`mise run test:resume` runs the first three:
+
+- `partial/partial_test.odin`: places of entries, bytes of a number and the files that stay, against tables.
+- `replay_resume/replay_test.odin`: 11 checked-in traces of `specs/resume.qnt`, each one up to three real calls; every prefix of them; five wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `tests/resume` with `tests/signing/resume.py`: the client is killed after eight whole parts and started again over loopback HTTP, for the same object and for a new one.
+- `resume_test.odin` (in `test:storage`): vectors of the identity and of entries; `resume` off; only missing parts are fetched; close, sync and rename faults, also with durability; restarts; a cancel during a fetch and during a read; a wrong digest; a table that cannot be removed; a second call while the first one runs and just before its rename; a holder that ends before the lock is taken; links, directories, pipes and files that others can read or write; files replaced during the call; damaged, short, long and missing files; another object, range or part size; an entry that cannot be written; an empty object; `download_discard`; and allocation sweeps.
+
 ## Suites
 
 - `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages).
@@ -97,7 +106,7 @@ mise exec -- bin/raven verify odin/s3
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, the framing and the file rule of a resumed one, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 

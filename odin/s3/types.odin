@@ -229,6 +229,7 @@ Failure :: struct {
 	effect: Write_Effect,
 	source_changed: bool, // put_object_file: the file changed while it was copied, nothing was sent
 	restarts: int, // downloads: rounds before the last one, which the other fields describe
+	resumable: bool, // download_file_parallel with `resume`: this call left parts that the same call can use
 }
 
 failure_destroy :: proc(f: ^Failure) {
