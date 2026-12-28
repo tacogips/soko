@@ -37,6 +37,22 @@ than `max_response_bytes`, or than what is left of the decoded bytes, gives
 token is an error too. The client trusts the server's statement that a page is
 the last one. See the [design and its limits](docs/migration/soko-page-walk.md).
 
+## Parallel downloads
+
+`s3.download_file_parallel` reads the length and ETag of an object with one
+HEAD, then fetches it by parts of `part_size` bytes with up to `workers`
+threads. Set `range` to fetch only those bytes; the file then holds exactly
+the range, and `max_bytes`, `parallel_above` and `expected_sha256` speak
+about it. What is not longer than `parallel_above` or one part is fetched by
+one GET. The destination changes only after every part has arrived and the
+length and the optional digest agree. An object that changes in between ends
+the call with `Precondition_Failed`.
+
+The client's allocator and its hooks must be safe to use from several threads.
+`cancel` is called only on the thread that made the call. It is noticed
+between chunks, attempts and parts, not while a connection is being opened or
+is silent. See the [design and its limits](docs/migration/soko-parallel-download.md).
+
 ## Failed writes
 
 A PUT or DELETE can fail after the server has done the work, for example

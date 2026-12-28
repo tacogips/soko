@@ -8,10 +8,11 @@ import "core:thread"
 import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 import "../sigv4"
+import "parts"
 
 Parallel_Result :: struct {
-	meta: Object_Meta, // owned by the client allocator
-	downloaded: u64,
+	meta: Object_Meta, // of the whole object, owned by the client allocator
+	downloaded: u64, // length of the file: the object, or the wanted range
 	parts: u64, // zero: single GET
 	verified: bool, // expected SHA-256 was supplied and agreed
 	durable: bool,
@@ -22,7 +23,7 @@ parallel_result_destroy :: proc(r: ^Parallel_Result, allocator: mem.Allocator) {
 	r^ = {}
 }
 
-// Downloads a pinned representation to a private stage. The caller must keep
+// Downloads a pinned representation, or the bytes of opts.range, to a private stage. The caller must keep
 // the client, callback state and inputs alive until return. The client allocator
 // and HTTP, clock and sleep hooks must support concurrent use.
 download_file_parallel :: proc(
@@ -53,23 +54,30 @@ download_parallel_limits :: proc(
 	if !meta.has_length || !meta.has_etag || meta.etag_weak {
 		return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, meta.status, "", "", head.attempts, head.retries)
 	}
-	length := meta.length
+	first, length := u64(0), meta.length // the wanted bytes
+	wanted, ranged := o.range.?
+	if ranged {
+		resolved, range_error := resolve_range(wanted, meta.length)
+		if range_error != .None { return {}, set_fail(c, fail, .Get_Object, range_error, 0, "", "", 0) }
+		first, length = resolved.first, resolved.length
+	}
 	if (o.max_bytes > 0 && length > o.max_bytes) || length > u64(max(i64)) {
 		return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0)
 	}
 	if download_cancelled(&o) { return {}, download_cancel_failure(c, fail, meta.status, 0, 0) }
 
-	parts: u64
+	pieces: u64
 	durable := false
 	if use_parts(length, o) {
-		parts = part_count(length, o.part_size)
-		e = download_parts(c, bucket, key, dest, &meta, &o, parts, &durable, fail)
+		span := parts.Span{first = first, length = length, size = o.part_size}
+		pieces = parts.count(span)
+		e = download_parts(c, bucket, key, dest, &meta, &o, span, pieces, &durable, fail)
 	} else {
-		e = download_single(c, bucket, key, dest, &meta, 0, length, false, &o, o.durable, &durable, fail)
+		e = download_single(c, bucket, key, dest, &meta, first, length, ranged, &o, o.durable, &durable, fail)
 	}
 	if e != .None { return {}, e }
 	published = true
-	return {meta = meta, downloaded = length, parts = parts, verified = o.expected_sha256 != nil, durable = durable}, .None
+	return {meta = meta, downloaded = length, parts = pieces, verified = o.expected_sha256 != nil, durable = durable}, .None
 }
 
 @(private)
@@ -124,17 +132,19 @@ Download_Group :: struct {
 	tag: string, // lifetime: borrowed from the caller's HEAD metadata
 	if_match: string, // lifetime: download_parts owns the quoted tag until all threads join
 	fd: c.int, // lifetime: download_parts owns the stage until all threads join
-	length, part_size, parts: u64,
+	span: parts.Span, // the wanted bytes
+	pieces: u64, // parts.count(span)
+	total: u64, // length of the whole object
 	mutex: sync.Mutex,
-	stop: bool, // atomic
-	next, completed, received: u64, // guarded by mutex
+	stop: bool, // atomic; set under mutex together with failure
+	state: parts.State, // guarded by mutex until join
 	failure: Part_Failure, // guarded by mutex until join
 }
 
 @(private)
 Part_Sink :: struct {
 	group: ^Download_Group, // lifetime: download_parts owns the group until all threads join
-	bounds: Resolved_Range,
+	part: parts.Part,
 	written: u64,
 	accepted: bool,
 }
@@ -158,14 +168,14 @@ part_decide :: proc(gate: ^Gate, status: int, headers: []Header_Pair) -> http.De
 		gate.reason = .Precondition_Failed
 		return {action = .Reject}
 	}
-	bounds := sink.bounds
-	expect := Chunk_Expectation{first = bounds.first, last = bounds.last, has_total = true, total = group.length}
+	part := sink.part
+	expect := Chunk_Expectation{first = part.first, last = part.last, has_total = true, total = group.total}
 	if _, e := validate_range_head(status, headers, expect); e != .None {
 		gate.reason = e
 		return {action = .Reject}
 	}
 	sink.accepted = true
-	return {action = .Stream, limit = bounds.length, expected = bounds.length, stream = download_part_chunk}
+	return {action = .Stream, limit = part.length, expected = part.length, stream = download_part_chunk}
 }
 
 @(private = "file")
@@ -178,11 +188,12 @@ download_part_chunk :: proc(user: rawptr, data: []u8) -> http.Stream_Action {
 		gate.reason = .Invalid_Input
 		return .Stop
 	}
-	if !sink.accepted || u64(len(data)) > sink.bounds.length - sink.written {
+	if !sink.accepted || u64(len(data)) > sink.part.length - sink.written {
 		gate.reason = .Invalid_Response
 		return .Stop
 	}
-	if !pwrite_all(group.fd, sink.bounds.first + sink.written, data) {
+	// The place in the file, which is not the place in the object when a range is wanted.
+	if !pwrite_all(group.fd, sink.part.offset + sink.written, data) {
 		gate.reason = .File_Io
 		return .Stop
 	}
@@ -190,11 +201,13 @@ download_part_chunk :: proc(user: rawptr, data: []u8) -> http.Stream_Action {
 	return .Continue
 }
 
+// give_up sends Fail for a part that the caller holds, or Stop. Only the event that stops the
+// download has its cause recorded.
 @(private = "file")
-record_part_failure :: proc(group: ^Download_Group, failure: Part_Failure) {
+give_up :: proc(group: ^Download_Group, event: parts.Event, failure: Part_Failure) {
 	sync.mutex_lock(&group.mutex)
 	defer sync.mutex_unlock(&group.mutex)
-	if sync.atomic_load(&group.stop) { return }
+	if !parts.advance(&group.state, group.pieces, event, 0) { return }
 	group.failure = failure
 	sync.atomic_store(&group.stop, true)
 }
@@ -203,17 +216,22 @@ record_part_failure :: proc(group: ^Download_Group, failure: Part_Failure) {
 claim_part :: proc(group: ^Download_Group) -> (u64, bool) {
 	sync.mutex_lock(&group.mutex)
 	defer sync.mutex_unlock(&group.mutex)
-	if sync.atomic_load(&group.stop) || group.next == group.parts { return 0, false }
-	index := group.next
-	group.next += 1
-	return index, true
+	index := group.state.next
+	return index, parts.advance(&group.state, group.pieces, .Claim, 0)
+}
+
+@(private = "file")
+finish_part :: proc(group: ^Download_Group, length: u64) {
+	sync.mutex_lock(&group.mutex)
+	defer sync.mutex_unlock(&group.mutex)
+	parts.advance(&group.state, group.pieces, .Finish, length)
 }
 
 @(private = "file")
 fetch_part :: proc(group: ^Download_Group, index: u64) -> Part_Failure {
 	client := group.client
-	bounds := part_bounds(group.length, group.part_size, index)
-	range_spec := Range_Spec{kind = .Closed, first = bounds.first, last = bounds.last}
+	part := parts.part(group.span, index)
+	range_spec := Range_Spec{kind = .Closed, first = part.first, last = part.last}
 	buffer: sigv4.Buf
 	sigv4.buf_init(&buffer, client.allocator)
 	defer sigv4.buf_destroy(&buffer)
@@ -227,16 +245,16 @@ fetch_part :: proc(group: ^Download_Group, index: u64) -> Part_Failure {
 	budget := retry_budget_init(client.retries)
 	for !sync.atomic_load(&group.stop) {
 		// lifetime: the attempt borrows the worker's stack sink, gate and headers.
-		sink := Part_Sink{group = group, bounds = bounds}
+		sink := Part_Sink{group = group, part = part}
 		gate := Gate{op = .Get_Object, part = &sink}
 		spec := Request_Spec{
 			op = .Get_Object, method = .GET, target = group.target, extra = extra[:],
-			digest = EMPTY_SHA256_HEX, gate = &gate, max_response = bounds.length,
+			digest = EMPTY_SHA256_HEX, gate = &gate, max_response = part.length,
 		}
 		response, e := attempt_once(client, &spec, &result.info)
 		result.attempts += 1
 		if e == .None {
-			if !sink.accepted || sink.written != bounds.length || response.count != bounds.length { e = .Invalid_Response }
+			if !sink.accepted || sink.written != part.length || response.count != part.length { e = .Invalid_Response }
 			http.response_destroy(&response)
 			result.err = e
 			return result
@@ -276,14 +294,10 @@ download_worker :: proc(job: Download_Job) {
 		if !ok { return }
 		out := fetch_part(group, index)
 		if out.err != .None {
-			record_part_failure(group, out)
+			give_up(group, .Fail, out)
 			return
 		}
-		count := part_bounds(group.length, group.part_size, index).length
-		sync.mutex_lock(&group.mutex)
-		group.completed += 1
-		group.received += count
-		sync.mutex_unlock(&group.mutex)
+		finish_part(group, parts.part(group.span, index).length)
 	}
 }
 
@@ -291,10 +305,10 @@ download_worker :: proc(job: Download_Job) {
 join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 	workers: [MAX_DOWNLOAD_WORKERS]^thread.Thread
 	started := 0
-	for _ in 0 ..< int(min(u64(opts.workers), group.parts)) {
+	for _ in 0 ..< int(min(u64(opts.workers), group.pieces)) {
 		if sync.atomic_load(&group.stop) { break }
 		if download_cancelled(opts) {
-			record_part_failure(group, {err = .Invalid_Input, cancelled = true})
+			give_up(group, .Stop, {err = .Invalid_Input, cancelled = true})
 			break
 		}
 		// lifetime: the coordinator retains group, stage, client and both
@@ -304,11 +318,11 @@ join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 		workers[started] = handle
 		started += 1
 	}
-	if started == 0 { record_part_failure(group, {err = .Allocation}) }
+	if started == 0 { give_up(group, .Stop, {err = .Allocation}) }
 	for handle in workers[:started] {
 		for !thread.is_done(handle) {
 			if !sync.atomic_load(&group.stop) && download_cancelled(opts) {
-				record_part_failure(group, {err = .Invalid_Input, cancelled = true})
+				give_up(group, .Stop, {err = .Invalid_Input, cancelled = true})
 			}
 			time.sleep(5 * time.Millisecond)
 		}
@@ -318,7 +332,7 @@ join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 
 @(private = "file")
 download_parts :: proc(
-	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, parts: u64, flushed: ^bool, fail: ^Failure,
+	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, span: parts.Span, pieces: u64, flushed: ^bool, fail: ^Failure,
 ) -> Error {
 	target, e := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if e != .None { return set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
@@ -335,7 +349,7 @@ download_parts :: proc(
 	// lifetime: target, tag, metadata and stage are borrowed from this call.
 	group := Download_Group{
 		client = c, target = target, tag = meta.etag, if_match = tag, fd = stage.fd,
-		length = meta.length, part_size = opts.part_size, parts = parts,
+		span = span, pieces = pieces, total = meta.length,
 	}
 	join_download_workers(&group, opts)
 
@@ -348,10 +362,10 @@ download_parts :: proc(
 		if fail != nil { fail.part_number = rec.number }
 		return e
 	}
-	if group.completed != parts || group.received != meta.length {
+	if !parts.complete(group.state, span) {
 		return set_fail(c, fail, .Get_Object, .Invalid_Response, 0, "", "", 0)
 	}
-	e = verify_download_stage(&stage, meta.length, opts, c, fail, 206, 0, 0)
+	e = verify_download_stage(&stage, span.length, opts, c, fail, 206, 0, 0)
 	if e != .None { return e }
 	return promote_download(c, &stage, fail, 206, 0, 0, flushed)
 }

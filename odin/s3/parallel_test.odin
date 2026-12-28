@@ -10,25 +10,6 @@ import "core:testing"
 import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 
-@(test)
-test_download_part_partition :: proc(t: ^testing.T) {
-	testing.expect_value(t, part_count(10, 4), u64(3))
-	testing.expect_value(t, part_bounds(10, 4, 0), Resolved_Range{0, 3, 4})
-	testing.expect_value(t, part_bounds(10, 4, 1), Resolved_Range{4, 7, 4})
-	testing.expect_value(t, part_bounds(10, 4, 2), Resolved_Range{8, 9, 2})
-	for length in u64(1) ..= 40 {
-		for size in u64(1) ..= 12 {
-			visits: [40]int
-			for index in 0 ..< part_count(length, size) {
-				bounds := part_bounds(length, size, index)
-				if !testing.expect(t, bounds.first <= bounds.last && bounds.last < length) { return }
-				for byte_index in bounds.first ..= bounds.last { visits[byte_index] += 1 }
-			}
-			for count in visits[:length] { testing.expect_value(t, count, 1) }
-		}
-	}
-}
-
 @(private)
 Range_Scenario :: enum {
 	Normal, Reverse, Busy_Once, Cut_Once, Busy_Always, Changed, New_Tag, Ignores_Range,

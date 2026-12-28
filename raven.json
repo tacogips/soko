@@ -14,6 +14,10 @@
       {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_(lost_is_none|busy_is_refused|sent_is_committed)_run$"}
     ],
+    "odin/s3/specs/parallel.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 9, "seed": 12345, "runs": "^(whole|backwards|range|range_alone|digest|exhausted|changed|other|ignored|cancel|cancel_repeat|cancel_last)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 9, "seed": 12345, "runs": "^wrong_(early|again|same|absolute)_run$"}
+    ],
     "odin/s3/specs/s3.qnt": [
       {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)?run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats_412|any_head|endless|unchecked)_run$"}
@@ -32,6 +36,7 @@
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
+    "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},
     "odin/s3/replay_walk": {"models": ["odin/s3/specs/walk.qnt"]},
     "replay": {"models": ["specs/counter.qnt"]}
   },

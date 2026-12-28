@@ -43,6 +43,13 @@ sizes only: `Walk` in `odin/s3/page.odin` keeps and compares the tokens. The
 runner `odin/s3/replay_walk` drives `Walk` and `list_all` with the traces of
 one model. It imports s3, http and s3xml and has no production callers.
 
+The pure `odin/s3/parts` package cuts a download into parts and decides which
+part a worker gets next and when the file is complete. It is separate for the
+same reason. `odin/s3/parallel.odin` holds the lock, the threads, the requests
+and the writes. The runner `odin/s3/replay_parallel` drives `parts` and
+`download_file_parallel` with the traces of one model. It imports s3, parts,
+http and sigv4 and has no production callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -56,6 +63,7 @@ mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/htt
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

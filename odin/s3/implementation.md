@@ -30,6 +30,18 @@ walk owns its copy, so a failed copy leaves `token_bytes` and `seen` as they wer
 call of `list_all` with a scripted transport. It compares the counters, the room before each
 request, the whole URI, the error, and the objects and prefixes in their order.
 
+## Parallel download
+
+`Download_Group` in `parallel.odin` holds a `parts.State`. Every change of it is one call of
+`parts.advance` under the group's lock: `claim_part`, `finish_part` and `give_up`. `give_up`
+records its cause and sets the atomic `stop` only when `advance` says that this event stopped
+the download. A chunk is checked against the place of the part in the object and written at
+its place in the file; the two differ when a range is wanted.
+
+`replay_parallel` runs each trace of `specs/parallel.qnt` twice: event by event on `parts`,
+and as one call of `download_file_parallel`. The scripted transport holds every GET until the
+trace answers it, and an event happens only when exactly the expected requests wait.
+
 ## Round 3: remaining round-2 findings
 
 * **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
@@ -62,6 +74,8 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `range.odin` | `resolve_range` (closed, open, suffix), `Range:` formatting, `parse_content_range`, `validate_range_head` (gate before any write), `validate_received`. |
 | `page.odin` | `Walk`: keeps and compares the tokens, asks `pages` about each page; `budget_ok`. |
 | `pages/` | The proved counters and decision of the page walk: page, entry, decoded-byte and token-byte budgets, missing token, cycle. |
+| `parallel.odin`, `parallel_plan.odin` | `download_file_parallel`: options, workers, part requests and writes, verification and publication. |
+| `parts/` | The proved partition and scheduler of a parallel download. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
 | `files.odin`, `sys_darwin.odin` | Upload snapshot with change detection, stage verification reads and Darwin file bindings. |
@@ -69,7 +83,7 @@ Still open from the review, deliberately: the extra Lean theorems (`foldDigits_n
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect and the page walk. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk and the parallel download. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

@@ -94,8 +94,8 @@ If only some threads start, those do the work. A failed stage removal sets `clea
 **Callers must** give the client a thread-safe allocator and thread-safe hooks, as for `upload_file`, and pass a `Failure` to tell cancel from bad input.
 
 ## Boundaries and proof scope
-The production code stays in the S3 package with its existing dependencies. Only POSIX file calls are added, so no Gekko gap. No Lean or Quint file: the partition is one
-line with an exact oracle in the tests, and publication happens after the join, on one thread. No duplication between Emaki and Bukko was seen in this slice.
+The production code stays in the S3 package with its existing dependencies. Only POSIX file calls are added, so no Gekko gap. This slice had no Lean or Quint file. Since
+then the partition and the scheduler are the proved package `odin/s3/parts`; see [parallel downloads](soko-parallel-download.md). No duplication between Emaki and Bukko was seen in this slice.
 
 ## Files
 New: `trust.odin`, `parallel_plan.odin` (pure), `parallel.odin`, `trust_test.odin`, `parallel_test.odin` in `odin/s3/`; `tests/s3_tls/main.odin`, `tests/s3_tls/check.py`.
@@ -110,7 +110,7 @@ Changed in `odin/s3/`: `client.odin`, `types.odin`, `files.odin`, `sys_darwin.od
 6. `client.odin`, one attempt: move the body of `run_once` below its signed check into `attempt_once`; `run_once` keeps that check and calls it. Add `rid`/`rid_n` to `Attempt_Info`. Add `max_response: u64` to `Request_Spec` (zero: client cap), so a part may exceed the memory cap as a file does today.
 7. `client.odin`, gate: add `part: ^Part_Sink` to `Gate`. When set, compare the ETag before the total, so a changed object is always `Precondition_Failed`, and return `.Stream` with `limit = expected = length`. `classify_http` maps `http.Error.Cancelled` to `gate.reason` with kind `.Local`; today it would count as a retryable transport error.
 8. `client.odin`, single GET: move steps 2 to 4 of `download_file` into package-private `download_single` with an optional check (digest, cancel). `download_file` passes none. Make `authorize`, `set_fail` and `condition_ok` package private.
-9. `parallel_plan.odin`: `resolve_parallel_options`, `use_parts`, `part_count` (via `ceil_div`), `part_bounds`.
+9. `parallel_plan.odin`: `resolve_parallel_options`, `use_parts`. The partition is now `count` and `part` in `parts/parts.odin`.
 10. `parallel.odin`: group, worker, coordinator. Start with `thread.create_and_start_with_poly_data` with a value job borrowing the coordinator’s group, a `// lifetime:` comment and a nil check. The stop flag is atomic everywhere; the rest is under the mutex. Add a package-private variant without the 64 KiB minimum for tests.
 11. Tests as below. `test_config_validation` now expects `Invalid_Input` for the cut PEM; use a missing path inside the test directory for `File_Io`.
 12. `odin/s3/design.md` invariant 1: replace "unsupported extra CA configuration" and state that bundle and system roots together are the fixed trust of a client.
@@ -121,7 +121,7 @@ The scripted server is mutex protected and serves a computed byte pattern by par
 - Bundle: one and two certificates load; `""`, spaces, text only, cut block, bad base64, bad DER, damaged BEGIN before a good block, private key block and both fields set are refused; failing allocator at every step without a leak.
 - `trust_dial` with a fake dialer: bundle accepted gives one dial; validation failure gives a second dial with nil store; timeout gives one dial; both refused gives `Tls_Validation`; the second budget is smaller and `start` is the first.
 - TLS fixture (`tests/s3_tls`, loopback, certificates made by the helper in `tests/tls/check.py`): refused without bundle, accepted with it, refused with another CA, refused for a wrong host. The server asserts that refused cases carry no request.
-- Bounds, length 10, part 4: exactly `0-3`, `4-7`, `8-9`. Lengths 1 to 40 with parts 1 to 12 cover each byte once.
+- Bounds (now in `parts/parts_test.odin`), length 10, part 4: exactly `0-3`, `4-7`, `8-9`. Lengths 1 to 40 with parts 1 to 12 cover each byte once.
 - Transfer: equal file, `If-Match` on every part, never more than `workers` requests at once, reversed completion order, anonymous client.
 - Small object: two requests, no `Range`. `download_file` tests stay unchanged.
 - One 503 and one cut body: only that part repeats. Exhausted retries, 412, other ETag with another total, 200, 404, wrong digest, cancel during a part and during backoff: old file kept, directory holds one entry, correct `Failure`.

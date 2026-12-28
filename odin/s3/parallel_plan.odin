@@ -7,6 +7,8 @@ DEFAULT_PARALLEL_ABOVE :: u64(8 << 20)
 DEFAULT_DOWNLOAD_WORKERS :: 8
 MAX_DOWNLOAD_WORKERS :: 64
 
+// max_bytes, part_size, parallel_above and expected_sha256 speak about the wanted bytes: the
+// range if one is given, else the object.
 Parallel_Options :: struct {
 	if_none_match: Maybe(string),
 	max_bytes: u64, // zero: no cap
@@ -17,6 +19,7 @@ Parallel_Options :: struct {
 	cancel: Upload_Cancel, // called only on the calling thread
 	cancel_user: rawptr, // lifetime: borrowed from the caller for the download
 	durable: bool,
+	range: Maybe(Range_Spec), // nil: the whole object
 }
 
 @(private)
@@ -27,6 +30,9 @@ resolve_parallel_options :: proc(opts: Parallel_Options, min_part: u64) -> (Para
 	if o.workers == 0 { o.workers = DEFAULT_DOWNLOAD_WORKERS }
 	if o.part_size < min_part || o.part_size > MAX_PART_SIZE || o.workers < 1 || o.workers > MAX_DOWNLOAD_WORKERS {
 		return {}, .Invalid_Input
+	}
+	if wanted, has := o.range.?; has {
+		if e := validate_range_spec(wanted); e != .None { return {}, e }
 	}
 	if digest, has := o.expected_sha256.?; has {
 		if len(digest) != 64 { return {}, .Invalid_Input }
@@ -40,17 +46,4 @@ resolve_parallel_options :: proc(opts: Parallel_Options, min_part: u64) -> (Para
 @(private)
 use_parts :: proc(length: u64, opts: Parallel_Options) -> bool {
 	return length > opts.parallel_above && length > opts.part_size
-}
-
-@(private)
-part_count :: proc(length, part_size: u64) -> u64 {
-	return ceil_div(length, part_size)
-}
-
-// The caller supplies an index below part_count and a positive part size.
-@(private)
-part_bounds :: proc(length, part_size, index: u64) -> Resolved_Range {
-	first := index * part_size
-	count := min(part_size, length - first)
-	return {first = first, last = first + count - 1, length = count}
 }

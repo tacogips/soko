@@ -400,8 +400,6 @@ client_sleep :: proc(c: ^Client, ms: u64) {
 	do_sleep(c, ms)
 }
 
-// year_at reuses the attempt's own clock reading instead of consuming
-
 // ---------------------------------------------------------------- hooks
 
 @(private)

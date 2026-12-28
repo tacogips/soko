@@ -32,10 +32,16 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `test_ca_bundle_allocation_faults` checks ownership at each allocation during a two-certificate load.
 - `test_ca_bundle_dial_fallback` covers fallback eligibility, trust stores and the shared deadline.
 - `tests/s3_tls` checks that only the peer with the configured CA and matching host receives an HTTP request.
-- `test_download_part_partition` checks exact bounds and counts every byte independently of the partition.
 - `test_parallel_download_transfer` covers out-of-order writes, the worker cap, the wire precondition, signed and anonymous requests, digest verification, small objects and a conditional 304.
 - `test_parallel_download_retry_and_rollback` covers per-part retries, rollback of a full-length but incomplete stage, changed tags, ignored or invalid ranges, missing objects, digest mismatch and cancellation during streaming or backoff.
 - `test_parallel_download_validation` checks invalid options and immediate cancellation before the HEAD, and the byte limit before the GET.
+
+`mise run test:parallel` runs the next three:
+
+- `parts/parts_test.odin`: every byte of every small span lies in one part; spans that end at the last `u64`; every event in every state with three parts that a caller can reach, against a table; `complete`.
+- `replay_parallel/replay_test.odin`: 12 checked-in traces of `specs/parallel.qnt`, each replayed on `parts` and on `download_file_parallel` with real threads; every prefix of them; six wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `tests/parallel` with `tests/signing/parallel.py`: signed parts over loopback HTTP from a threaded server: the whole object, a range, a part cut once and always, a replaced object, and a cancel after the first part.
+- `parallel_range_test.odin` (in `test:storage`): the requests, bytes and counters of closed, open, suffix and clamped ranges, small ranges, caps and digests; ranges that are refused before or after the HEAD; failures of the second part; a cancel at every question that one GET asks, the last one before the publication; and an allocation sweep.
 
 ## Suites
 
@@ -84,7 +90,7 @@ mise exec -- bin/raven verify odin/s3
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry policy, the budgets and decision of the page walk, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 
