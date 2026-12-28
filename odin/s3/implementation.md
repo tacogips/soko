@@ -65,7 +65,8 @@ Still open from the review, deliberately: Quint ITF trace replay and guarded `st
 | `range.odin` | `resolve_range` (closed, open, suffix), `Range:` formatting, `parse_content_range`, `validate_range_head` (gate before any write), `validate_received`. |
 | `page.odin` | `Walk`: page, entry, decoded-byte and token-byte budgets, cycle and missing-token rejection, `budget_ok`. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), the per-attempt sign/exchange/retry loop, and the operations below. |
-| `files.odin`, `sys_darwin.odin` | Upload snapshot (private, unlinked, hashed) and staged download (`stage_create/promote/discard`) over libSystem. |
+| `files.odin`, `sys_darwin.odin` | Upload snapshot, stage verification reads and Darwin file bindings. |
+| `stage.odin` | Stage ownership and execution of the shared publication machine. |
 | `machine.odin` | Pure transition function mirroring `specs/s3.qnt`. |
 | `proofs/Verified.lean`, `specs/s3.qnt` | Standalone proofs and the Quint model. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
@@ -134,3 +135,12 @@ Scope of what was verified in round 2 (Lean 75 theorems with standard axioms onl
 * **Not covered by tests:** allocation-failure injection at each ownership transfer, source-file mutation between snapshot and send, failed `close`/`rename`/`unlink` injection (the model covers them, the Odin code paths do not have injection tests), real TLS, and real HTTP timeouts.
 
 Model coverage and proof scope are separate: the proofs cover only the four pure algorithms above; the Quint model covers control flow with opaque digests; neither covers lexical parsing, TLS or file-system behavior.
+
+## Durable downloads
+
+Both download paths pass the requested durability setting to stage creation.
+A retry gets a fresh stage with the same setting. Durable staging pins the
+destination parent descriptor for creation, cleanup and rename. Publication
+starts only after transfer validation and, for ranged workers, after all
+workers join. The transfer reports the shared machine's outcome through
+`result.durable` on success or `Failure.published` after a post-rename error.

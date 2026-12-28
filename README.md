@@ -20,6 +20,16 @@ Use HTTPS and supply credentials at the call site. Do not log signed URLs
 or headers. The port is under review. Live AWS endpoints, large multipart
 transfers and cancellation during DNS or connection setup remain unverified.
 
+## Durable file publication
+
+Set `durable = true` on S3 download options or pass it to objectfs
+`store_open`. A durable replacement syncs the staged data and ancestor
+directories, renames the file, then syncs its parent. S3 reports
+`Failure.published` if the rename succeeded before a later error. Objectfs
+reports the corresponding `Write_State.Published` through an optional output
+parameter. The default uses ordinary atomic publication. See the
+[durability contract](docs/migration/soko-durable-publication.md).
+
 ## Build the HTTP and S3 packages
 
 Initialize dependencies with `git submodule update --init --recursive`.
@@ -45,6 +55,7 @@ mise run verify:formal
 mise run test
 ```
 
+`mise run test:publish` runs publication tests and replay mutation controls.
 `mise run test:storage` runs both native packages and signed loopback
 transfers without cloud access. `mise run test:tls` generates ephemeral
 certificates with the macOS openssl tool. No test CA is installed.

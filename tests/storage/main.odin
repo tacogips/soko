@@ -21,15 +21,16 @@ main :: proc() {
 	base, be := fs.trusted_dir_open(root)
 	if be != .None {panic("fixture directory")}
 	defer fs.trusted_dir_close(&base)
-	store, se := fs.store_open(base, "store", BUCKET)
+	store, se := fs.store_open(base, "store", BUCKET, durable = true)
 	if se != .None {panic("open local store")}
 	defer fs.store_close(store)
 	scope := fs.store_default_scope(store)
 	payload := make([]byte, 256 * 1024 + 19)
 	defer delete(payload)
 	for _, i in payload {payload[i] = u8(i * 29 + i / 251)}
-	put, pe := fs.object_put_bytes(scope, KEY, payload, "application/pdf")
-	if pe != .None {panic("local put")}
+	state: fs.Write_State
+	put, pe := fs.object_put_bytes(scope, KEY, payload, "application/pdf", state = &state)
+	if pe != .None || state != .Durable {panic("durable local put")}
 	defer fs.put_result_destroy(&put, context.allocator)
 	cfg := s3.Config{
 		endpoint = fmt.tprintf("http://127.0.0.1:%s", os.args[1]),
@@ -54,7 +55,7 @@ main :: proc() {
 	for partial in ([]bool{false, true}) {
 		dest_key := partial ? "range.pdf" : "full.pdf"
 		dest := fmt.tprintf("%s/store/%s/%s", root, BUCKET, dest_key)
-		opts: s3.Download_Options
+		opts := s3.Download_Options{durable = true}
 		want := payload
 		if partial {
 			opts.range = s3.Range_Spec{kind = .Closed, first = 65535, last = 131072}
@@ -67,7 +68,7 @@ main :: proc() {
 		if ge != .None {panic("local read")}
 		defer fs.object_meta_destroy(&meta, context.allocator)
 		defer fs.object_bytes_destroy(bytes, context.allocator)
-		if !slice.equal(bytes, want) || result.downloaded != u64(len(want)) {panic("byte mismatch")}
+		if !result.durable || !slice.equal(bytes, want) || result.downloaded != u64(len(want)) {panic("byte mismatch")}
 	}
 	check(s3.delete_object(&client, BUCKET, KEY), "delete")
 	_, missing := s3.head_object(&client, BUCKET, KEY)

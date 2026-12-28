@@ -195,3 +195,11 @@ something I could not check.
   stat-derived helper (original 4 MiB test).
 * The Lean proofs and Quint model are not re-checked by these tests. The model has no replay
   driver, so no Odin run is compared to a Quint trace.
+
+## Durable writes
+
+`durable_test.odin` exercises open syncs through the trusted base, new and
+existing parents, byte and file puts, exports, each staged sync failure,
+unlink failure, idempotent deletion and allocation failure. The shared Quint
+replay drives real puts and deletes, records which descriptor was synced and
+checks the terminal publication state and stage cleanup.

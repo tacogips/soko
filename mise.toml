@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:multipart", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -184,6 +184,14 @@ run = [
   'extra=$(python3 -B scripts/check_modes.py extra) || exit 2; for mode in $extra; do odin build tests/multipart -vet -o:$mode -out:.raven/multipart-$mode && python -B tests/signing/multipart.py .raven/multipart-$mode || exit 1; done',
 ]
 
+[tasks."test:publish"]
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin test odin/publish -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/publish-native",
+  "odin test odin/publish/disk -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/publish-disk",
+  "odin test odin/publish/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/publish-replay-tests",
+]
+
 [tasks."test:storage-proofs"]
 depends = ["build:port-raven"]
 run = [
@@ -228,6 +236,8 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 '''
 
 [tasks."test:release"]

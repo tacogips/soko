@@ -222,6 +222,7 @@ Failure :: struct {
 	cancelled: bool,
 	digest_mismatch: bool,
 	part_number: u64, // one-based, zero when no part failed
+	published: bool, // the destination changed before a durability error
 }
 
 failure_destroy :: proc(f: ^Failure) {

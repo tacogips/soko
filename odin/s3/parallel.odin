@@ -14,6 +14,7 @@ Parallel_Result :: struct {
 	downloaded: u64,
 	parts: u64, // zero: single GET
 	verified: bool, // expected SHA-256 was supplied and agreed
+	durable: bool,
 }
 
 parallel_result_destroy :: proc(r: ^Parallel_Result, allocator: mem.Allocator) {
@@ -58,15 +59,16 @@ download_parallel_limits :: proc(
 	if download_cancelled(&o) { return {}, download_cancel_failure(c, fail, meta.status, 0, 0) }
 
 	parts: u64
+	durable := false
 	if use_parts(length, o) {
 		parts = part_count(length, o.part_size)
-		e = download_parts(c, bucket, key, dest, &meta, &o, parts, fail)
+		e = download_parts(c, bucket, key, dest, &meta, &o, parts, &durable, fail)
 	} else {
-		e = download_single(c, bucket, key, dest, &meta, 0, length, false, &o, fail)
+		e = download_single(c, bucket, key, dest, &meta, 0, length, false, &o, o.durable, &durable, fail)
 	}
 	if e != .None { return {}, e }
 	published = true
-	return {meta = meta, downloaded = length, parts = parts, verified = o.expected_sha256 != nil}, .None
+	return {meta = meta, downloaded = length, parts = parts, verified = o.expected_sha256 != nil, durable = durable}, .None
 }
 
 @(private)
@@ -315,7 +317,7 @@ join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 
 @(private = "file")
 download_parts :: proc(
-	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, parts: u64, fail: ^Failure,
+	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, parts: u64, flushed: ^bool, fail: ^Failure,
 ) -> Error {
 	target, e := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if e != .None { return set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
@@ -323,7 +325,7 @@ download_parts :: proc(
 	tag, tag_error := strings.concatenate({"\"", meta.etag, "\""}, c.allocator)
 	if tag_error != nil { return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
 	defer delete(tag, c.allocator)
-	stage, stage_error := stage_create(dest, c.allocator)
+	stage, stage_error := stage_create(dest, c.allocator, opts.durable, c.stage_fault)
 	if stage_error != .None { return set_fail(c, fail, .Get_Object, stage_error, 0, "", "", 0) }
 	defer if stage.armed {
 		if stage_discard(&stage) != .None && fail != nil { fail.cleanup_failed = true }
@@ -350,6 +352,5 @@ download_parts :: proc(
 	}
 	e = verify_download_stage(&stage, meta.length, opts, c, fail, 206, 0, 0)
 	if e != .None { return e }
-	if e = stage_promote(&stage); e != .None { return set_fail(c, fail, .Get_Object, e, 206, "", "", 0) }
-	return .None
+	return promote_download(c, &stage, fail, 206, 0, 0, flushed)
 }

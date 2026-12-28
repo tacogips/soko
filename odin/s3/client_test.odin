@@ -121,7 +121,7 @@ test_config :: proc() -> Config {
 	return cfg
 }
 
-@(private = "file")
+@(private)
 new_client :: proc(t: ^testing.T, s: ^Script, cfg: Config) -> Client {
 	c: Client
 	hooks := Hooks{user = s, clock = script_clock, sleep = script_sleep, transport = script_transport}
@@ -143,7 +143,7 @@ fields_count :: proc(f: []http.Field, name: string) -> int {
 	return n
 }
 
-@(private = "file")
+@(private)
 ok_step :: proc(status: int, fields: []http.Field = nil, body: string = "") -> Step {
 	return Step{status = status, fields = fields, body = body}
 }

@@ -79,3 +79,12 @@ Future Quint model state consists of scoped committed contents, read-only flag, 
 | Concurrency and lifetime | 24 puts sharing a new parent, concurrent replacement and reads, repeated failed operations, destroy results after close | All distinct keys survive, each read matches one complete version, no leaked handles or allocations |
 
 Run future native tests offline from the repository root with isolated per-test trees under `.raven`, including import, export and outside sentinels. Use `mise exec -- odin test odin/objectfs -out:.raven/objectfs-tests` in the foreground. Record the final exit status and complete log path separately for native tests, standalone Lean and Quint. Keep generated outputs under `.raven`. The coordinator owns task integration and the full suite.
+
+## Durable writes
+
+Pass `durable = true` to `store_open` to opt into directory persistence.
+A writable open syncs the bucket through the trusted base. Put and export
+full-sync the stage, close it, sync ancestors through the operation's anchor,
+rename and sync the destination parent. Delete syncs the parent after unlink.
+The optional per-call `Write_State` records whether publication occurred,
+including after a sync error. See the [shared contract](../../docs/migration/soko-durable-publication.md).

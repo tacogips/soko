@@ -46,6 +46,7 @@ Client :: struct {
 	request_to:  time.Duration,
 	idle_to:     time.Duration,
 	hooks:       Hooks,
+	stage_fault: ^Stage_Fault, // borrowed test hook for file downloads
 	trust:       ^Trust, // lifetime: owned by this Client until client_destroy
 }
 
@@ -1033,11 +1034,13 @@ Download_Options :: struct {
 	range:         Maybe(Range_Spec),
 	if_none_match: Maybe(string),
 	max_bytes:     u64, // zero applies no extra cap beyond the object length
+	durable:       bool,
 }
 
 Download_Result :: struct {
 	meta:       Object_Meta, // from the HEAD, owned
 	downloaded: u64,
+	durable: bool,
 }
 
 download_result_destroy :: proc(r: ^Download_Result, allocator: mem.Allocator) {
@@ -1054,6 +1057,7 @@ Sink :: struct {
 	have: bool,
 	check: ^Parallel_Options, // lifetime: borrowed from download_single for all attempts
 	cancelled: bool,
+	durable: bool,
 }
 
 // prepare_sink makes a fresh stage for every attempt. A failed earlier stage
@@ -1071,7 +1075,7 @@ prepare_sink :: proc(user: rawptr, attempt: int) -> Error {
 			k.have = false
 			if e != .None { return .Cleanup_Failed }
 		}
-		st, se := stage_create(k.dest, k.c.allocator)
+		st, se := stage_create(k.dest, k.c.allocator, k.durable, k.c.stage_fault)
 		if se != .None { return se }
 		k.st = st
 		k.have = true
@@ -1116,10 +1120,11 @@ download_file :: proc(
 	if opts.max_bytes > 0 && length > opts.max_bytes { return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0) }
 	if length > u64(max(i64)) { return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0) }
 
-	e := download_single(c, bucket, key, dest, &meta, first, length, want_range, nil, fail)
+	durable := false
+	e := download_single(c, bucket, key, dest, &meta, first, length, want_range, nil, opts.durable, &durable, fail)
 	if e != .None { return {}, e }
 	committed = true
-	return Download_Result{meta = meta, downloaded = length}, .None
+	return Download_Result{meta = meta, downloaded = length, durable = durable}, .None
 }
 
 @(private)
@@ -1130,6 +1135,8 @@ download_single :: proc(
 	first, length: u64,
 	want_range: bool,
 	check: ^Parallel_Options,
+	durable: bool,
+	flushed: ^bool,
 	fail: ^Failure,
 ) -> Error {
 	t, te := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
@@ -1137,11 +1144,11 @@ download_single :: proc(
 	defer target_destroy(&t, c.allocator)
 
 	// 3. Stage, then GET with If-Match and the resolved closed range.
-	st, se := stage_create(dest, c.allocator)
+	st, se := stage_create(dest, c.allocator, durable, c.stage_fault)
 	if se != .None { return set_fail(c, fail, .Get_Object, se, 0, "", "", 0) }
 	g := Gate{op = .Get_Object, max_memory = c.max_resp, file = true}
 	// lifetime: this call owns the stage and gate through the synchronous GET.
-	sink := Sink{c = c, dest = dest, st = st, gate = &g, have = true, check = check}
+	sink := Sink{c = c, dest = dest, st = st, gate = &g, have = true, check = check, durable = durable}
 	promoted := false
 	defer if !promoted {
 		if sink.have {
@@ -1194,9 +1201,20 @@ download_single :: proc(
 		}
 	}
 	// 4. Promote only after complete, validated, flushed close.
-	if pe := stage_promote(&sink.st); pe != .None { return set_fail(c, fail, .Get_Object, pe, r.head.status, "", "", info.attempts, info.retries) }
+	if pe := promote_download(c, &sink.st, fail, r.head.status, info.attempts, info.retries, flushed); pe != .None { return pe }
 	sink.have = false
 	promoted = true
+	return .None
+}
+
+@(private)
+promote_download :: proc(c: ^Client, s: ^Stage, fail: ^Failure, status, attempts, retries: int, flushed: ^bool) -> Error {
+	if e := stage_promote(s); e != .None {
+		set_fail(c, fail, .Get_Object, e, status, "", "", attempts, retries)
+		if fail != nil { fail.published = s.pub.outcome == .Published }
+		return e
+	}
+	flushed^ = s.pub.outcome == .Durable
 	return .None
 }
 

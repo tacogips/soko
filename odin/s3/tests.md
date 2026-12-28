@@ -87,3 +87,12 @@ mise exec -- quint run odin/s3/specs/s3.qnt --invariant=safe --seed=42 --max-sam
 ## Coverage limits
 
 Lean proofs cover range resolution, the budget guard, the decimal parse step and the exchange bound. The Quint model covers control flow with opaque digests. Neither covers parsing, TLS or file-system behavior.
+
+## Durable downloads
+
+`durable_test.odin` checks the order and identities of the synced descriptors,
+retry stage creation, failures before and after rename, actual failed writes,
+cleanup and allocation failure. It exercises single GET and three-part
+parallel publication. The signed loopback storage round trip downloads both
+whole and ranged files with durability enabled. The shared Quint replay
+advances the real stage executor through one operation at a time.

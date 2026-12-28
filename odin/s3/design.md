@@ -106,3 +106,12 @@ mise exec -- odin test odin/s3 -out:.raven/s3/s3-tests
 mise exec -- odin build odin/s3/smoke -out:.raven/s3/smoke
 python3 -B tests/signing/loopback.py .raven/s3/smoke
 ```
+
+## Durable downloads
+
+Set `Download_Options.durable` or `Parallel_Options.durable` to full-sync the
+stage, close it, sync its ancestors, rename and sync the destination parent.
+Use a destination path whose hierarchy remains in place during publication.
+An ancestor that cannot be opened causes the download to fail before rename.
+A parent sync failure after rename returns `File_Io` with
+`Failure.published = true`. See the [shared contract](../../docs/migration/soko-durable-publication.md).

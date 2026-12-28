@@ -29,13 +29,13 @@ test_download_part_partition :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
+@(private)
 Range_Scenario :: enum {
 	Normal, Reverse, Busy_Once, Cut_Once, Busy_Always, Changed, New_Tag, Ignores_Range,
 	Gone, Unsatisfiable, Bad_Total, Cancel_Body, Cancel_Backoff, Small, Not_Modified,
 }
 
-@(private = "file")
+@(private)
 Range_Server :: struct {
 	mode: Range_Scenario,
 	lock: sync.Mutex,
@@ -56,7 +56,7 @@ range_server_cancel :: proc(user: rawptr) -> bool {
 	return sync.atomic_load(&server.cancel_ready)
 }
 
-@(private = "file")
+@(private)
 range_server_sleep :: proc(user: rawptr, _: u64) {
 	// lifetime: the test owns the server until the download returns.
 	server := (^Range_Server)(user)
@@ -94,7 +94,7 @@ range_reply :: proc(req: http.Request, status: int, headers: []http.Field, alloc
 	return {head = head, allocator = allocator}, {}
 }
 
-@(private = "file")
+@(private)
 range_server_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
 	// lifetime: the test owns the server, and the exchange owns the gate.
 	server := (^Range_Server)(user)

@@ -47,6 +47,7 @@ short entry points. They hold no list of checks of their own.
 | `test:signing` formal commands | `proof` entries for `Encoding.lean` and `Sort.lean`, the `sigv4.qnt` model with `inv_all` and its three named runs, and `build` and `replay` entries for `odin/sigv4/replay`. The native signing tests and exported oracle stay. |
 | `test:storage-proofs` and `test:s3-replay` formal commands | ObjectFS and S3 `proof` and `model` entries, plus `build odin/s3/replay` and its generated and checked-in `replay` entries. The ObjectFS fixtures and generated replay still run in `test:storage-proofs`. The native S3 replay tests stay. |
 | `test:s3xml` proof and model check | `proof odin/s3xml/proofs/Verified.lean` and `model odin/s3xml/parser.qnt`. The native test still generates and consumes its own 100 traces. |
+| Durable file publication | `odin/publish/proofs/Machine.lean` extraction and vectors, `Order.lean` proof, `publish.qnt` simulation and TLC, and generated and checked-in replays on both filesystem executors. `test:publish` exercises the native transition table and replay mutation controls. |
 | `test:multipart` proof and model check | `proof odin/s3/multipart/Upload.lean` and `model odin/s3/multipart/upload.qnt`. The native tests and both replay batches stay in `test:multipart`. |
 
 The pinned verifier discovers replay programs through their `quint-odin`

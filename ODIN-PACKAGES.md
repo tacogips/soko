@@ -13,6 +13,11 @@ HTTP owns connection lifetime and transport errors. Keep XML decoding
 in s3xml. Do not let borrowed response data survive reuse of its input
 buffer. Avoid introducing a server or TLS requirement for local use.
 
+The pure `odin/publish` package owns the publication operation order used by
+S3 and objectfs. Its Darwin sibling `odin/publish/disk` owns shared descriptor
+traversal and sync policy. Each adapter owns its stage, destination and error
+mapping. The replay imports both adapters and has no production callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -23,4 +28,6 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 ```

@@ -16,6 +16,7 @@ Parallel_Options :: struct {
 	expected_sha256: Maybe(string), // exactly 64 lowercase hex digits
 	cancel: Upload_Cancel, // called only on the calling thread
 	cancel_user: rawptr, // lifetime: borrowed from the caller for the download
+	durable: bool,
 }
 
 @(private)

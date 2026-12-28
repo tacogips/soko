@@ -99,7 +99,9 @@ Places most likely to need a compile fix, because I could not inspect the compil
 | `names.odin` | Pure code: bucket/key validation, slash splitting, `range_select`, `page_bounds`, sorting, MIME table, ETag source text. No OS calls. |
 | `digest.odin` | MD5 (own implementation, RFC 1321), SHA-256 via `core:crypto/sha2`, hex, running `Digests` with overflow-checked byte count. |
 | `sys_darwin.odin` | libSystem declarations (`openat`, `fstatat`, `mkdirat`, `unlinkat`, `renameat`, `pread`, `fdopendir`, ...), errno, `Stat`, `Dirent`. |
-| `store.odin` | `Store`, `Scope`, directory-relative walking, staging, publication, put/get/head/delete/stream/export. |
+| `store.odin` | `Store`, `Scope`, directory-relative walking, reads and streams. |
+| `stage.odin` | Staged writes, cleanup and execution of the shared publication machine. |
+| `write.odin` | Put, export, delete and their per-call publication state. |
 | `listing.odin` | `object_list` (paged) and `object_list_ids` (Bukko `list_prefix`). |
 | `names_test.odin`, `store_test.odin`, `boundary_test.odin`, `integration_test.odin`, `differential_test.odin`, `alloc_test.odin` | Native tests. |
 | `round2_test.odin` | Round-2 regressions: non-directory bucket, `max_keys = 0`, concurrent failure reporting, allocation fault injection. |
@@ -113,17 +115,17 @@ Places most likely to need a compile fix, because I could not inspect the compil
 ```odin
 trusted_dir_open(path) -> (Trusted_Dir, Error)      // the only place a symlink is followed
 trusted_dir_close(^Trusted_Dir)
-store_open(base, root_rel, default_bucket, read_only := false, allocator) -> (^Store, Error)
+store_open(base, root_rel, default_bucket, read_only := false, allocator, durable := false) -> (^Store, Error)
 store_close(^Store)
 store_scope(store, bucket) -> (Scope, Error);  store_default_scope(store) -> Scope
 
-object_put_bytes(scope, key, data, content_type, allocator, primary: ^Error = nil) -> (Put_Result, Error)
-object_put_file(scope, key, src_dir, src_rel, content_type, allocator, primary = nil) -> (Put_Result, Error)
+object_put_bytes(scope, key, data, content_type, allocator, primary: ^Error = nil, state: ^Write_State = nil) -> (Put_Result, Error)
+object_put_file(scope, key, src_dir, src_rel, content_type, allocator, primary = nil, state = nil) -> (Put_Result, Error)
 object_head(scope, key, allocator) -> (Object_Meta, found: bool, Error)
 object_get(scope, key, rng: Maybe(Range), allocator) -> (Object_Meta, []u8, Error)
 object_stream(scope, key, rng, sink, user, allocator) -> (Object_Meta, Error)
-object_export(scope, key, rng, dest_dir, dest_rel, allocator, primary = nil) -> (Object_Meta, Error)
-object_delete(scope, key) -> Error
+object_export(scope, key, rng, dest_dir, dest_rel, allocator, primary = nil, state = nil) -> (Object_Meta, Error)
+object_delete(scope, key, state = nil) -> Error
 object_bucket_remnants(scope) -> (int, Error)       // hidden stages left by Cleanup_Failed (diagnostics, replay)
 object_list(scope, List_Request, allocator) -> (List_Page, Error)
 object_list_ids(scope, prefix, allocator) -> ([]Object_Id, Error)
@@ -291,3 +293,14 @@ remnant and read-only reopen; read-only seeded store). Minimize a failing genera
    edit made).
 3. `tests/storage` and other callers keep compiling unchanged: the new `primary` parameters
    are trailing and optional.
+
+## Durable publication
+
+Writable durable open syncs the default bucket and its ancestors through the
+trusted base. Each put syncs the stage and walks from the destination parent
+to the store root. Exports use the trusted export directory as their anchor.
+The store mutex covers the destination recheck and the rename or unlink.
+Syncs run outside the mutex. The caller owns the optional `Write_State`.
+A sync failure after rename or unlink preserves `Published` and returns the
+mapped error. A later delete of an absent leaf syncs the parent again, when
+the parent exists.
