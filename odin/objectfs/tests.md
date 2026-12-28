@@ -35,8 +35,24 @@ Lean additions: `joinAll_splitSlash`, `ValidSplit` rejections, `effLimit_*`, `pi
 `after_after`, `token_feed`.
 
 Known remaining gaps: the differential test still models single-bucket byte puts; parent-swap
-confinement is exercised only during `put_file`; the `page_bounds` binary search is compared
-with an oracle by tests, not proved.
+confinement is exercised only during `put_file`.
+
+## Listing (`listing_test.odin`)
+
+| Test | Check |
+| --- | --- |
+| `test_walk_denied_during_lookup` | A mode change during the walk makes the first or the second `lstat` fail: the listing reports `Access_Denied`. |
+| `test_walk_stat_fault` | An I/O error at each entry in turn fails both list calls. |
+| `test_listing_omitted_and_strict` | Counts, tokens and limits with one denied object, the strict form, and the old calls. |
+| `test_listing_omitted_across_pages` | 1001 objects, first and last denied: 999 ids and a count of 2. |
+| `test_listing_vanishing_names_and_token` | Files and directories that vanish during the walk or before the metadata read. The token still moves on. |
+| `test_listing_replaced_by_link` | A link put in place of a directory or object is not followed; the object counts as omitted. |
+| `test_page_bounds_exhaustive` | Counts 0 to 9, every cursor position, limits -1 to 11 against a linear filter. |
+| `test_listing_denied_allocation_sweep` | Every allocation fails in turn, with and without `strict`: no leak. |
+
+Tests that rely on file modes return early for a user that modes do not bind. The replay runners
+have mutation controls in `replay/mutation_test.odin` and `replay_listing/mutation_test.odin`.
+Changes between the two `lstat` calls of one walk are covered here, not by the model.
 
 ## Status (round 1 text, kept for history; superseded by the section above)
 
@@ -184,8 +200,8 @@ something I could not check.
 
 * No test runs on `amd64` (`$INODE64` link names are unexercised) or on a case-sensitive volume;
   the alias tests only observe a difference on the default case-insensitive APFS.
-* Parent swap is tested for put only. There is no hook inside export or listing to substitute
-  a directory mid-operation.
+* Parent swap is tested for put only. There is no hook inside export to substitute a
+  directory mid-operation. Listing has one, `Fault.on_list`.
 * Several stores over one root are outside the design's contract (mutations are serialized by
   one store's mutex), so concurrent creation across independent stores is not asserted.
 * Permission-denied tests do nothing observable when run with privileges that bypass modes.
@@ -193,8 +209,8 @@ something I could not check.
   implementation to compare against, because I could not confirm a `core:` import path.
 * The ETag of objects above 4 MiB has no independent vector. It is checked only against the same
   stat-derived helper (original 4 MiB test).
-* The Lean proofs and Quint model are not re-checked by these tests. The model has no replay
-  driver, so no Odin run is compared to a Quint trace.
+* `odin test odin/objectfs` does not check the Lean proofs and Quint models. `raven verify` does,
+  and it replays their traces on the real store.
 
 ## Durable writes
 

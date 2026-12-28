@@ -7,10 +7,11 @@ Standalone proofs for the pure algorithms of `odin/objectfs` (see `names.odin`).
 * Scope: arithmetic of ranges, slash decomposition and (both directions of) reconstruction of
   keys, the acceptance predicate of `split_slash`, `effective_limit` / `pick_cursor`, and
   pagination progress/losslessness over strictly ascending distinct keys, including the
-  feed-back of the emitted continuation token (`token_feed`). The binary search inside
-  `page_bounds`, the OS behaviour, digest implementations and allocation are NOT covered
-  here; they are covered by native and differential tests (differential_test.odin compares
-  `page_bounds` with a linear-scan oracle over many sizes, limits and cursors).
+  feed-back of the emitted continuation token (`token_feed`). These definitions are a model:
+  no theorem here is about extracted Odin code. The binary search inside `page_bounds` is
+  proved in `../paging/proofs/Page.lean` on code extracted from the shipped package. The OS
+  behaviour, digest implementations and allocation are NOT proved; native and differential
+  tests cover them.
 
 Check with `mise exec -- raven-lean prove odin/objectfs/proofs/ObjectFs.lean`
 (or `mise exec -- raven verify odin/objectfs/proofs/ObjectFs.lean`).

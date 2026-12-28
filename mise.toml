@@ -195,10 +195,8 @@ run = [
 [tasks."test:storage-proofs"]
 depends = ["build:port-raven"]
 run = [
-  "odin test odin/objectfs/replay -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-replay-tests",
-  "odin build odin/objectfs/replay -vet -vet-packages:main -out:.raven/objectfs-replay-fixtures",
-  ".raven/objectfs-replay-fixtures odin/objectfs/replay/traces/*.itf.json",
-  "RAVEN_RUNNER=odin/objectfs/replay bin/raven quint test odin/objectfs/model/objectfs.qnt safe 100 60 12345",
+  "odin test odin/objectfs/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-replay-tests",
+  "odin test odin/objectfs/replay_listing -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-listing-replay-tests",
 ]
 
 [tasks."build:tls"]
@@ -234,6 +232,7 @@ run = '''
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

@@ -1,15 +1,9 @@
 #+build darwin
 // Executable replay of ITF traces of model/objectfs.qnt against the Odin package.
 //
-//   mise exec -- odin build odin/objectfs/replay -out:.raven/objectfs-replay-bin
+//   mise exec -- raven verify odin/objectfs   (generated and checked-in traces)
+//   mise exec -- odin build odin/objectfs/replay -o:none -out:.raven/objectfs-replay-bin
 //   .raven/objectfs-replay-bin odin/objectfs/replay/traces/*.itf.json
-//   mkdir -p .raven/objectfs-replay && cd .raven/objectfs-replay && \
-//   mise exec -- quint run ../../odin/objectfs/model/objectfs.qnt --invariant=safe \
-//       --max-samples=30 --n-traces=30 --max-steps=14 --seed=12345 --out-itf=gen.itf.json
-//   (Quint 0.35: --n-traces needs --max-samples >= it, and an --out-itf path starting with
-//    a dot is mangled when --n-traces > 1, so write a dot-free relative name from inside the
-//    output directory. The files are gen0.itf.json .. gen29.itf.json.)
-//   .raven/objectfs-replay-bin .raven/objectfs-replay/gen*.itf.json  (from the repository root)
 //
 // Each trace starts from the model's initial state: the store is seeded with the committed
 // contents and opened with the traced read-only flag. Every following state names an operation
@@ -28,14 +22,14 @@
 // and they change only the id they name.
 //
 // Exit status: 0 when every trace replays, 1 on the first divergence (the trace path, state
-// index and field are printed), 2 on usage or decoding errors.
+// index and field are printed, and the store is kept), 2 on usage, decoding or fixture errors.
 package main
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:time"
+import q "../../../quint-odin"
 import fs ".."
 
 BUCKETS := [2]string{"bucket-a", "bucket-b"}
@@ -69,154 +63,103 @@ Run :: struct {
 	base:      fs.Trusted_Dir,
 	store:     ^fs.Store,
 	read_only: bool,
-	failed:    bool,
+	field:     string, // the first field that differed; empty while the trace agrees
 	step:      int,
+	mutation:  Mutation,
+}
+
+// Wrong executors for the controls in mutation_test.odin.
+Mutation :: enum {
+	None,
+	List_Drops_First,
+	Commit_Touches_Other_Bucket,
 }
 
 // ---------------------------------------------------------------------------------------
 // ITF decoding
 // ---------------------------------------------------------------------------------------
 
-as_str :: proc(v: json.Value) -> (s: string, ok: bool) {
-	x, is_str := v.(json.String)
-	return string(x), is_str
+Decode :: struct {
+	bad: bool, // any wrong type, missing or unknown field, or unknown name
 }
 
-as_bool :: proc(v: json.Value) -> (b: bool, ok: bool) {
-	x, is_bool := v.(json.Boolean)
-	return bool(x), is_bool
+as_record :: proc(d: ^Decode, v: q.Value, names: ..string) -> q.Record {
+	r, err := q.expect_record(v)
+	d.bad ||= err != nil || q.require_exact_fields(r, names) != nil
+	return r
 }
 
-as_id :: proc(v: json.Value) -> (bucket: string, key: string, ok: bool) {
-	o, is_obj := v.(json.Object)
-	if !is_obj {
-		return
-	}
-	b, bok := as_str(o["bucket"])
-	k, kok := as_str(o["key"])
-	return b, k, bok && kok
+as_str :: proc(d: ^Decode, v: q.Value) -> string {
+	s, err := q.expect_string(v)
+	d.bad ||= err != nil
+	return s
 }
 
-Pair :: struct {
-	k, v: json.Value,
+as_bool :: proc(d: ^Decode, v: q.Value) -> bool {
+	b, err := q.expect_bool(v)
+	d.bad ||= err != nil
+	return b
 }
 
-as_map :: proc(v: json.Value) -> (pairs: [dynamic]Pair, ok: bool) {
-	obj, is_obj := v.(json.Object)
-	if !is_obj {
-		return nil, false
-	}
-	arr, is_arr := obj["#map"].(json.Array)
-	if !is_arr {
-		return nil, false
-	}
-	pairs = make([dynamic]Pair, context.temp_allocator)
-	for item in arr {
-		kv, is_kv := item.(json.Array)
-		if !is_kv || len(kv) != 2 {
-			return nil, false
-		}
-		append(&pairs, Pair{kv[0], kv[1]})
-	}
-	return pairs, true
+as_map :: proc(d: ^Decode, v: q.Value) -> q.Map {
+	m, err := q.expect_map(v)
+	d.bad ||= err != nil
+	return m
 }
 
-as_set_strs :: proc(v: json.Value) -> (items: [dynamic]string, ok: bool) {
-	obj, is_obj := v.(json.Object)
-	if !is_obj {
-		return nil, false
-	}
-	arr, is_arr := obj["#set"].(json.Array)
-	if !is_arr {
-		return nil, false
-	}
-	items = make([dynamic]string, context.temp_allocator)
-	for item in arr {
-		s, sok := as_str(item)
-		if !sok {
-			return nil, false
-		}
-		append(&items, s)
-	}
-	return items, true
+as_id :: proc(d: ^Decode, v: q.Value) -> (bucket, key: string) {
+	r := as_record(d, v, "bucket", "key")
+	return as_str(d, q.field_value(r, "bucket")), as_str(d, q.field_value(r, "key"))
 }
 
 compose :: proc(bucket, key: string) -> string {
 	return fmt.tprintf("%s|%s", bucket, key)
 }
 
-decode_state :: proc(v: json.Value) -> (e: Expected, ok: bool) {
-	o, is_obj := v.(json.Object)
-	if !is_obj {
-		return
+// Strings borrow the trace; maps and lists live in the temporary allocator until the next step.
+decode_state :: proc(v: q.Value) -> (e: Expected, ok: bool) {
+	d: Decode
+	o := as_record(&d, v, "committed", "pending", "exports", "others", "prior", "read_only", "op",
+		"last_id", "in_writer", "in_value", "in_dest", "out_status", "out_value", "out_keys")
+	if d.bad {
+		return {}, false
 	}
 	e.committed = make(map[string]string, context.temp_allocator)
 	e.exports = make(map[string]string, context.temp_allocator)
 	e.remnants = make(map[string]int, context.temp_allocator)
+	e.out_keys = make([dynamic]string, context.temp_allocator)
 
-	cpairs, cok := as_map(o["committed"])
-	if !cok {
-		return
+	for item in as_map(&d, q.field_value(o, "committed")) {
+		b, k := as_id(&d, item.key)
+		e.committed[compose(b, k)] = as_str(&d, item.value)
 	}
-	for p in cpairs {
-		b, k, idok := as_id(p.k)
-		val, vok := as_str(p.v)
-		if !idok || !vok {
-			return
-		}
-		e.committed[compose(b, k)] = val
+	for item in as_map(&d, q.field_value(o, "exports")) {
+		e.exports[as_str(&d, item.key)] = as_str(&d, item.value)
 	}
-	epairs, eok := as_map(o["exports"])
-	if !eok {
-		return
-	}
-	for p in epairs {
-		d, dok := as_str(p.k)
-		val, vok := as_str(p.v)
-		if !dok || !vok {
-			return
-		}
-		e.exports[d] = val
-	}
-	ppairs, pok := as_map(o["pending"])
-	if !pok {
-		return
-	}
-	for p in ppairs {
-		rec, is_rec := p.v.(json.Object)
-		if !is_rec {
-			return
-		}
-		phase, phok := as_str(rec["phase"])
-		b, _, idok := as_id(rec["id"])
-		if !phok || !idok {
-			return
-		}
-		if phase == "remnant" {
+	for item in as_map(&d, q.field_value(o, "pending")) {
+		rec := as_record(&d, item.value, "id", "value", "phase", "bytes")
+		b, _ := as_id(&d, q.field_value(rec, "id"))
+		switch as_str(&d, q.field_value(rec, "phase")) {
+		case "remnant":
 			e.remnants[b] += 1
+		case "copying", "synced":
+		case:
+			d.bad = true
 		}
 	}
-	ro, rok := as_bool(o["read_only"])
-	opn, opok := as_str(o["op"])
-	b, k, lok := as_id(o["last_id"])
-	inv, ivok := as_str(o["in_value"])
-	ind, idok2 := as_str(o["in_dest"])
-	ost, osok := as_str(o["out_status"])
-	ovl, ovok := as_str(o["out_value"])
-	keys, kok := as_set_strs(o["out_keys"])
-	if !(rok && opok && lok && ivok && idok2 && osok && ovok && kok) {
-		return
+	keys, kerr := q.expect_set(q.field_value(o, "out_keys"))
+	d.bad ||= kerr != nil
+	for item in keys {
+		append(&e.out_keys, as_str(&d, item))
 	}
-	e.read_only = ro
-	e.op = opn
-	e.bucket = b
-	e.key = k
-	e.in_value = inv
-	e.in_dest = ind
-	e.out_status = ost
-	e.out_value = ovl
-	e.out_keys = keys
-	return e, true
+	e.read_only = as_bool(&d, q.field_value(o, "read_only"))
+	e.op = as_str(&d, q.field_value(o, "op"))
+	e.bucket, e.key = as_id(&d, q.field_value(o, "last_id"))
+	e.in_value = as_str(&d, q.field_value(o, "in_value"))
+	e.in_dest = as_str(&d, q.field_value(o, "in_dest"))
+	e.out_status = as_str(&d, q.field_value(o, "out_status"))
+	e.out_value = as_str(&d, q.field_value(o, "out_value"))
+	return e, !d.bad
 }
 
 // ---------------------------------------------------------------------------------------
@@ -224,8 +167,10 @@ decode_state :: proc(v: json.Value) -> (e: Expected, ok: bool) {
 // ---------------------------------------------------------------------------------------
 
 diverge :: proc(r: ^Run, what: string, want, got: string) {
-	fmt.eprintfln("DIVERGENCE %s state %d: %s: expected %q, actual %q", r.label, r.step, what, want, got)
-	r.failed = true
+	fmt.eprintfln("  %s state %d: %s: expected %q, actual %q", r.label, r.step, what, want, got)
+	if r.field == "" {
+		r.field = what
+	}
 }
 
 open_store :: proc(r: ^Run, read_only: bool) -> bool {
@@ -342,6 +287,13 @@ exec_step :: proc(r: ^Run, e: ^Expected) -> (a: Actual, ok: bool) {
 		a.value = e.in_value
 	case "commit":
 		err := put_call(r, e, nil)
+		if r.mutation == .Commit_Touches_Other_Bucket {
+			other := e^
+			other.bucket = BUCKETS[1] if e.bucket == BUCKETS[0] else BUCKETS[0]
+			if put_call(r, &other, nil) != .None {
+				return a, false
+			}
+		}
 		a.status = status_of(err)
 		a.value = read_value(r, e.bucket, e.key)
 	case "fail_clean":
@@ -390,7 +342,10 @@ exec_step :: proc(r: ^Run, e: ^Expected) -> (a: Actual, ok: bool) {
 		}
 		ids, err := fs.object_list_ids(sc, "", context.temp_allocator)
 		a.status = status_of(err)
-		for id in ids {
+		for id, i in ids {
+			if i == 0 && r.mutation == .List_Drops_First {
+				continue
+			}
 			append(&a.keys, id.key)
 		}
 	case "delete":
@@ -547,37 +502,37 @@ compare_state :: proc(r: ^Run, e: ^Expected, a: ^Actual, before: map[string]stri
 // Trace driver
 // ---------------------------------------------------------------------------------------
 
-replay_trace :: proc(path: string, index: int) -> (code: int) {
-	data, rerr := os.read_entire_file(path, context.allocator)
+// code: 0 agrees, 1 differs in `field`, 2 the trace cannot be used. `field` is a borrowed
+// literal, or temporary memory of the caller.
+replay_trace :: proc(path: string, index: int, mutation := Mutation.None) -> (code: int, field: string) {
+	trace: q.Trace
+	perr, rerr := q.read_trace(&trace, path, context.allocator)
 	if rerr != nil {
 		fmt.eprintfln("cannot read %s", path)
-		return 2
+		return 2, "read"
 	}
-	defer delete(data)
-	root, perr := json.parse(data, parse_integers = true)
-	if perr != .None {
-		fmt.eprintfln("%s: unparsable ITF: %v", path, perr)
-		return 2
+	if perr != nil {
+		fmt.eprintfln("%s: not an ITF trace: %s", path, q.error_string(perr))
+		return 2, "decode"
 	}
-	defer json.destroy_value(root)
-	doc, is_doc := root.(json.Object)
-	states, has_states := doc["states"].(json.Array)
-	if !is_doc || !has_states || len(states) == 0 {
-		fmt.eprintfln("%s: not an ITF trace", path)
-		return 2
+	defer q.destroy_trace(&trace)
+	if len(trace.states) == 0 {
+		fmt.eprintfln("%s: the trace has no states", path)
+		return 2, "decode"
 	}
 
 	// The run directory outlives the per-step temp arena, so it is a heap string.
 	run_dir := fmt.aprintf("%s/run-%d-%d", RUN_ROOT, time.to_unix_nanoseconds(time.now()), index)
 	defer delete(run_dir)
 	r := Run {
-		label = path,
-		dir   = run_dir,
+		label    = path,
+		dir      = run_dir,
+		mutation = mutation,
 	}
 	base, berr := fs.trusted_dir_open(".raven")
 	if berr != .None {
 		fmt.eprintfln("cannot open the Raven output directory: %v", berr)
-		return 2
+		return 2, "fixture"
 	}
 	r.base = base
 	defer fs.trusted_dir_close(&r.base)
@@ -585,37 +540,33 @@ replay_trace :: proc(path: string, index: int) -> (code: int) {
 		fs.store_close(r.store)
 	}
 
-	for st, i in states {
+	for st, i in trace.states {
 		free_all(context.temp_allocator)
 		r.step = i
 		e, dok := decode_state(st)
-		if !dok {
+		if !dok || (e.op == "init") != (i == 0) {
 			fmt.eprintfln("%s: state %d does not decode", path, i)
-			return 2
+			return 2, "decode"
 		}
 		if i == 0 {
-			if e.op != "init" {
-				fmt.eprintfln("%s: the first state must be init, got %q", path, e.op)
-				return 2
-			}
 			if !open_store(&r, false) {
-				return 2
+				return 2, "fixture"
 			}
 			for k, v in e.committed {
 				sep := strings.index_byte(k, '|')
 				sc, sok := scope_of(&r, k[:sep])
 				if !sok {
-					return 2
+					return 2, "fixture"
 				}
 				res, perr2 := fs.object_put_bytes(sc, k[sep + 1:], transmute([]u8)v, "", context.temp_allocator)
 				_ = res
 				if perr2 != .None {
 					fmt.eprintfln("%s: seeding %s failed: %v", path, k, perr2)
-					return 2
+					return 2, "fixture"
 				}
 			}
 			if e.read_only && !open_store(&r, true) {
-				return 2
+				return 2, "fixture"
 			}
 			empty: Actual
 			compare_state(&r, &e, &empty, nil)
@@ -623,21 +574,35 @@ replay_trace :: proc(path: string, index: int) -> (code: int) {
 			before, bok := snapshot(&r)
 			if !bok {
 				diverge(&r, "snapshot before", "readable store", "unreadable store")
-				return 1
+			} else {
+				a, ok := exec_step(&r, &e)
+				if !ok {
+					return 2, "action"
+				}
+				compare_state(&r, &e, &a, before)
 			}
-			a, ok := exec_step(&r, &e)
-			if !ok {
-				return 2
-			}
-			compare_state(&r, &e, &a, before)
 		}
-		if r.failed {
-			fmt.eprintfln("FAIL %s at state %d (op %s); store kept in .raven/%s", path, i, e.op, r.dir)
-			return 1
+		if r.field != "" {
+			// The form that `raven quint shrink` reads.
+			fmt.eprintfln("%s step %d action %s kind MISMATCH", path, i, e.op)
+			fmt.eprintfln("  field %s differs", r.field)
+			if mutation == .None {
+				fmt.eprintfln("  store kept in .raven/%s", r.dir)
+			} else if !remove_run(&r) {
+				return 2, "cleanup"
+			}
+			return 1, r.field
 		}
 	}
-	fmt.printfln("ok   %s: %d states replayed against .raven/%s", path, len(states), r.dir)
-	return 0
+	if !remove_run(&r) {
+		fmt.eprintfln("%s: cannot remove .raven/%s", path, r.dir)
+		return 2, "cleanup"
+	}
+	return 0, ""
+}
+
+remove_run :: proc(r: ^Run) -> bool {
+	return os.remove_all(fmt.tprintf(".raven/%s", r.dir)) == nil
 }
 
 main :: proc() {
@@ -646,8 +611,9 @@ main :: proc() {
 		os.exit(2)
 	}
 	for path, i in os.args[1:] {
-		if code := replay_trace(path, i); code != 0 {
+		if code, _ := replay_trace(path, i); code != 0 {
 			os.exit(code)
 		}
+		fmt.printfln("ok %s", path)
 	}
 }

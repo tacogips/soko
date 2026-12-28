@@ -20,6 +20,14 @@ Use HTTPS and supply credentials at the call site. Do not log signed URLs
 or headers. The port is under review. Live AWS endpoints, large multipart
 transfers and cancellation during DNS or connection setup remain unverified.
 
+## Complete listings
+
+`objectfs.object_list` and `object_list_ids` fail when a directory or entry
+cannot be examined. An object that is listed but whose metadata read is
+denied is left out and counted: in `List_Page.omitted`, or through the
+optional `omitted` parameter of `object_list_ids`. Set `strict` to get
+`Access_Denied` instead. A listing is not a snapshot of a changing directory.
+
 ## Durable file publication
 
 Set `durable = true` on S3 download options or pass it to objectfs

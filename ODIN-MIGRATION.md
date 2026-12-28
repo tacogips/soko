@@ -55,3 +55,10 @@ and Python to produce a checked TSV corpus under .raven/signing-oracle.
 Run `mise run --jobs 2 verify:soko-s3` for the S3 package and loopback
 TLS checks. See [the slice design](docs/migration/port-soko-s3.md) for the
 remaining HTTP integration gaps.
+
+## Local object store
+
+| Item | Status |
+| --- | --- |
+| Complete listing | Implemented in `odin/objectfs`. Errors during the walk stop the listing. Denied objects are counted, and `strict` turns them into `Access_Denied`. The page arithmetic is proved on code extracted from `odin/objectfs/paging`, and Quint traces of paged listings drive the real store. See [the design](docs/migration/soko-complete-listing.md). |
+| Bukko adoption of strict listing | Open. Bukko calls `object_list_ids` without `strict`, so a denied object is still left out of its library unless it reads `omitted` or sets `strict`. |

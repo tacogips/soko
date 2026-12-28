@@ -97,6 +97,7 @@ Places most likely to need a compile fix, because I could not inspect the compil
 | File | Purpose |
 | --- | --- |
 | `names.odin` | Pure code: bucket/key validation, slash splitting, `range_select`, `page_bounds`, sorting, MIME table, ETag source text. No OS calls. |
+| `paging/paging.odin` | Pure search and window arithmetic of one page, without strings, so that Raven can extract it. |
 | `digest.odin` | MD5 (own implementation, RFC 1321), SHA-256 via `core:crypto/sha2`, hex, running `Digests` with overflow-checked byte count. |
 | `sys_darwin.odin` | libSystem declarations (`openat`, `fstatat`, `mkdirat`, `unlinkat`, `renameat`, `pread`, `fdopendir`, ...), errno, `Stat`, `Dirent`. |
 | `store.odin` | `Store`, `Scope`, directory-relative walking, reads and streams. |
@@ -105,9 +106,12 @@ Places most likely to need a compile fix, because I could not inspect the compil
 | `listing.odin` | `object_list` (paged) and `object_list_ids` (Bukko `list_prefix`). |
 | `names_test.odin`, `store_test.odin`, `boundary_test.odin`, `integration_test.odin`, `differential_test.odin`, `alloc_test.odin` | Native tests. |
 | `round2_test.odin` | Round-2 regressions: non-directory bucket, `max_keys = 0`, concurrent failure reporting, allocation fault injection. |
+| `listing_test.odin` | Walk errors, denied and vanished objects, strict listing, exhaustive `page_bounds`, allocation sweep. |
+| `replay_listing/` | Replay of `model/listing.qnt`: paged listings while files change, with mutation controls. |
 | `replay/main.odin`, `replay/traces/*.itf.json` | Executable ITF replay of the Quint model against a real isolated store, and checked-in regression traces. |
-| `proofs/ObjectFs.lean` | Standalone Lean 4 proofs. |
-| `model/objectfs.qnt` | Quint transition model. |
+| `proofs/ObjectFs.lean` | Standalone Lean 4 proofs about a model of the algorithms. |
+| `paging/proofs/` | `Paging.lean`, extracted from the shipped package, and theorems about it in `Page.lean`. |
+| `model/objectfs.qnt`, `model/listing.qnt` | Quint models of object replacement and of paged listing. |
 | `design.md` | Reviewed invariants (unchanged). |
 
 ## Public API (package `objectfs`)
@@ -128,7 +132,7 @@ object_export(scope, key, rng, dest_dir, dest_rel, allocator, primary = nil, sta
 object_delete(scope, key, state = nil) -> Error
 object_bucket_remnants(scope) -> (int, Error)       // hidden stages left by Cleanup_Failed (diagnostics, replay)
 object_list(scope, List_Request, allocator) -> (List_Page, Error)
-object_list_ids(scope, prefix, allocator) -> ([]Object_Id, Error)
+object_list_ids(scope, prefix, allocator, strict := false, omitted: ^int = nil) -> ([]Object_Id, Error)
 ```
 
 `*_destroy` procedures release results with the allocator they were created with; results do
@@ -192,11 +196,14 @@ not depend on the store, so they may outlive `store_close`.
    SHA-256 over decimal `inode:size:mtime_ns` (128-bit epoch nanoseconds, 0 before the epoch).
    Put derives it from the staged inode, export reports the source identity.
 5. **Listing.** One walk collects eligible keys (skips links, special files, staging names,
-   non-UTF-8 and otherwise invalid managed names; propagates directory access failures),
+   non-UTF-8 and otherwise invalid managed names; an entry that vanished is skipped, any
+   other error of the walk ends the listing),
    sorts them in unsigned byte order, then `page_bounds` applies the cursor (nonempty token,
    else nonempty `start_after`) and the limit (default 1000, cap 1000, 0 = empty terminal
    page). Metadata is read only for the returned page; entries that vanish meanwhile are
-   omitted. The next token is the last returned key and only present when truncated.
+   skipped. A denied metadata read is counted in `omitted`, or ends the call with
+   `Access_Denied` when `strict` is set. The next token is the last chosen key, whether or not
+   its entry was returned, and only present when truncated.
 
 ### Deliberate choices and deviations
 
@@ -259,7 +266,8 @@ acceptance, exact bounded length, u64 non-overflow (`rangeSelect_fits_u64`); `sp
 `join1` decomposition and reconstruction (`split_join`, `join_injective`); pagination
 (`page_continues`: keys after the token are exactly the remainder; `page_progress`;
 `page_lossless`; `drain_eq`: concatenated pages equal the list). Scope is arithmetic and list
-structure only. Odin boundary vectors in the tests are the bridge; OS behaviour, digests and
+structure only and concerns a model. `paging/proofs/Page.lean` proves the extracted page
+arithmetic: the search equals a linear filter and a truncated page moves the cursor forward. Odin boundary vectors in the tests are the bridge; OS behaviour, digests and
 allocation are not proved. Written without a Lean checker, so tactic steps (`simp`/`omega`
 closures, lemma names such as `List.pairwise_append`, `List.filter_cons`) may need adjusting.
 
@@ -272,9 +280,16 @@ change only at commit/delete (`stable_state`), no other id ever changes (`others
 no partial bytes are readable or exported, read/head/list/export/delete semantics,
 read-only rejection, well-formed stages, failure reports. TLC state space was the problem in
 round 1 (54M states, not finished); the round-2 domain and auxiliary state are much smaller,
-but the TLC run has not been repeated, so no completion time is claimed.
+and TLC finishes within `raven verify`.
 
-`replay/main.odin` is the executable replay: it decodes ITF traces, seeds a real store under
+`model/listing.qnt` models one bucket with three keys, denied files and a blocked directory,
+with one outside change between two pages or between the walk and the metadata read. Its
+invariants say that a finished listing returned every steady key once or counts an omission,
+that strict listings omit nothing, and that the cursor moves forward. `replay_listing/` drives
+the real store with its traces, uses the token that the store returned, and reads the files
+back from the disk. It needs an ordinary user, because it relies on file modes.
+
+`replay/main.odin` is the executable replay of `objectfs.qnt`: it decodes ITF traces, seeds a real store under
 `.raven/objectfs-replay/run-*`, performs the public call named by each step from the traced
 inputs alone, and compares outputs, the full committed contents of both buckets, hidden
 remnant counts, exported files and the read-only flag with the traced state, plus an

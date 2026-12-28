@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
+import "paging"
 
 MAX_KEY_BYTES :: 1024
 MIN_BUCKET_BYTES :: 3
@@ -297,26 +298,15 @@ page_bounds :: proc(keys: []string, cursor: string, limit: int) -> (lo: int, hi:
 	if limit <= 0 {
 		return 0, 0, false
 	}
-	lo = 0
+	search := paging.search_begin(u64(len(keys)))
 	if len(cursor) > 0 {
-		// first index whose key is strictly greater than the cursor
-		a := 0
-		b := len(keys)
-		for a < b {
-			mid := a + (b - a) / 2
-			if strings.compare(keys[mid], cursor) <= 0 {
-				a = mid + 1
-			} else {
-				b = mid
-			}
+		for search.lo < search.hi {
+			mid := paging.search_mid(search)
+			paging.search_step(&search, strings.compare(keys[mid], cursor) > 0)
 		}
-		lo = a
 	}
-	remaining := len(keys) - lo
-	if remaining > limit {
-		return lo, lo + limit, true
-	}
-	return lo, len(keys), false
+	window := paging.window(search.lo, u64(len(keys)), u64(limit))
+	return int(window.lo), int(window.hi), window.truncated
 }
 
 // Sorts by unsigned byte order and removes duplicates in place, shrinking `keys` to the unique

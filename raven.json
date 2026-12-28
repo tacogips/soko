@@ -1,6 +1,11 @@
 {
   "version": 1,
   "models": {
+    "odin/objectfs/model/listing.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(vanished_page|omitted|strict|blocked|drain)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(uncounted|skipped_directory|token)_run$"}
+    ],
+    "odin/objectfs/model/objectfs.qnt": {"verify": ["--backend", "tlc"]},
     "odin/publish/model/publish.qnt": [
       {"samples": 1000, "steps": 20, "seed": 12345, "runs": "^(durable|parent_sync_failed|remove|plain_may_tear)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
@@ -10,6 +15,8 @@
     "specs/kv_lease.qnt": {"verify": ["--backend", "tlc"]}
   },
   "replays": {
+    "odin/objectfs/replay": {"models": ["odin/objectfs/model/objectfs.qnt"]},
+    "odin/objectfs/replay_listing": {"models": ["odin/objectfs/model/listing.qnt"]},
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
     "replay": {"models": ["specs/counter.qnt"]}
   },
@@ -19,7 +26,6 @@
     "tests/regression/kv_keep_expired_mutant.itf.json": "examples/kv_lease"
   },
   "skip": {
-    "odin/objectfs/replay/traces": "The ObjectFS runner uses core JSON. test:storage-proofs runs its fixtures and generated traces.",
     "tests/itf": "The ITF decoder tests use custom validation and malformed fixtures. test:itf runs them.",
     "tests/regression/gate_arming_overflow.itf.json": "Historical gate-controller mutation witness without a checked-in runner.",
     "tests/regression/gate_no_fault_latch.itf.json": "Historical gate-controller mutation witness without a checked-in runner.",

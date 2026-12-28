@@ -40,9 +40,17 @@ collect_name :: proc(ctx: rawptr, name: string) -> bool {
 
 @(private)
 Walk :: struct {
+	store:     ^Store,
 	prefix:    string,
 	keys:      [dynamic]string,
 	allocator: runtime.Allocator,
+}
+
+@(private)
+list_hook :: proc(s: ^Store, step: List_Step, key: string) {
+	if s.fault.on_list != nil {
+		s.fault.on_list(s.fault.user, step, key)
+	}
 }
 
 // Handles one directory entry. `key` is owned by the caller unless `moved` is returned true,
@@ -52,9 +60,16 @@ walk_entry :: proc(w: ^Walk, dir: c.int, name: string, key: string, depth: int) 
 	if len(key) > MAX_KEY_BYTES {
 		return false, .None
 	}
+	list_hook(w.store, .Name, key)
+	if fault_fires(w.store, .Stat) {
+		return false, .Io
+	}
 	st, serr := lstat_at(dir, name)
+	if serr == .Not_Found {
+		return false, .None // vanished
+	}
 	if serr != .None {
-		return false, .None // vanished or unreadable leaf: not an eligible entry
+		return false, serr
 	}
 	if is_reg(st) {
 		if strings.has_prefix(key, w.prefix) {
@@ -76,6 +91,7 @@ walk_entry :: proc(w: ^Walk, dir: c.int, name: string, key: string, depth: int) 
 	if len(w.prefix) > 0 && !strings.has_prefix(dirp, w.prefix) && !strings.has_prefix(w.prefix, dirp) {
 		return false, .None // this subtree cannot contain a match
 	}
+	list_hook(w.store, .Directory, key)
 	child, cerr := open_dir_at(dir, name)
 	if cerr == .None {
 		defer sys_close(child)
@@ -85,7 +101,13 @@ walk_entry :: proc(w: ^Walk, dir: c.int, name: string, key: string, depth: int) 
 		// A symlink swapped in after the check is skipped; a real directory that cannot be
 		// opened is a failure that must be reported.
 		again, aerr := lstat_at(dir, name)
-		if aerr == .None && is_dir(again) {
+		if aerr == .Not_Found {
+			return false, .None
+		}
+		if aerr != .None {
+			return false, aerr
+		}
+		if is_dir(again) {
 			return false, .Access_Denied
 		}
 		return false, .None
@@ -102,8 +124,12 @@ walk_keys :: proc(w: ^Walk, dir: c.int, rel: string, depth: int) -> Error {
 	if depth > MAX_WALK_DEPTH {
 		return .None
 	}
+	names, nerr := make([dynamic]string, w.allocator)
+	if nerr != .None {
+		return .Out_Of_Memory
+	}
 	nc := Names_Ctx {
-		names     = make([dynamic]string, w.allocator),
+		names     = names,
 		allocator = w.allocator,
 	}
 	defer {
@@ -145,7 +171,8 @@ walk_keys :: proc(w: ^Walk, dir: c.int, rel: string, depth: int) -> Error {
 
 // One page of keys matching `req.prefix`, in unsigned byte order, strictly after the cursor.
 // A missing bucket lists empty. Concurrent changes have no snapshot guarantee: entries that
-// vanish between the walk and the metadata read are omitted.
+// vanish between the walk and the metadata read are skipped. A denied metadata read is counted
+// in page.omitted, or fails the whole page when req.strict is set.
 object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator) -> (page: List_Page, err: Error) {
 	s := sc.store
 	limit := effective_limit(req.max_keys)
@@ -163,9 +190,14 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 		return {}, .None
 	}
 
+	keys, kerr := make([dynamic]string, allocator)
+	if kerr != .None {
+		return {}, .Out_Of_Memory
+	}
 	w := Walk {
+		store     = s,
 		prefix    = req.prefix,
-		keys      = make([dynamic]string, allocator),
+		keys      = keys,
 		allocator = allocator,
 	}
 	defer {
@@ -181,25 +213,35 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 
 	cursor := pick_cursor(req.continuation_token, req.start_after)
 	lo, hi, truncated := page_bounds(w.keys[:], cursor, limit)
+	list_hook(s, .Page, "")
 
 	entries, merr := make([dynamic]List_Entry, 0, hi - lo, allocator)
 	if merr != .None {
 		return {}, .Out_Of_Memory
 	}
-	defer if err != .None {
+	published := false
+	defer if !published {
 		for &en in entries {
 			delete(en.key, allocator)
 			object_meta_destroy(&en.meta, allocator)
 		}
 		delete(entries)
 	}
+	omitted := 0
 	for i in lo ..< hi {
 		key := w.keys[i]
 		meta, found, herr := object_head(sc, key, allocator)
-		if herr != .None && herr != .Access_Denied && herr != .Not_Found {
+		if herr == .Access_Denied && !req.strict {
+			omitted += 1
+			continue
+		}
+		if herr == .Not_Found {
+			continue
+		}
+		if herr != .None {
 			return {}, herr
 		}
-		if herr != .None || !found {
+		if !found {
 			continue
 		}
 		key_copy, kerr := clone_checked(key, allocator)
@@ -228,16 +270,31 @@ object_list :: proc(sc: Scope, req: List_Request, allocator := context.allocator
 		delete(token, allocator)
 		return {}, compact_err
 	}
-	page.entries = exact
-	page.truncated = truncated
-	page.next_token = token
-	return page, .None
+	published = true
+	return List_Page{entries = exact, truncated = truncated, next_token = token, omitted = omitted}, .None
 }
 
 // Drains every page of `prefix` into object IDs (Bukko's `list_prefix`). Free with
-// object_ids_destroy.
-object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocator) -> (ids: []Object_Id, err: Error) {
-	out := make([dynamic]Object_Id, allocator)
+// object_ids_destroy. `strict` fails the call instead of leaving out an object whose metadata
+// read is denied. `omitted` receives the number of such objects on success and 0 on failure.
+object_list_ids :: proc(
+	sc: Scope,
+	prefix: string,
+	allocator := context.allocator,
+	strict := false,
+	omitted: ^int = nil,
+) -> (
+	ids: []Object_Id,
+	err: Error,
+) {
+	if omitted != nil {
+		omitted^ = 0
+	}
+	out, oerr := make([dynamic]Object_Id, allocator)
+	if oerr != .None {
+		return nil, .Out_Of_Memory
+	}
+	total_omitted := 0
 	token := ""
 	fail :: proc(acc: ^[dynamic]Object_Id, tok: string, al: runtime.Allocator, cause: Error) -> ([]Object_Id, Error) {
 		for id in acc {
@@ -255,6 +312,7 @@ object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocato
 			prefix             = prefix,
 			continuation_token = token,
 			max_keys           = MAX_LIST_PAGE,
+			strict             = strict,
 		}
 		page, perr := object_list(sc, req, allocator)
 		if perr != .None {
@@ -276,6 +334,7 @@ object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocato
 				return fail(&out, token, allocator, .Out_Of_Memory)
 			}
 		}
+		total_omitted += page.omitted // at most one per listed name, so it cannot overflow
 		more := page.truncated
 		next, nerr := clone_checked(page.next_token, allocator)
 		list_page_destroy(&page, allocator)
@@ -296,6 +355,9 @@ object_list_ids :: proc(sc: Scope, prefix: string, allocator := context.allocato
 	exact, compact_err := take_exact(out)
 	if compact_err != .None {
 		return fail(&out, "", allocator, compact_err)
+	}
+	if omitted != nil {
+		omitted^ = total_omitted
 	}
 	return exact, .None
 }

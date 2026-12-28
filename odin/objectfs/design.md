@@ -51,9 +51,9 @@ For size `n` and inclusive unsigned bounds `a,b`, accept exactly `a <= b && a < 
 
 ### 5. Listing and progress
 
-Walk only the selected bucket. Skip links, special files, invalid managed names and staging subtrees. Propagate directory access failures. Match the literal UTF-8 byte prefix, including empty, partial and trailing-slash prefixes. Prefix and cursor are comparisons only, never paths. Sort unique matching keys by unsigned byte order. Take keys strictly greater than the nonempty continuation token, falling back to nonempty start-after when supplied.
+Walk only the selected bucket. Skip links, special files, invalid managed names and staging subtrees. Skip an entry that vanished and stop on any other error of the walk. Match the literal UTF-8 byte prefix, including empty, partial and trailing-slash prefixes. Prefix and cursor are comparisons only, never paths. Sort unique matching keys by unsigned byte order. Take keys strictly greater than the nonempty continuation token, falling back to nonempty start-after when supplied.
 
-Default to 1000 entries and cap a u32 request at 1000. Zero returns an empty terminal page. Otherwise inspect one extra eligible key to determine truncation. Emit the last returned key as token only if more remain. A Bukko list drains pages into IDs. For stable contents this yields every match exactly once. Concurrent changes have no snapshot guarantee.
+Default to 1000 entries and cap a u32 request at 1000. Zero returns an empty terminal page. Otherwise inspect one extra eligible key to determine truncation. Emit the last chosen key as token only if more remain, also when its object vanished. Count chosen objects whose metadata read is denied, or fail when the request is strict. A Bukko list drains pages into IDs. For stable contents this yields every match exactly once. Concurrent changes have no snapshot guarantee.
 
 ## Ownership and verification boundaries
 

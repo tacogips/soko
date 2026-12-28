@@ -44,7 +44,10 @@ Fault_Point :: enum {
 	Rename,
 	Cleanup,
 	Unlink,
+	Stat,
 }
+
+List_Step :: enum {Name, Directory, Page}
 
 Fault :: struct {
 	point:           Fault_Point,
@@ -59,6 +62,8 @@ Fault :: struct {
 	on_source_chunk: proc(user: rawptr), // called after each chunk is read from a put_file source
 	user:            rawptr,
 	sync:            disk.Sync_Proc, // borrowed, installed before operations start
+	// Runs synchronously without a lock. The key is borrowed for the call.
+	on_list:         proc(user: rawptr, step: List_Step, key: string),
 }
 
 Store :: struct {
@@ -111,12 +116,14 @@ List_Request :: struct {
 	continuation_token: string,
 	start_after:        string,
 	max_keys:           Maybe(u32),
+	strict:             bool, // fail if a chosen object cannot be read
 }
 
 List_Page :: struct {
 	entries:    []List_Entry,
 	truncated:  bool,
 	next_token: string, // empty when not truncated
+	omitted:    int, // chosen objects whose metadata read was denied
 }
 
 Sink :: #type proc(user: rawptr, chunk: []u8) -> bool

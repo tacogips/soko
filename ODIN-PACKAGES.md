@@ -18,6 +18,12 @@ S3 and objectfs. Its Darwin sibling `odin/publish/disk` owns shared descriptor
 traversal and sync policy. Each adapter owns its stage, destination and error
 mapping. The replay imports both adapters and has no production callers.
 
+The pure `odin/objectfs/paging` package owns the search and window arithmetic
+of one listing page. It is separate because Raven extracts whole packages and
+its core fragment has no strings. `objectfs` keeps the key comparison. The
+runners `odin/objectfs/replay` and `odin/objectfs/replay_listing` import
+objectfs and have no production callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -26,6 +32,7 @@ mise run builds:prepare
 mise run build:tls
 deps=.agents/skills/odin-package-design/scripts/deps.py
 mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
