@@ -1,308 +1,316 @@
-// Transition model of one S3 client request sequence for Bukko (odin/s3).
-//
-// It mirrors machine.odin (m_step / m_safe) action for action. One state
-// record plus the last operation and its inputs; every post-state, starting
-// with init, records `lastOp` and the inputs so traces can be replayed against
-// the pure Odin transitions.
-//
-// Kinds: "bytes" (one exchange), "file" (staged download) and "list"
-// (pagination). Bounds are small so exhaustion, cycles and retries are all
-// reachable: PAGES = 3, RETRIES = 1, cursor ids 1..2 (0 means a missing token).
-//
-// Covered: validation, capability authorization, signing, exchange, head
-// acceptance, body completion, page advance, retry, stage cleanup, promotion and
-// terminal outcomes. Not covered: lexical correctness, TLS, OS timing, memory
-// safety. Cryptographic digests are opaque (`freshSig` only records that a new
-// head was signed for the next send).
-//
-// Check:   quint typecheck odin/s3/specs/s3.qnt
-//          quint run odin/s3/specs/s3.qnt --invariant=safe --seed=42 --max-samples=1000 --max-steps=80
-// Witnesses (each of these invariants is expected to be VIOLATED, proving the
-// outcome is reachable): neverPublished, neverExhausted, neverRejected,
-// neverCycle, neverOrphaned, neverListSuccess, neverBytesSuccess, neverDenied.
+// One call of the S3 client: get_object_bytes, download_file or list_all. An exchange is one
+// attempt of one request; the trace says what happens to it, the client's rules say what
+// follows. The rules are stated here on their own and are compared with the shipped client by
+// odin/s3/replay. Signatures are not modelled: the replay checks each one.
 module s3 {
+  // op: "bytes" | "file" | "list". allowed: the client holds the capability.
+  type Cfg = { op: str, retries: int, allowed: bool, signed: bool }
+  // how: see HOWS. tok, more: the answer of an accepted page. fault: what fails in the file
+  // system afterwards, "" | "unlink" | "rename" | "both".
+  type Last = { act: str, how: str, tok: int, more: bool, fault: str }
+
+  var cfg: Cfg
+  var request: str     // "head" | "get" | "page"
+  var tries: int       // attempts of this request
+  var sends: int       // exchanges of the whole call
+  var wait: int        // sleep after this exchange, 0 when none
+  var status: int      // of the last attempt, 0 when no answer arrived
+  var wrote: str       // what the last exchange put into the stage: "" | "object" | "foreign"
+  var stage: str       // "none" | "owned" | "orphaned"
+  var cleanup: bool    // the failed removal is reported
+  var pages: int
+  var used: List[int]  // continuation tokens, in the order of use
+  var phase: str       // "running" | "done"
+  var err: str
+  var got: str         // what the caller has: "" | "object" | "foreign" (for "list": all keys)
+  var last: Last
+
   pure val PAGES = 3
-  pure val RETRIES = 1
-  pure val TOKENS = 2
+  pure val HOWS = Set("clock", "dial", "cut", "busy", "big", "slow", "gone", "changed",
+    "moved", "same", "trust", "bad", "ok")
 
-  type State = {
-    kind: str,
-    phase: str,
-    outcome: str,
-    signedMode: bool,
-    authorized: bool,
-    freshSig: bool,
-    exchanges: int,
-    retriesLeft: int,
-    pagesUsed: int,
-    history: List[int],
-    accepted: bool,
-    wrote: bool,
-    countOk: bool,
-    closed: bool,
-    published: bool,
-    stage: str,
-    cleanupFailed: bool,
-    completeList: bool,
-    pendingRetry: bool
+  // ---- the environment ----------------------------------------------------------
+
+  pure def statusOf(how: str): int =
+    if (how == "cut" or how == "bad" or how == "ok") 200
+    else if (how == "busy" or how == "big") 503
+    else if (how == "slow") 400
+    else if (how == "gone") 404
+    else if (how == "changed") 412
+    else if (how == "moved") 301
+    else if (how == "same") 304
+    else 0
+
+  // An answer to HEAD has no body, so it cannot be cut or name an error. A page has no
+  // validator, so "bad" exists for an object only.
+  pure def possible(r: str, how: str): bool =
+    if (r == "head") not(how.in(Set("cut", "slow", "big", "bad")))
+    else if (r == "page") how != "bad"
+    else true
+
+  // ---- the client's rules -------------------------------------------------------
+
+  // left: repeats still allowed.
+  pure def again(how: str, st: int, left: int): bool = and {
+    left > 0,
+    how == "dial" or how == "cut" or how == "slow" or st == 503,
   }
 
-  var st: State
-  var lastOp: str
-  var lastTok: int
-  var lastTr: bool
+  pure def waitMs(n: int): int = 50 * 2^n
 
-  pure def initState(k: str): State = {
-    kind: k,
-    phase: "init",
-    outcome: "pending",
-    signedMode: true,
-    authorized: false,
-    freshSig: false,
-    exchanges: 0,
-    retriesLeft: RETRIES,
-    pagesUsed: 0,
-    history: [],
-    accepted: false,
-    wrote: false,
-    countOk: false,
-    closed: false,
-    published: false,
-    stage: "none",
-    cleanupFailed: false,
-    completeList: false,
-    pendingRetry: false
-  }
+  // Where the body goes. good: the head carries the expected status and validator.
+  pure def sink(st: int, good: bool): str =
+    if (st < 200 or st > 299) "memory" else if (good) "file" else "nowhere"
 
-  pure def leaveCleanup(s: State): State =
-    if (s.pendingRetry) { ...s, pendingRetry: false, phase: "authorized" }
-    else { ...s, phase: "failed" }
+  pure def errorOf(op: str, how: str): str =
+    if (how == "clock") "Clock"
+    else if (how == "slow") "Http_Error"
+    else if (how == "gone") (if (op == "list") "Not_Found_Bucket" else "Not_Found_Object")
+    else if (how == "changed") "Precondition_Failed"
+    else if (how == "moved") "Redirect_Refused"
+    else if (how == "same") "Not_Modified"
+    else if (how == "trust") "Tls_Validation"
+    else if (how == "bad") (if (op == "file") "Precondition_Failed" else "Invalid_Response")
+    else "Unavailable"
 
-  // Record the cause and discard an owned stage. Without a stage the next phase
-  // is immediate; otherwise `cleanup` waits for an unlink result.
-  pure def enterCleanup(s: State, out: str, retry: bool): State = {
-    val r = {
-      ...s,
-      accepted: false,
-      wrote: false,
-      countOk: false,
-      outcome: if (retry) s.outcome else out,
-      pendingRetry: retry
-    }
-    if (s.stage == "owned") { ...r, phase: "cleanup" } else leaveCleanup(r)
-  }
+  pure def seen(l: List[int], x: int): bool = l.foldl(false, (a, y) => a or x == y)
 
-  // Retryable failure of one exchange: replay while the budget allows,
-  // otherwise report exhaustion. The failed sink is discarded either way.
-  pure def failAttempt(s: State): State =
-    if (s.retriesLeft > 0) enterCleanup({ ...s, retriesLeft: s.retriesLeft - 1 }, "pending", true)
-    else enterCleanup(s, "exhausted", false)
+  pure def pageError(n: int, l: List[int], tok: int, more: bool): str =
+    if (not(more)) ""
+    else if (tok == 0) "Page_Missing_Token"
+    else if (seen(l, tok)) "Page_Cycle"
+    else if (n >= PAGES) "Page_Budget"
+    else ""
 
-  pure def seen(l: List[int], tok: int): bool = l.foldl(false, (acc, x) => acc or x == tok)
+  // ---- actions ------------------------------------------------------------------
 
-  pure def pageAccept(s: State, tok: int, tr: bool): State = {
-    val s1 = { ...s, pagesUsed: s.pagesUsed + 1 }
-    if (not(tr)) { ...s1, phase: "done", outcome: "success", completeList: true }
-    else if (tok == 0) enterCleanup(s1, "missingToken", false)
-    else if (seen(s.history, tok)) enterCleanup(s1, "cycle", false)
-    else if (s1.pagesUsed >= PAGES) enterCleanup(s1, "exhausted", false)
-    else {
-      ...s1,
-      history: s.history.append(tok),
-      phase: "authorized",
-      retriesLeft: RETRIES,
-      accepted: false,
-      wrote: false,
-      countOk: false
-    }
-  }
-
-  // A replay cannot proceed over an orphaned stage.
-  pure def unlinkFail(s: State): State = {
-    val r = { ...s, stage: "orphaned", cleanupFailed: true, pendingRetry: false, phase: "failed" }
-    if (s.pendingRetry) { ...r, outcome: "ioFailed" } else r
-  }
-
-  pure def is_enabled(s: State, o: str, tok: int, tr: bool): bool =
-    if (o == "validateOk" or o == "validateBad") s.phase == "init"
-    else if (o == "authorizeOk" or o == "authorizeDenied") s.phase == "validated"
-    else if (o == "stageCreate") s.kind == "file" and s.phase == "authorized" and s.stage == "none"
-    else if (o == "sign") s.phase == "authorized" and s.authorized and (s.kind != "file" or s.stage == "owned")
-    else if (o == "send") s.phase == "signed" and s.authorized and s.freshSig
-    else if (o == "trustFail" or o == "headAccept" or o == "headReject") s.phase == "sent"
-    else if (o == "transientFail") s.phase == "sent" or s.phase == "accepted"
-    else if (o == "writeBody") s.phase == "accepted" and s.accepted
-    else if (o == "bodyOk" or o == "bodyBad") s.phase == "accepted"
-    else if (o == "finish") s.phase == "complete" and s.kind == "bytes"
-    else if (o == "pageAccept") s.phase == "complete" and s.kind == "list" and tok >= 0 and tok <= TOKENS
-    else if (o == "closeOk" or o == "closeFail") s.phase == "complete" and s.kind == "file"
-    else if (o == "renameOk" or o == "renameFail") s.phase == "closed"
-    else if (o == "unlinkOk" or o == "unlinkFail") s.phase == "cleanup"
-    else false
-
-  pure def trans(s: State, o: str, tok: int, tr: bool): State =
-    if (o == "validateOk") { ...s, phase: "validated" }
-    else if (o == "validateBad") { ...s, phase: "failed", outcome: "rejected" }
-    else if (o == "authorizeOk") { ...s, phase: "authorized", authorized: true }
-    else if (o == "authorizeDenied") { ...s, phase: "failed", outcome: "denied" }
-    else if (o == "stageCreate") { ...s, stage: "owned" }
-    else if (o == "sign") { ...s, phase: "signed", freshSig: true }
-    else if (o == "send") { ...s, phase: "sent", exchanges: s.exchanges + 1, freshSig: false }
-    else if (o == "trustFail") enterCleanup(s, "trust", false)
-    else if (o == "transientFail") failAttempt(s)
-    else if (o == "headAccept") { ...s, phase: "accepted", accepted: true }
-    else if (o == "headReject") enterCleanup(s, "rejected", false)
-    else if (o == "writeBody") { ...s, wrote: true }
-    else if (o == "bodyOk") { ...s, phase: "complete", countOk: true }
-    else if (o == "bodyBad") enterCleanup(s, "ioFailed", false)
-    else if (o == "finish") { ...s, phase: "done", outcome: "success" }
-    else if (o == "pageAccept") pageAccept(s, tok, tr)
-    else if (o == "closeOk") { ...s, phase: "closed", closed: true }
-    else if (o == "closeFail") enterCleanup(s, "ioFailed", false)
-    else if (o == "renameOk") { ...s, phase: "done", outcome: "success", published: true, stage: "none" }
-    else if (o == "renameFail") enterCleanup(s, "ioFailed", false)
-    else if (o == "unlinkOk") leaveCleanup({ ...s, stage: "none" })
-    else if (o == "unlinkFail") unlinkFail(s)
-    else s
-
-  val OPS = Set(
-    "validateOk", "validateBad", "authorizeOk", "authorizeDenied", "stageCreate", "sign", "send",
-    "trustFail", "transientFail", "headAccept", "headReject", "writeBody", "bodyOk", "bodyBad",
-    "finish", "pageAccept", "closeOk", "closeFail", "renameOk", "renameFail", "unlinkOk", "unlinkFail"
-  )
-
-  action start(k: str): bool = {
-    all {
-      st' = initState(k),
-      lastOp' = "init",
-      lastTok' = 0,
-      lastTr' = false
-    }
+  action start(c: Cfg): bool = all {
+    cfg' = c,
+    request' = if (c.op == "file") "head" else if (c.op == "bytes") "get" else "page",
+    tries' = 0, sends' = 0, wait' = 0, status' = 0, wrote' = "", stage' = "none",
+    cleanup' = false, pages' = 0, used' = [], phase' = "running", err' = "", got' = "",
+    last' = { act: "init", how: "", tok: 0, more: false, fault: "" },
   }
 
   action init = {
-    nondet k = Set("bytes", "file", "list").oneOf()
-    start(k)
+    nondet o = Set("bytes", "file", "list").oneOf()
+    nondet r = Set(0, 1, 2).oneOf()
+    nondet a = Set(true, false).oneOf()
+    nondet s = Set(true, false).oneOf()
+    start({ op: o, retries: r, allowed: a, signed: s })
   }
 
-  action advance(o: str, tok: int, tr: bool): bool = {
+  action refuse = all {
+    phase == "running", sends == 0, tries == 0, not(cfg.allowed),
+    phase' = "done", err' = "Policy_Denied",
+    cfg' = cfg, request' = request, tries' = tries, sends' = sends, wait' = wait,
+    status' = status, wrote' = wrote, stage' = stage, cleanup' = cleanup, pages' = pages,
+    used' = used, got' = got,
+    last' = { act: "refuse", how: "", tok: 0, more: false, fault: "" },
+  }
+
+  action exchangeWith(how: str, tok: int, more: bool, fault: str, may: (bool) => bool,
+      rep: (str, int, int) => bool, into: (int, bool) => str): bool = {
+    val st = statusOf(how)
+    val toFile = cfg.op == "file" and request == "get"
+    val isPage = request == "page" and how == "ok"
+    val wants = rep(how, st, cfg.retries - tries)
+    val sent = how != "clock"
+    // Bytes reach a file only for a download, and only if the head sends them there.
+    val body =
+      if (not(toFile) or not(sent) or st == 0 or into(st, how != "bad") != "file") ""
+      else if (how == "cut" or how == "ok") "object" else "foreign"
+    val undoFails = fault == "unlink" or fault == "both"
+    val renameFails = fault == "rename" or fault == "both"
+    val pageErr = if (isPage) pageError(pages + 1, used, tok, more) else ""
+    val stuck = toFile and undoFails
+    val failed = how != "ok" and not(wants and not(stuck))
+    val nextPage = isPage and more and pageErr == ""
+    val nextGet = request == "head" and how == "ok"
+    val success = how == "ok" and not(nextGet) and not(nextPage) and pageErr == "" and
+      not(toFile and renameFails)
+    val ends = failed or success or pageErr != "" or (toFile and how == "ok")
+    val undone = toFile and ends and not(success)
     all {
-      is_enabled(st, o, tok, tr),
-      st' = trans(st, o, tok, tr),
-      lastOp' = o,
-      lastTok' = tok,
-      lastTr' = tr
+      phase == "running",
+      may(cfg.allowed),
+      possible(request, how),
+      isPage or (tok == 0 and not(more)),
+      more or tok == 0,
+      // A fault needs its operation: a rename after "ok", a removal after anything else or
+      // after a failed rename.
+      fault == "" or toFile,
+      how == "ok" implies fault != "unlink",
+      how != "ok" implies not(renameFails),
+      cfg' = cfg,
+      sends' = if (sent) sends + 1 else sends,
+      tries' = if (nextGet or nextPage) 0 else tries + 1,
+      wait' = if (how != "ok" and wants) waitMs(tries) else 0,
+      status' = st,
+      wrote' = body,
+      request' = if (nextGet) "get" else request,
+      stage' =
+        if (success) "none"
+        else if (undone) (if (undoFails) "orphaned" else "none")
+        else if (nextGet or toFile) "owned"
+        else stage,
+      cleanup' = (undone and undoFails),
+      pages' = if (isPage) pages + 1 else pages,
+      used' = if (nextPage) used.append(tok) else used,
+      phase' = if (ends) "done" else "running",
+      err' =
+        if (failed) errorOf(cfg.op, how)
+        else if (pageErr != "") pageErr
+        else if (toFile and how == "ok" and renameFails) "File_Io"
+        else "",
+      got' = if (not(success)) "" else if (cfg.op != "file") "object" else body,
+      last' = { act: "exchange", how: how, tok: tok, more: more, fault: fault },
     }
   }
 
+  action exchange(how: str, tok: int, more: bool, fault: str): bool =
+    exchangeWith(how, tok, more, fault, a => a, again, sink)
+
+  action rest = all {
+    phase == "done",
+    cfg' = cfg, request' = request, tries' = tries, sends' = sends, wait' = wait,
+    status' = status, wrote' = wrote, stage' = stage, cleanup' = cleanup, pages' = pages,
+    used' = used, phase' = phase, err' = err, got' = got,
+    last' = { act: "rest", how: "", tok: 0, more: false, fault: "" },
+  }
+
   action step = {
-    nondet o = OPS.oneOf()
-    nondet tok = 0.to(TOKENS).oneOf()
-    nondet tr = Set(false, true).oneOf()
-    advance(o, tok, tr)
+    nondet how = HOWS.oneOf()
+    nondet tok = Set(0, 1, 2, 3).oneOf()  // one more than the page budget leaves room for
+    nondet more = Set(true, false).oneOf()
+    nondet fault = Set("", "unlink", "rename", "both").oneOf()
+    any { refuse, exchange(how, tok, more, fault), rest }
   }
 
-  pure def terminal(s: State): bool = s.phase == "done" or s.phase == "failed"
+  // ---- invariants ---------------------------------------------------------------
 
-  pure def unique(l: List[int]): bool =
-    l.foldl(true, (acc, x) => acc and l.foldl(0, (n, y) => if (y == x) n + 1 else n) == 1)
+  // C1
+  val no_right_no_send = not(cfg.allowed) implies sends == 0
 
-  // Safety: authorized sends only, unchanged policy (never downgraded), bounded
-  // attempts, no writes before head acceptance, no repeated cursor, no partial
-  // list success, promotion only after a complete validated close, and no
-  // owned stage on termination (unlink failure is reported, not hidden).
-  val safe = all {
-    st.signedMode,
-    st.exchanges == 0 or st.authorized,
-    st.exchanges <= PAGES * (RETRIES + 1),
-    not(st.wrote) or st.accepted,
-    length(st.history) <= PAGES,
-    st.pagesUsed <= PAGES,
-    st.retriesLeft >= 0,
-    st.retriesLeft <= RETRIES,
-    unique(st.history),
-    not(st.outcome == "success" and st.kind == "list") or st.completeList,
-    not(st.published) or (st.closed and st.countOk and st.kind == "file" and st.phase == "done" and st.outcome == "success"),
-    not(terminal(st)) or st.stage != "owned",
-    st.stage != "orphaned" or st.cleanupFailed,
-    st.phase != "cleanup" or st.stage == "owned",
-    st.phase != "done" or st.outcome == "success",
-    st.phase != "failed" or st.outcome != "success"
+  // C2
+  val bounded = and {
+    tries <= cfg.retries + 1,
+    sends <= (if (cfg.op == "bytes") 1 else if (cfg.op == "file") 2 else PAGES) * (cfg.retries + 1),
+  }
+  val waits = (wait != 0) implies (tries >= 1 and wait == waitMs(tries - 1))
+
+  // C3
+  val clean_bytes = wrote != "foreign" and got != "foreign"
+
+  // C4
+  val final_is_final =
+    (Set(301, 304, 404, 412).contains(status) or last.how == "trust" or last.how == "clock")
+      implies (phase == "done" and wait == 0)
+
+  // A finished call has its result or an error, never both, and reports a stage left behind.
+  val honest_end = and {
+    (phase == "done") implies ((err == "") iff (got == "object")),
+    (phase == "running") implies got == "",
+    (phase == "done") implies stage != "owned",
+    cleanup iff stage == "orphaned",
   }
 
-  // Reachability witnesses: each is expected to be violated.
-  val neverPublished = not(st.published)
-  val neverExhausted = st.outcome != "exhausted"
-  val neverRejected = st.outcome != "rejected"
-  val neverCycle = st.outcome != "cycle"
-  val neverOrphaned = st.stage != "orphaned"
-  val neverListSuccess = not(st.kind == "list" and st.outcome == "success")
-  val neverBytesSuccess = not(st.kind == "bytes" and st.outcome == "success")
-  val neverDenied = st.outcome != "denied"
+  // A complete listing ends with a page that said so, and no token was used twice.
+  val whole_list = and {
+    (cfg.op == "list" and got == "object" and last.act == "exchange") implies not(last.more),
+    used.indices().forall(i => used.indices().forall(j => i == j or used[i] != used[j])),
+    pages <= PAGES,
+  }
 
-  // Test exactly the same guarded transitions as the randomized runner.
-  // Keeping complete histories allows the Odin driver to compare every field.
-  action perform(o: str): bool = advance(o, 0, false)
+  val safe = and {
+    no_right_no_send, bounded, waits, clean_bytes, final_is_final, honest_end, whole_list,
+  }
 
-  run publishedTest =
-    start("file")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("stageCreate"))
-      .then(perform("sign")).then(perform("send")).then(perform("transientFail"))
-      .then(perform("unlinkOk")).then(perform("stageCreate")).then(perform("sign"))
-      .then(perform("send")).then(perform("headAccept")).then(perform("bodyOk"))
-      .then(perform("closeOk")).then(perform("renameOk"))
-      .expect(safe and not(neverPublished))
+  // ---- runs ---------------------------------------------------------------------
 
-  run exhaustedTest =
-    start("bytes")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("sign"))
-      .then(perform("send")).then(perform("transientFail")).then(perform("sign"))
-      .then(perform("send")).then(perform("transientFail"))
-      .expect(safe and not(neverExhausted))
+  pure def C(o: str, r: int): Cfg = { op: o, retries: r, allowed: true, signed: true }
 
-  run rejectedTest =
-    start("file")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("stageCreate"))
-      .then(perform("sign")).then(perform("send")).then(perform("headReject"))
-      .then(perform("unlinkOk"))
-      .expect(safe and not(neverRejected))
+  action x(how: str): bool = exchange(how, 0, false, "")
+  action page(tok: int): bool = exchange("ok", tok, true, "")
 
-  run cycleTest =
-    start("list")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("sign"))
-      .then(perform("send")).then(perform("headAccept")).then(perform("bodyOk"))
-      .then(advance("pageAccept", 1, true)).then(perform("sign")).then(perform("send"))
-      .then(perform("headAccept")).then(perform("bodyOk")).then(advance("pageAccept", 2, true))
-      .then(perform("sign")).then(perform("send")).then(perform("headAccept"))
-      .then(perform("bodyOk")).then(advance("pageAccept", 1, true))
-      .expect(safe and not(neverCycle))
+  run bytes_retry_run = start(C("bytes", 2)).then(x("big")).then(x("slow")).then(x("ok"))
+    .expect(safe and got == "object" and sends == 3)
 
-  run orphanedTest =
-    start("file")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("stageCreate"))
-      .then(perform("sign")).then(perform("send")).then(perform("transientFail"))
-      .then(perform("unlinkFail"))
-      .expect(safe and not(neverOrphaned))
+  run bytes_exhausted_run = start({ ...C("bytes", 1), signed: false }).then(x("cut")).then(x("dial"))
+    .expect(safe and err == "Unavailable" and sends == 2)
 
-  run listSuccessTest =
-    start("list")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("sign"))
-      .then(perform("send")).then(perform("headAccept")).then(perform("bodyOk"))
-      .then(advance("pageAccept", 1, true)).then(perform("sign")).then(perform("send"))
-      .then(perform("headAccept")).then(perform("bodyOk")).then(perform("pageAccept"))
-      .expect(safe and not(neverListSuccess))
+  run bytes_changed_run = start(C("bytes", 2)).then(x("busy")).then(x("changed"))
+    .expect(safe and err == "Precondition_Failed" and sends == 2)
 
-  run bytesSuccessTest =
-    start("bytes")
-      .then(perform("validateOk")).then(perform("authorizeOk")).then(perform("sign"))
-      .then(perform("send")).then(perform("transientFail")).then(perform("sign"))
-      .then(perform("send")).then(perform("headAccept")).then(perform("bodyOk"))
-      .then(perform("finish"))
-      .expect(safe and not(neverBytesSuccess))
+  run bytes_bad_run = start(C("bytes", 2)).then(x("bad"))
+    .expect(safe and err == "Invalid_Response" and sends == 1)
 
-  run deniedTest =
-    start("bytes")
-      .then(perform("validateOk")).then(perform("authorizeDenied"))
-      .expect(safe and not(neverDenied))
+  run bytes_slow_run = start(C("bytes", 0)).then(x("slow"))
+    .expect(safe and err == "Http_Error")
 
+  run bytes_gone_run = start(C("bytes", 2)).then(x("gone"))
+    .expect(safe and err == "Not_Found_Object" and sends == 1)
+
+  run bytes_clock_run = start(C("bytes", 1)).then(x("dial")).then(x("clock"))
+    .expect(safe and err == "Clock" and sends == 1)
+
+  run denied_run = start({ ...C("file", 2), allowed: false }).then(refuse).then(rest)
+    .expect(safe and err == "Policy_Denied" and sends == 0)
+
+  run file_saved_run = start(C("file", 1)).then(x("busy")).then(x("ok")).then(x("cut")).then(x("ok"))
+    .expect(safe and got == "object" and sends == 4)
+
+  run file_same_run = start(C("file", 2)).then(x("same"))
+    .expect(safe and err == "Not_Modified" and stage == "none")
+
+  run file_changed_run = start(C("file", 2)).then(x("ok")).then(x("bad"))
+    .expect(safe and err == "Precondition_Failed" and wrote == "")
+
+  run file_orphan_run = start(C("file", 2)).then(x("ok")).then(exchange("cut", 0, false, "unlink"))
+    .expect(safe and err == "Unavailable" and stage == "orphaned" and wait == 50)
+
+  run file_rename_run = start(C("file", 0)).then(x("ok")).then(exchange("ok", 0, false, "both"))
+    .expect(safe and err == "File_Io" and cleanup and got == "")
+
+  run file_unsaved_run = start(C("file", 0)).then(x("ok")).then(exchange("ok", 0, false, "rename"))
+    .expect(safe and err == "File_Io" and stage == "none" and got == "")
+
+  run file_moved_run = start(C("file", 2)).then(x("ok")).then(x("moved"))
+    .expect(safe and err == "Redirect_Refused" and stage == "none")
+
+  run list_whole_run = start(C("list", 1)).then(page(1)).then(x("busy")).then(page(2)).then(x("ok"))
+    .expect(safe and got == "object" and pages == 3 and sends == 4)
+
+  run list_cycle_run = start(C("list", 0)).then(page(1)).then(page(2)).then(page(1))
+    .expect(safe and err == "Page_Cycle")
+
+  run list_budget_run = start(C("list", 0)).then(page(1)).then(page(2)).then(page(3))
+    .expect(safe and err == "Page_Budget" and pages == 3 and got == "")
+
+  run list_missing_run = start(C("list", 0)).then(page(0))
+    .expect(safe and err == "Page_Missing_Token")
+
+  run list_gone_run = start(C("list", 2)).then(page(1)).then(x("gone"))
+    .expect(safe and err == "Not_Found_Bucket")
+
+  run list_trust_run = start(C("list", 2)).then(x("trust"))
+    .expect(safe and err == "Tls_Validation" and sends == 1)
+
+  // Wrong rules: the named invariant must fail.
+  run wrong_repeats_412_run = start(C("bytes", 2))
+    .then(exchangeWith("changed", 0, false, "", a => a, (h, s, l) => l > 0, sink))
+    .expect(not(final_is_final))
+
+  run wrong_any_head_run = start(C("file", 0)).then(x("ok"))
+    .then(exchangeWith("bad", 0, false, "", a => a, again, (s, g) => "file"))
+    .expect(not(clean_bytes))
+
+  run wrong_endless_run = start(C("bytes", 0))
+    .then(exchangeWith("busy", 0, false, "", a => a, (h, s, l) => true, sink))
+    .then(exchangeWith("busy", 0, false, "", a => a, (h, s, l) => true, sink))
+    .expect(not(bounded))
+
+  run wrong_unchecked_run = start({ ...C("bytes", 0), allowed: false })
+    .then(exchangeWith("ok", 0, false, "", a => true, again, sink))
+    .expect(not(no_right_no_send))
 }

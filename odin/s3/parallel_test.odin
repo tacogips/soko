@@ -33,6 +33,7 @@ test_download_part_partition :: proc(t: ^testing.T) {
 Range_Scenario :: enum {
 	Normal, Reverse, Busy_Once, Cut_Once, Busy_Always, Changed, New_Tag, Ignores_Range,
 	Gone, Unsatisfiable, Bad_Total, Cancel_Body, Cancel_Backoff, Small, Not_Modified,
+	Busy_Over_Once,
 }
 
 @(private)
@@ -183,6 +184,9 @@ range_server_transport :: proc(user: rawptr, req: http.Request, allocator: mem.A
 			sync.mutex_unlock(&server.lock)
 			return range_reply(req, 503, nil, allocator)
 		case .Busy_Once: if start_count == 1 { return range_reply(req, 503, nil, allocator) }
+		case .Busy_Over_Once:
+			// What the transport reports when a 503 has more error text than the cap.
+			if start_count == 1 { return {}, {err = .Limit, phase = .Body, status = 503} }
 		case .Changed: return range_reply(req, 412, {{"x-amz-request-id", "changed-1"}}, allocator)
 		case .Gone: return range_reply(req, 404, nil, allocator)
 		case .Unsatisfiable: return range_reply(req, 416, nil, allocator)
@@ -296,7 +300,7 @@ run_range_fixture :: proc(
 			testing.expect_value(t, result.parts, u64(3))
 			testing.expect_value(t, server.starts[4], 1)
 			testing.expect_value(t, server.starts[8], 1)
-			testing.expect_value(t, server.starts[0], 2 if mode == .Busy_Once || mode == .Cut_Once else 1)
+			testing.expect_value(t, server.starts[0], 2 if mode == .Busy_Once || mode == .Cut_Once || mode == .Busy_Over_Once else 1)
 			if mode == .Reverse { testing.expect_value(t, server.peak, 2) }
 		}
 	} else {
@@ -331,6 +335,7 @@ test_parallel_download_transfer :: proc(t: ^testing.T) {
 @(test)
 test_parallel_download_retry_and_rollback :: proc(t: ^testing.T) {
 	run_range_fixture(t, "parts-busy-once", .Busy_Once, .None, 2)
+	run_range_fixture(t, "parts-busy-over", .Busy_Over_Once, .None, 2)
 	run_range_fixture(t, "parts-cut-once", .Cut_Once, .None, 2)
 	run_range_fixture(t, "parts-exhausted", .Busy_Always, .Unavailable, 2)
 	run_range_fixture(t, "parts-412", .Changed, .Precondition_Failed, 1)

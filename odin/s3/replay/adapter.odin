@@ -1,111 +1,106 @@
 #+build darwin
 package main
 
-import "core:mem"
-import q "../../../vendor/raven/quint-odin"
+import q "../../../quint-odin"
 
-// Typed view of one state of specs/s3.qnt as it appears in an ITF trace,
-// hand-written in the shape `raven-quint codegen` emits (the model's action is
-// spread over the flat variables lastOp/lastTok/lastTr). Decoding is strict:
-// every record must have exactly the listed fields, so a trace from a model
-// with an added or renamed variable fails instead of being half-compared.
+MAX_USED :: 3
 
-// Action is the input of one step. `kind` is only set at init, where it is the
-// model's nondeterministic choice (it is read from st.kind because init has no
-// other place to record it). decode_action never reads any other expected
-// field.
-Action :: struct {
-	op:   string,
-	tok:  i64,
-	tr:   bool,
-	kind: string,
+Config :: struct {
+	op:              string,
+	retries:         int,
+	allowed, signed: bool,
 }
 
-Expected :: struct {
-	kind:           string,
-	phase:          string,
-	outcome:        string,
-	signed_mode:    bool,
-	authorized:     bool,
-	fresh_sig:      bool,
-	exchanges:      i64,
-	retries_left:   i64,
-	pages_used:     i64,
-	history:        []i64,
-	accepted:       bool,
-	wrote:          bool,
-	count_ok:       bool,
-	closed:         bool,
-	published:      bool,
-	stage:          string,
-	cleanup_failed: bool,
-	complete_list:  bool,
-	pending_retry:  bool,
+// Row is one state of ../specs/s3.qnt. Its strings are constants of this package.
+Row :: struct {
+	cfg:                     Config,
+	act, how, fault:         string,
+	tok:                     int,
+	more:                    bool,
+	request, wrote, stage:   string,
+	tries, sends, wait:      int,
+	status, pages:           int,
+	cleanup:                 bool,
+	used:                    [MAX_USED]int,
+	n_used:                  int,
+	phase, err, got:         string,
 }
 
-STATE_VARS := [?]string{"st", "lastOp", "lastTok", "lastTr"}
-
-ST_FIELDS := [?]string {
-	"kind",
-	"phase",
-	"outcome",
-	"signedMode",
-	"authorized",
-	"freshSig",
-	"exchanges",
-	"retriesLeft",
-	"pagesUsed",
-	"history",
-	"accepted",
-	"wrote",
-	"countOk",
-	"closed",
-	"published",
-	"stage",
-	"cleanupFailed",
-	"completeList",
-	"pendingRetry",
+Decode :: struct {
+	bad: bool,
 }
 
-decode_action :: proc(row: q.Record, a: mem.Allocator) -> (r: Action, err: q.Decode_Error) {
-	q.require_exact_fields(row, STATE_VARS[:]) or_return
-	r.op = q.expect_string(q.field_value(row, "lastOp")) or_return
-	r.tok = q.expect_int(q.field_value(row, "lastTok"), i64) or_return
-	r.tr = q.expect_bool(q.field_value(row, "lastTr")) or_return
-	if r.op == "init" {
-		st := q.expect_record(q.field_value(row, "st")) or_return
-		q.require_exact_fields(st, ST_FIELDS[:]) or_return
-		r.kind = q.expect_string(q.field_value(st, "kind")) or_return
+record :: proc(d: ^Decode, v: q.Value, names: ..string) -> q.Record {
+	r, err := q.expect_record(v)
+	d.bad ||= err != nil || q.require_exact_fields(r, names) != nil
+	return r
+}
+
+// choice accepts only the listed names.
+choice :: proc(d: ^Decode, r: q.Record, name: string, allowed: ..string) -> string {
+	s, err := q.expect_string(q.field_value(r, name))
+	if err == nil {
+		for a in allowed { if a == s { return a } }
 	}
-	return
+	d.bad = true
+	return ""
 }
 
-decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (r: Expected, err: q.Decode_Error) {
-	q.require_exact_fields(row, STATE_VARS[:]) or_return
-	st := q.expect_record(q.field_value(row, "st")) or_return
-	q.require_exact_fields(st, ST_FIELDS[:]) or_return
-	r.kind = q.expect_string(q.field_value(st, "kind")) or_return
-	r.phase = q.expect_string(q.field_value(st, "phase")) or_return
-	r.outcome = q.expect_string(q.field_value(st, "outcome")) or_return
-	r.signed_mode = q.expect_bool(q.field_value(st, "signedMode")) or_return
-	r.authorized = q.expect_bool(q.field_value(st, "authorized")) or_return
-	r.fresh_sig = q.expect_bool(q.field_value(st, "freshSig")) or_return
-	r.exchanges = q.expect_int(q.field_value(st, "exchanges"), i64) or_return
-	r.retries_left = q.expect_int(q.field_value(st, "retriesLeft"), i64) or_return
-	r.pages_used = q.expect_int(q.field_value(st, "pagesUsed"), i64) or_return
-	items := q.expect_list(q.field_value(st, "history")) or_return
-	r.history = q.alloc_slice(i64, len(items), a) or_return
-	for item, i in items {
-		r.history[i] = q.expect_int(item, i64) or_return
+flag :: proc(d: ^Decode, r: q.Record, name: string) -> bool {
+	b, err := q.expect_bool(q.field_value(r, name))
+	d.bad ||= err != nil
+	return b
+}
+
+number :: proc(d: ^Decode, v: q.Value, lo, hi: int) -> int {
+	n, err := q.expect_int(v, int)
+	if err != nil || n < lo || n > hi {
+		d.bad = true
+		return lo
 	}
-	r.accepted = q.expect_bool(q.field_value(st, "accepted")) or_return
-	r.wrote = q.expect_bool(q.field_value(st, "wrote")) or_return
-	r.count_ok = q.expect_bool(q.field_value(st, "countOk")) or_return
-	r.closed = q.expect_bool(q.field_value(st, "closed")) or_return
-	r.published = q.expect_bool(q.field_value(st, "published")) or_return
-	r.stage = q.expect_string(q.field_value(st, "stage")) or_return
-	r.cleanup_failed = q.expect_bool(q.field_value(st, "cleanupFailed")) or_return
-	r.complete_list = q.expect_bool(q.field_value(st, "completeList")) or_return
-	r.pending_retry = q.expect_bool(q.field_value(st, "pendingRetry")) or_return
-	return
+	return n
+}
+
+decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
+	d: Decode
+	r := record(&d, v, "cfg", "request", "tries", "sends", "wait", "status", "wrote", "stage",
+		"cleanup", "pages", "used", "phase", "err", "got", "last")
+	cfg := record(&d, q.field_value(r, "cfg"), "op", "retries", "allowed", "signed")
+	last := record(&d, q.field_value(r, "last"), "act", "how", "tok", "more", "fault")
+	row = Row{
+		cfg = {
+			op = choice(&d, cfg, "op", "bytes", "file", "list"),
+			retries = number(&d, q.field_value(cfg, "retries"), 0, 2),
+			allowed = flag(&d, cfg, "allowed"),
+			signed = flag(&d, cfg, "signed"),
+		},
+		act = choice(&d, last, "act", "init", "refuse", "exchange", "rest"),
+		how = choice(&d, last, "how", "", "clock", "dial", "cut", "busy", "big", "slow", "gone",
+			"changed", "moved", "same", "trust", "bad", "ok"),
+		fault = choice(&d, last, "fault", "", "unlink", "rename", "both"),
+		tok = number(&d, q.field_value(last, "tok"), 0, 3),
+		more = flag(&d, last, "more"),
+		request = choice(&d, r, "request", "head", "get", "page"),
+		wrote = choice(&d, r, "wrote", "", "object", "foreign"),
+		stage = choice(&d, r, "stage", "none", "owned", "orphaned"),
+		tries = number(&d, q.field_value(r, "tries"), 0, 3),
+		sends = number(&d, q.field_value(r, "sends"), 0, 9),
+		wait = number(&d, q.field_value(r, "wait"), 0, 100),
+		status = number(&d, q.field_value(r, "status"), 0, 599),
+		pages = number(&d, q.field_value(r, "pages"), 0, 3),
+		cleanup = flag(&d, r, "cleanup"),
+		phase = choice(&d, r, "phase", "running", "done"),
+		err = choice(&d, r, "err", "", "Policy_Denied", "Clock", "Http_Error", "Not_Found_Bucket",
+			"Not_Found_Object", "Precondition_Failed", "Redirect_Refused", "Not_Modified",
+			"Tls_Validation", "Invalid_Response", "Unavailable", "Page_Missing_Token",
+			"Page_Cycle", "Page_Budget", "File_Io"),
+		got = choice(&d, r, "got", "", "object", "foreign"),
+	}
+	used, err := q.expect_list(q.field_value(r, "used"))
+	if err != nil || len(used) > MAX_USED { return row, false }
+	for item, i in used { row.used[i] = number(&d, item, 1, 3) }
+	row.n_used = len(used)
+	d.bad ||= (row.act == "exchange") != (row.how != "")
+	d.bad ||= row.act != "exchange" && (row.tok != 0 || row.more || row.fault != "")
+	return row, !d.bad
 }

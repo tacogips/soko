@@ -36,7 +36,7 @@ Bucket HEAD, PUT and DELETE accept completed 2xx responses. List requires a vali
 
 Look up names ASCII case-insensitively. Reject duplicate Content-Length, ETag or Last-Modified and malformed present values as InvalidResponse, allowing earlier HTTP framing rejection. Retain optional u64 length, first Content-Type, status, ETag and Unix seconds. Parse quoted tags with optional exact `W/`, excluding embedded quote, bytes below 0x21 and DEL. Parse IMF-fixdate with weekday and calendar validation, RFC 850 with the Rust 50-year future rule and asctime. PUT takes the first ETag if parseable, otherwise absent. Never treat a tag as a checksum. Bukko uses the opaque tag, trims content type and defaults blanks to `application/octet-stream`. Size falls back to actual GET bytes then zero. Read metadata has no inferred SHA-256.
 
-Keep status, operation and typed cause separate. Handle 304 as NotModified without publication. For other failed statuses use s3xml on complete non-HEAD error bodies capped at 1 MiB. HEAD and absent or malformed error documents use the Rust fallback below, with addressed resource and first x-amz-request-id when available. Oversize, incomplete framing and allocation failures retain their own failure class. Diagnostics omit credentials, headers, paths, tokens, body and arbitrary server text.
+Keep status, operation and typed cause separate. Handle 304 as NotModified without publication. For other failed statuses use s3xml on complete non-HEAD error bodies capped at 1 MiB. HEAD and absent or malformed error documents use the Rust fallback below, with addressed resource and first x-amz-request-id when available. Incomplete framing and allocation failures retain their own failure class. So does an oversize body, unless the status is 408, 429 or 5xx: that answer counts as the status and is repeated. Diagnostics omit credentials, headers, paths, tokens, body and arbitrary server text.
 
 | Result | Fallback code and Bukko effect |
 | --- | --- |
@@ -47,7 +47,7 @@ Keep status, operation and typed cause separate. Handle 304 as NotModified witho
 | 408, 429, 5xx, transport, timeout, TLS | Storage unavailable, preserve TLS validation separately |
 | Other HTTP errors | UnknownError fallback, storage error. Keep local configuration, input, I/O and resource failures distinct |
 
-Use finite connect, request and idle budgets (defaults 10 s, 60 s and request duration). Client owns one retry budget per request, default three retries after the first attempt. Decrement remaining retries before each repeat. For replayable inputs retry transient transport failures, 408, 429, 5xx or InternalError, SlowDown, ServiceUnavailable, RequestTimeout, Throttling and ThrottlingException. Use injected sleep of `50 ms * 2^min(retryIndex,6)` starting at index zero. Never retry 304, 412, redirects, TLS validation, policy, local limit or validation failures. Discard any failed sink before replay. No promise of exactly-once remote effects after a lost reply. For PUT and DELETE, `Failure.effect` reports what the call may have done; see [the write effect design](../../docs/migration/soko-write-effect.md).
+Use finite connect, request and idle budgets (defaults 10 s, 60 s and request duration). Client owns one retry budget per request, default three retries after the first attempt. Decrement remaining retries before each repeat. For replayable inputs retry transient transport failures, 408, 429, 5xx or InternalError, SlowDown, ServiceUnavailable, RequestTimeout, Throttling and ThrottlingException. Use injected sleep of `50 ms * 2^min(retryIndex,6)` starting at index zero. The policy is the proved package `retry`; see [the request machine design](../../docs/migration/soko-request-machine.md). Never retry 304, 412, redirects, TLS validation, policy, local limit or validation failures. Discard any failed sink before replay. No promise of exactly-once remote effects after a lost reply. For PUT and DELETE, `Failure.effect` reports what the call may have done; see [the write effect design](../../docs/migration/soko-write-effect.md).
 
 ### Ranges and files
 
@@ -70,7 +70,9 @@ Stop on false IsTruncated even with a stray token. On true require a nonempty un
 
 **Standalone Lean** in `proofs/Verified.lean` will prove that successful range resolution gives exactly the requested intersection or suffix with 0 ≤ first ≤ last < S and length in 1..S for u64-sized S. Prove the remaining-budget guard `cost ≤ cap-used` equivalent to `used+cost ≤ cap` under used ≤ cap, and induct over page and retry transitions for the exchange bound. Use natural arithmetic with explicit machine bounds, no admits, new axioms or runtime linkage. Mirror boundary vectors in Odin. These proofs exclude signing, parsing and OS behavior.
 
-**Quint** in `specs/s3.qnt` will model init, validation, signing, exchange, head acceptance, body completion, page advance, retry, cleanup, promotion and terminal outcomes. Record op and inputs in each post-state starting with init. Explore small budgets, two distinct cursors, repeated tokens, denial, trust failure, changed validator and failed writes, close, unlink and rename. Check `safe` for authorized sends only, unchanged policy, bounded attempts, no writes before acceptance, no repeated cursor, no partial list success, promotion only after complete validated close and no owned stage on normal termination. Model unlink failure explicitly as reported cleanup failure. Check reachability of success, exhaustion and rejection. Replay inputs against pure Odin transitions and compare phase, counters, cursor history, sink ownership, publication and outcome after init and each step. Preserve seed and ITF under `.raven`, shrink divergences and replay before and after fixes. Only confirmed minimized regressions belong in package tests.
+**Lean on extracted code** in `retry/proofs` proves the retry policy, the waits and the budget of the shipped `retry` package.
+
+**Quint** in `specs/s3.qnt` models one call of `get_object_bytes`, `download_file` or `list_all` as a sequence of exchanges: which failures are repeated and after which wait, where a body may go, the stage and its cleanup, and the page walk. `replay` drives the real client with each trace and compares requests, signatures, sleeps, stages, errors, counters and results. Preserve seed and ITF under `.raven`, shrink divergences and replay before and after fixes. Only confirmed minimized regressions belong in package tests.
 
 ## Offline acceptance matrix
 
@@ -100,8 +102,7 @@ From the repository root using installed tools offline, run each command to exit
 mkdir -p .raven/s3
 export MISE_OFFLINE=1
 mise exec -- lean odin/s3/proofs/Verified.lean
-mise exec -- raven-quint check odin/s3/specs/s3.qnt
-mise exec -- quint run odin/s3/specs/s3.qnt --invariant=safe --seed=42 --max-samples=1000 --max-steps=80
+mise exec -- bin/raven verify odin/s3
 mise exec -- odin test odin/s3 -out:.raven/s3/s3-tests
 mise exec -- odin build odin/s3/smoke -out:.raven/s3/smoke
 python3 -B tests/signing/loopback.py .raven/s3/smoke

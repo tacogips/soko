@@ -38,6 +38,7 @@ Reply :: struct {
 	fields: []http.Field,
 	body:   string,
 	fail:   http.Error,
+	fail_status: int, // status known when the exchange failed
 }
 
 @(private = "file")
@@ -50,7 +51,7 @@ Mock :: struct {
 	clock:          i64,
 	// Scripts.
 	create_mode:    int, // 0 ok, 1 bare 503, 2 key mismatch, 3 transport truncation
-	part_mode:      int, // 0 ok, 1 503 once, 2 disconnect then 503 then ok, 3 403, 4 tls
+	part_mode:      int, // 0 ok, 1 503 once, 2 disconnect then 503 then ok, 3 403, 4 tls, 5 oversize 503 once
 	fail_part:      int,
 	part_hits:      int, // attempts seen for fail_part
 	complete_mode:  int, // 0 ok, 1 200 Error then ok, 2 permanent 200 Error, 3 bare 503, 4 weak tag, 5 empty 204, 6 always retryable Error
@@ -161,7 +162,7 @@ mock_transport :: proc(user: rawptr, req: http.Request, client_alloc: mem.Alloca
 	sync.mutex_lock(&m.mu)
 	m.inflight -= 1
 	sync.mutex_unlock(&m.mu)
-	if rep.fail != .None { return {}, http.Failure{err = rep.fail, phase = .Handshake} }
+	if rep.fail != .None { return {}, http.Failure{err = rep.fail, phase = .Body if rep.fail_status != 0 else .Handshake, status = rep.fail_status} }
 
 	head := http.Head{status = rep.status}
 	head.raw = make([]u8, 1, allocator)
@@ -176,7 +177,7 @@ mock_transport :: proc(user: rawptr, req: http.Request, client_alloc: mem.Alloca
 	body := transmute([]u8)rep.body
 	if u64(len(body)) > dec.limit {
 		http.head_destroy(&head, allocator)
-		return {}, http.Failure{err = .Limit, phase = .Body}
+		return {}, http.Failure{err = .Limit, phase = .Body, status = rep.status}
 	}
 	resp := http.Response{head = head, count = u64(len(body)), allocator = allocator}
 	if len(body) > 0 {
@@ -298,6 +299,7 @@ default_handler :: proc(m: ^Mock, r: Req, n: int) -> Reply {
 				if hit == 2 { return Reply{status = 503} }
 			case 3: return Reply{status = 403, body = err_xml("AccessDenied")}
 			case 4: return Reply{fail = .Tls_Validation}
+			case 5: if hit == 1 { return Reply{fail = .Limit, fail_status = 503} }
 			}
 		}
 		tag := strings.concatenate({"\"", m.tag_prefix, "-", itoa_tmp(pn), "\""}, context.temp_allocator)
@@ -844,6 +846,23 @@ test_part_retry_reuses_bytes_with_fresh_signature :: proc(t: ^testing.T) {
 	testing.expect(t, field_of(var_puts[0].fields, "x-amz-date") != field_of(var_puts[2].fields, "x-amz-date"))
 	testing.expect(t, field_of(var_puts[0].fields, "authorization") != field_of(var_puts[2].fields, "authorization"))
 	testing.expect_value(t, m.sleeps, 2)
+}
+
+// The status is known even when the service sends more error text than the client reads.
+@(test)
+test_part_retries_an_oversize_503 :: proc(t: ^testing.T) {
+	m: Mock
+	mock_init(&m)
+	defer mock_destroy(&m)
+	m.part_mode = 5
+	m.fail_part = 1
+	c := mp_client(t, &m, mp_config())
+	defer client_destroy(&c)
+	res, f := run_small_multipart(t, &m, &c, 100)
+	defer put_result_destroy(&res, c.allocator)
+	testing.expect_value(t, f.err, Error.None)
+	testing.expect_value(t, reqs_where(&m, .PUT, "partNumber=1"), 2)
+	testing.expect_value(t, m.sleeps, 1)
 }
 
 @(test)

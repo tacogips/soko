@@ -1,10 +1,15 @@
 # odin/s3 test status
 
 Round 3 passed independent review. The full suite validated 23 signed loopback requests.
-Run `mise run test:s3-replay` to check seven driver tests, three hand-authored traces,
-eight deterministic Quint witnesses and 100 generated traces. These compare the
-Odin request state machine with Quint. Live S3 and the TLS transport are outside
-the replay driver. See [review.md](review.md) for the independent audit.
+`mise run test:s3-replay` runs the native tests of `retry` and the replay tests. Real sockets
+and TLS are outside the replay driver. See [review.md](review.md) for the independent audit.
+
+## Request machine
+
+- `retry/retry_test.odin`: the policy for every kind, statuses 0 to 999, both flags and three budgets, the wait table, and a budget spent to its end.
+- `replay/replay_test.odin`: 21 checked-in traces of `specs/s3.qnt`, each one real call; every prefix of them; nine wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `request_test.odin`: error bodies over the cap, exactly at the cap, cut and empty, 401 and 416 with and without a code, server text that must not reach `Failure`, a clock that fails on the first or second attempt of eight operations, the attempts of a refused HEAD in both downloads, a capability lost between two attempts, an allocation sweep over a get with one repeat, and the wrappers of `retry` for negative and huge numbers.
+- `test_part_retries_an_oversize_503` and the `Busy_Over_Once` case of `test_parallel_download_retry_and_rollback`: the same answer for a multipart part and a parallel part.
 
 ## Supplemental trust and parallel downloads
 
@@ -22,22 +27,10 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `test_parallel_download_retry_and_rollback` covers per-part retries, rollback of a full-length but incomplete stage, changed tags, ignored or invalid ranges, missing objects, digest mismatch and cancellation during streaming or backoff.
 - `test_parallel_download_validation` checks invalid options and immediate cancellation before the HEAD, and the byte limit before the GET.
 
-## Round 3 tests
-
-`replay/replay_test.odin` (`odin test odin/s3/replay -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3/replay-tests`), offline and in memory:
-- `test_replay_accepts_every_scenario`: bytes, retry, published file, orphaned stage, list cycle, completed list, denial and init-only traces replay.
-- `test_replay_rejects_each_corrupted_field_at_each_step`: ten state fields corrupted at every state of four scenarios give `STATE_MISMATCH` at that step naming the field.
-- `test_replay_rejects_unknown_disabled_and_restarting_actions`, `test_replay_rejects_page_accept_with_out_of_range_token`: `ACTION_REJECTED`.
-- `test_replay_rejects_malformed_traces`: truncated, non-ITF, extra or missing variable, missing or extra `st` field, wrong types, empty states.
-- `test_replay_checks_machine_safety_independently_of_the_model`, `test_replay_driver_agrees_with_machine_on_every_enabled_first_step`.
-
-`replay/traces/*.itf.json`: three hand-derived traces replayed by the CLI binary.
-
 ## Suites
 
-- `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages) and `test_machine_exhaustive_safety`, which searches small action sequences against `machine.odin`.
+- `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages).
 - `client_test.odin`: scripted fake transport that runs the real gate (`decide`), real signing, real files under `.raven/s3/test-files/`.
-- `proofs/Verified.lean`, `specs/s3.qnt`: unchanged in round 2.
 - Real transport coverage: `tests/storage` (`put_object_file`, `list_all`, `download_file` incl. ranges through `http.perform`) and `tests/signing/loopback.py` with `smoke`.
 
 ## Round 2 tests
@@ -72,20 +65,17 @@ mise exec -- odin test odin/s3 -vet -keep-executable -out:.raven/s3/s3-tests
 mise exec -- odin build odin/s3/smoke -vet -out:.raven/s3/smoke
 python3 -B tests/signing/loopback.py .raven/s3/smoke
 mise run test:storage
-mise exec -- lean odin/s3/proofs/Verified.lean
-mise exec -- raven-quint check odin/s3/specs/s3.qnt
-mise exec -- quint run odin/s3/specs/s3.qnt --invariant=safe --seed=42 --max-samples=1000 --max-steps=80
+mise exec -- bin/raven verify odin/s3
 ```
 
 ## Still to add
 
-- Extend the replay of the real client (`replay_effect`, PUT and DELETE only) to GET, download and list.
-- 1 MiB / 1 MiB + 1 error-body cap, malformed non-2xx XML, 401/416 with and without `<Code>`, secret-bearing `<Message>` exclusion, mixed-case duplicate headers, virtual-host names over 253 bytes, short/excess range bodies, the Bukko 3/3/1 + 8 list fixture, and `CommonPrefixes`/`A->B->A`/budget cases through `list_all`.
-- Allocation sweeps for `build_target`, `parse_object_meta`, `get_object_bytes` and `download_file`.
+- Mixed-case duplicate headers, virtual-host names over 253 bytes, short/excess range bodies, the Bukko 3/3/1 + 8 list fixture, and `CommonPrefixes`/`A->B->A`/budget cases through `list_all`.
+- Allocation sweeps for `build_target`, `parse_object_meta` and `download_file` alone.
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and the exchange bound. The Quint model covers control flow with opaque digests. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the retry policy and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 

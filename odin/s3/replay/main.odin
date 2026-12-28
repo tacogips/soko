@@ -1,248 +1,210 @@
 #+build darwin
-// Executable replay of ITF traces of specs/s3.qnt against the odin/s3 state
-// machine (machine.odin: m_init / m_step / m_safe).
+// Replays traces of ../specs/s3.qnt on the real client. One trace is one call of
+// get_object_bytes, download_file or list_all with a scripted clock, sleep, transport and
+// stage. The trace supplies the configuration and the fate of each exchange (`last`); every
+// other value is compared with what the client did. See server.odin for the checks between
+// two exchanges, among them the signature of each request.
 //
-//   mise exec -- odin build odin/s3/replay -vet -vet-packages:main -out:.raven/s3/replay-bin
-//   .raven/s3/replay-bin odin/s3/replay/traces/*.itf.json
-//
-// Real Quint traces (written below .raven, never checked in):
-//
-//   mkdir -p .raven/s3-replay && cd .raven/s3-replay && \
-//   mise exec -- quint run ../../odin/s3/specs/s3.qnt --invariant=safe \
-//       --max-samples=100 --n-traces=100 --max-steps=40 --seed=12345 --out-itf=gen.itf.json
-//   cd ../.. && .raven/s3/replay-bin .raven/s3-replay/gen*.itf.json
-//
-//   (Quint 0.35: --n-traces needs --max-samples >= it, and an --out-itf path
-//    starting with a dot is mangled when --n-traces > 1, so run it from inside
-//    the output directory with a dot-free relative file name.)
-//
-// or through the Raven runner, which generates, replays and shrinks:
-//
-//   RAVEN_RUNNER=odin/s3/replay .raven/raven quint test odin/s3/specs/s3.qnt safe 100 60 12345
-//
-// What is compared. The trace supplies only the action: the post-state's
-// `lastOp`, `lastTok`, `lastTr` and, at init, the nondeterministic `kind`. The
-// driver runs that action on the real transition function and compares the
-// whole resulting state (every field of `st`, cursor history included) with
-// the traced state. The implementation state is never seeded from, or
-// overwritten with, the expected values. In addition m_safe is evaluated on the
-// implementation state after every step, independently of the model.
-//
-// Scope. m_step is the package's pure transition function: client.odin does
-// not call it. The link between it and the real client is the scripted-client
-// tests in client_test.odin (retry, cleanup, cursor cycle, orphaned stage). A
-// replay failure therefore means the pure machine and the model diverged.
-//
-// Exit status: 0 every trace replays, 1 a divergence (step, action and field
-// diffs are printed), 2 usage, 3 leaked memory.
+// Exit status: 0 every trace agrees, 1 a mismatch, 2 usage or an invalid trace.
 package main
 
+import "core:fmt"
 import "core:os"
-import q "../../../vendor/raven/quint-odin"
+import q "../../../quint-odin"
 import s3 ".."
 
-// Machine is the implementation state the driver advances.
-Machine :: struct {
-	s: s3.M_State,
+// Call holds what the client returned.
+Call :: struct {
+	err:   s3.Error,
+	fail:  s3.Failure,
+	bytes: s3.Get_Result,
+	file:  s3.Download_Result,
+	list:  s3.Listing,
 }
 
-// OP_NAMES maps each machine operation to its action string in the model.
-OP_NAMES := [s3.M_Op]string {
-	.Validate_Ok      = "validateOk",
-	.Validate_Bad     = "validateBad",
-	.Authorize_Ok     = "authorizeOk",
-	.Authorize_Denied = "authorizeDenied",
-	.Stage_Create     = "stageCreate",
-	.Sign             = "sign",
-	.Send             = "send",
-	.Trust_Fail       = "trustFail",
-	.Transient_Fail   = "transientFail",
-	.Head_Accept      = "headAccept",
-	.Head_Reject      = "headReject",
-	.Write_Body       = "writeBody",
-	.Body_Ok          = "bodyOk",
-	.Body_Bad         = "bodyBad",
-	.Finish           = "finish",
-	.Page_Accept      = "pageAccept",
-	.Close_Ok         = "closeOk",
-	.Close_Fail       = "closeFail",
-	.Rename_Ok        = "renameOk",
-	.Rename_Fail      = "renameFail",
-	.Unlink_Ok        = "unlinkOk",
-	.Unlink_Fail      = "unlinkFail",
-}
-
-op_from_text :: proc(text: string) -> (op: s3.M_Op, ok: bool) {
-	for name, o in OP_NAMES {
-		if name == text {
-			return o, true
-		}
-	}
-	return {}, false
-}
-
-kind_text :: proc(k: s3.M_Kind) -> string {
-	switch k {
-	case .Bytes:
-		return "bytes"
-	case .File:
-		return "file"
-	case .List:
-		return "list"
-	}
-	return "?"
-}
-
-kind_from_text :: proc(text: string) -> (k: s3.M_Kind, ok: bool) {
-	switch text {
+make_call :: proc(c: ^s3.Client, op, dest: string) -> (out: Call) {
+	switch op {
 	case "bytes":
-		return .Bytes, true
+		out.bytes, out.err = s3.get_object_bytes(c, "example-bucket", "object", {}, &out.fail)
 	case "file":
-		return .File, true
+		out.file, out.err = s3.download_file(c, "example-bucket", "object", dest, {}, &out.fail)
 	case "list":
-		return .List, true
+		out.list, out.err = s3.list_all(c, "example-bucket", {}, &out.fail)
 	}
-	return {}, false
+	return
 }
 
-phase_text :: proc(p: s3.M_Phase) -> string {
-	switch p {
-	case .Init:
-		return "init"
-	case .Validated:
-		return "validated"
-	case .Authorized:
-		return "authorized"
-	case .Signed:
-		return "signed"
-	case .Sent:
-		return "sent"
-	case .Accepted:
-		return "accepted"
-	case .Complete:
-		return "complete"
-	case .Closed:
-		return "closed"
-	case .Cleanup:
-		return "cleanup"
-	case .Done:
-		return "done"
-	case .Failed:
-		return "failed"
-	}
-	return "?"
+call_destroy :: proc(out: ^Call, c: ^s3.Client) {
+	s3.get_result_destroy(&out.bytes, c.allocator)
+	s3.download_result_destroy(&out.file, c.allocator)
+	s3.listing_destroy(&out.list, c.allocator)
+	s3.failure_destroy(&out.fail)
 }
 
-outcome_text :: proc(o: s3.M_Outcome) -> string {
-	switch o {
-	case .Pending:
-		return "pending"
-	case .Success:
-		return "success"
-	case .Rejected:
-		return "rejected"
-	case .Denied:
-		return "denied"
-	case .Trust:
-		return "trust"
-	case .Exhausted:
-		return "exhausted"
-	case .Cycle:
-		return "cycle"
-	case .Missing_Token:
-		return "missingToken"
-	case .Io_Failed:
-		return "ioFailed"
+// result_ok says that the caller has the whole result, or after an error nothing at all.
+result_ok :: proc(s: ^Server, op, dest: string, call: ^Call, pages: int) -> bool {
+	success := call.err == .None
+	switch op {
+	case "bytes":
+		return string(call.bytes.data) == (OBJECT if success else "") && (call.bytes.meta.etag == "v1") == success
+	case "file":
+		data, err := os.read_entire_file(dest, context.temp_allocator)
+		if err != nil || string(data) != (OBJECT if success else "old") { return false }
+		return call.file.downloaded == (u64(len(OBJECT)) if success else 0)
+	case "list":
+		if !success { return call.list.objects == nil && call.list.prefixes == nil }
+		if call.list.pages != pages || len(call.list.objects) != pages || len(call.list.prefixes) != 0 { return false }
+		for item, i in call.list.objects { if item.key != fmt.tprintf("k%d", i + 1) { return false } }
+		return true
 	}
-	return "?"
+	return false
 }
 
-stage_text :: proc(s: s3.M_Stage) -> string {
-	switch s {
-	case .None:
-		return "none"
-	case .Owned:
-		return "owned"
-	case .Orphaned:
-		return "orphaned"
+// check_end compares the finished call with the last state.
+check_end :: proc(s: ^Server, call: ^Call, dest: string) {
+	end := s.rows[s.at]
+	want := end
+	retries := max(end.tries - 1, 0)
+	switch {
+	case !end.cfg.allowed:
+		want.err, want.tries, want.status, want.wait = "Policy_Denied", 0, 0, 0
+	case end.phase == "running":
+		// The trace stopped early. The client went on once and met a certificate error.
+		if !s.ending { miss(s, "sends") }
+		want.err, want.status, want.wait, want.stage = "Tls_Validation", 0, 0, "none"
+		want.sends += 1
+		retries = want.tries
+		want.tries += 1
+	case end.wait != 0:
+		retries = end.tries // the repeat ended at its cleanup
 	}
-	return "?"
+	switch end.err {
+	case "Page_Missing_Token", "Page_Cycle", "Page_Budget":
+		want.tries, want.status, retries = 0, 0, 0
+	}
+	got_err := "" if call.err == .None else fmt.tprint(call.err)
+	n, _ := stages(s)
+	switch {
+	case s.sends != want.sends:
+		miss(s, "sends")
+	case s.slept != u64(want.wait):
+		miss(s, "wait")
+	case got_err != want.err:
+		miss(s, "err")
+	case call.err != .None && call.fail.err != call.err:
+		miss(s, "err")
+	case call.err != .None && call.fail.attempts != want.tries:
+		miss(s, "tries")
+	case call.err != .None && call.fail.retries != retries:
+		miss(s, "retries")
+	case call.err != .None && call.fail.status != want.status:
+		miss(s, "status")
+	case call.fail.cleanup_failed != want.cleanup:
+		miss(s, "cleanup")
+	case n != (1 if want.stage == "orphaned" else 0):
+		miss(s, "stage")
+	case !result_ok(s, end.cfg.op, dest, call, end.pages):
+		miss(s, "got")
+	}
 }
 
-apply_init :: proc(h: ^Machine, a: Action) -> bool {
-	if a.op != "init" || a.tok != 0 || a.tr {
-		return false
+// replay_rows makes the call and returns the first field that differs, and where.
+replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int) {
+	start := rows[0].cfg
+	dir, de := os.make_directory_temp("", "s3-replay-*", context.temp_allocator)
+	if de != nil { return "fixture", 0 }
+	defer os.remove_all(dir)
+	dest := fmt.tprintf("%s/dest", dir)
+	if os.write_entire_file(dest, "old") != nil { return "fixture", 0 }
+
+	s := Server{rows = rows, mutation = mutation, dir = dir, second = FIRST_SECOND, stage_fd = -1}
+	s.fault.on_stage, s.fault.user = on_stage, &s
+	cfg := s3.default_config()
+	cfg.endpoint = "http://127.0.0.1:9"
+	cfg.region = REGION
+	cfg.addressing = .Path_Style
+	cfg.allow_plain_http = true
+	cfg.retries = start.retries
+	cfg.max_pages = 3
+	if start.signed {
+		cfg.credentials = {CREDENTIALS.access_key_id, CREDENTIALS.secret_access_key, CREDENTIALS.session_token}
+	} else {
+		cfg.auth = .Anonymous
 	}
-	kind, ok := kind_from_text(a.kind)
-	if !ok {
-		return false
+	if !start.allowed && mutation != .All_Rights {
+		cfg.capabilities = s3.ALL_CAPABILITIES - {.List if start.op == "list" else .Read}
 	}
-	h.s = s3.m_init(kind)
-	return true
+	c: s3.Client
+	hooks := s3.Hooks{user = &s, clock = clock, sleep = sleep, transport = transport}
+	if s3.client_init(&c, cfg, hooks) != .None { return "client", 0 }
+	defer s3.client_destroy(&c)
+	c.stage_fault = &s.fault // lifetime: `s` outlives the client
+
+	call := make_call(&c, start.op, dest)
+	defer call_destroy(&call, &c)
+	check_end(&s, &call, dest)
+	if s.field != "" { return s.field, s.at }
+	for row, i in rows { if row.act == "exchange" && i > s.at { return "sends", i } }
+	return "", 0
 }
 
-// apply_step runs one traced action. false means the machine refuses an action
-// the model enabled (reported as ACTION_REJECTED); "init" and unknown names are
-// refused too, so a trace cannot restart or invent operations.
-apply_step :: proc(h: ^Machine, a: Action) -> bool {
-	op, ok := op_from_text(a.op)
-	if !ok {
-		return false
+read_rows :: proc(path: string) -> (rows: []Row, problem: string, at: int) {
+	trace: q.Trace
+	pe, re := q.read_trace(&trace, path, context.allocator)
+	if pe != nil || re != nil { return nil, "read trace", 0 }
+	defer q.destroy_trace(&trace)
+	if len(trace.states) == 0 { return nil, "empty trace", 0 }
+	out, ae := make([]Row, len(trace.states), context.temp_allocator)
+	if ae != nil { return nil, "allocation", 0 }
+	for v, i in trace.states {
+		row, ok := decode(v)
+		if !ok || (row.act == "init") != (i == 0) || (i > 0 && row.cfg != out[0].cfg) { return nil, "state", i }
+		prev := out[max(i - 1, 0)]
+		switch row.act {
+		case "rest": // the call has ended: nothing may change
+			prev.act, prev.how, prev.fault, prev.tok, prev.more = "rest", "", "", 0, false
+			if row.phase != "done" || row != prev { return nil, "state", i }
+		case "refuse":
+			prev.act, prev.phase, prev.err = "refuse", "done", "Policy_Denied"
+			if i != 1 || row.cfg.allowed || row != prev { return nil, "state", i }
+		case "exchange":
+			if prev.phase != "running" || !row.cfg.allowed { return nil, "state", i }
+		}
+		// A row outlives the trace: choice returned constants, so nothing is borrowed from it.
+		out[i] = row
 	}
-	next, enabled := s3.m_step(h.s, op, int(a.tok), a.tr)
-	if !enabled {
-		return false
+	first := out[0]
+	request := "head" if first.cfg.op == "file" else "get" if first.cfg.op == "bytes" else "page"
+	if first != (Row{cfg = first.cfg, act = "init", request = request, stage = "none", phase = "running"}) {
+		return nil, "initial state", 0
 	}
-	h.s = next
-	return true
+	return out, "", 0
 }
 
-compare :: proc(h: ^Machine, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
-	s := h.s
-	history := make([]i64, s.hist_len, context.temp_allocator)
-	for i in 0 ..< s.hist_len {
-		history[i] = i64(s.history[i])
-	}
-	ok := q.check_field(diffs, "kind", e.kind, kind_text(s.kind))
-	ok = q.check_field(diffs, "phase", e.phase, phase_text(s.phase)) && ok
-	ok = q.check_field(diffs, "outcome", e.outcome, outcome_text(s.outcome)) && ok
-	ok = q.check_field(diffs, "signedMode", e.signed_mode, s.signed_mode) && ok
-	ok = q.check_field(diffs, "authorized", e.authorized, s.authorized) && ok
-	ok = q.check_field(diffs, "freshSig", e.fresh_sig, s.fresh_sig) && ok
-	ok = q.check_field(diffs, "exchanges", e.exchanges, i64(s.exchanges)) && ok
-	ok = q.check_field(diffs, "retriesLeft", e.retries_left, i64(s.retries_left)) && ok
-	ok = q.check_field(diffs, "pagesUsed", e.pages_used, i64(s.pages_used)) && ok
-	ok = q.check_list(diffs, "history", e.history, history) && ok
-	ok = q.check_field(diffs, "accepted", e.accepted, s.accepted) && ok
-	ok = q.check_field(diffs, "wrote", e.wrote, s.wrote) && ok
-	ok = q.check_field(diffs, "countOk", e.count_ok, s.count_ok) && ok
-	ok = q.check_field(diffs, "closed", e.closed, s.closed) && ok
-	ok = q.check_field(diffs, "published", e.published, s.published) && ok
-	ok = q.check_field(diffs, "stage", e.stage, stage_text(s.stage)) && ok
-	ok = q.check_field(diffs, "cleanupFailed", e.cleanup_failed, s.cleanup_failed) && ok
-	ok = q.check_field(diffs, "completeList", e.complete_list, s.complete_list) && ok
-	ok = q.check_field(diffs, "pendingRetry", e.pending_retry, s.pending_retry) && ok
-	// Independent of the model: the machine's own safety predicate.
-	ok = q.check_field(diffs, "m_safe", true, s3.m_safe(s)) && ok
-	return ok
-}
-
-action_name :: proc(a: Action) -> string {
-	return a.op
-}
-
-make_driver :: proc() -> q.Driver(Machine, Expected, Action) {
-	return q.Driver(Machine, Expected, Action) {
-		name = "s3",
-		decode_action = decode_action,
-		decode_expected = decode_expected,
-		apply_init = apply_init,
-		apply_step = apply_step,
-		compare = compare,
-		action_name = action_name,
-	}
+replay_trace :: proc(path: string, mutation := Mutation.None) -> (code: int, field: string, at: int, action: string) {
+	rows, problem, bad := read_rows(path)
+	if problem != "" { return 2, problem, bad, "decode" }
+	field, at = replay_rows(rows, mutation)
+	if field == "" { return 0, "", 0, "" }
+	return 1, field, at, rows[at].act
 }
 
 main :: proc() {
-	os.exit(q.run_cli(make_driver()))
+	if len(os.args) < 2 {
+		fmt.eprintln("usage: s3-replay TRACE.itf.json...")
+		os.exit(2)
+	}
+	for path in os.args[1:] {
+		code, field, at, action := replay_trace(path)
+		switch code {
+		case 1:
+			fmt.eprintfln("%s step %d action %s kind MISMATCH", path, at, action)
+			fmt.eprintfln("  field %s differs", field)
+		case 2:
+			fmt.eprintfln("%s step %d action %s: %s", path, at, action, field)
+		}
+		if code != 0 { os.exit(code) }
+		fmt.printfln("ok %s", path)
+		free_all(context.temp_allocator)
+	}
 }

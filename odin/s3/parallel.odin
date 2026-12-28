@@ -44,13 +44,14 @@ download_parallel_limits :: proc(
 		return {}, set_fail(c, fail, .Get_Object, .Invalid_Header, 0, "", "", 0)
 	}
 	if download_cancelled(&o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
-	meta, head_error := head_object(c, bucket, key, o.if_none_match, fail)
+	head: Run_Info
+	meta, head_error := head_object_info(c, bucket, key, o.if_none_match, fail, &head)
 	if head_error != .None { return {}, head_error }
 	published := false
 	defer if !published { object_meta_destroy(&meta, c.allocator) }
 
 	if !meta.has_length || !meta.has_etag || meta.etag_weak {
-		return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, meta.status, "", "", 1)
+		return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, meta.status, "", "", head.attempts, head.retries)
 	}
 	length := meta.length
 	if (o.max_bytes > 0 && length > o.max_bytes) || length > u64(max(i64)) {
@@ -249,9 +250,9 @@ fetch_part :: proc(group: ^Download_Group, index: u64) -> Part_Failure {
 		}
 		result.err = e
 		code := string(result.info.code[:result.info.code_n])
-		if !should_retry(result.info.kind, result.info.status, code, true, budget.remaining) { return result }
-		retry, _ := retry_take(&budget)
-		for ms := backoff_ms(retry); ms > 0 && !sync.atomic_load(&group.stop); {
+		wait, repeat := retry_next(&budget, result.info.kind, result.info.status, code, true)
+		if !repeat { return result }
+		for ms := wait; ms > 0 && !sync.atomic_load(&group.stop); {
 			slice_ms := min(ms, u64(50))
 			client_sleep(client, slice_ms)
 			ms -= slice_ms

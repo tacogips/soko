@@ -35,16 +35,21 @@ Script :: struct {
 	steps:    []Step,
 	on_call:  proc(s: ^Script, n: int), // runs after capture, before the reply
 	dir:      string, // scratch directory for on_call
+	client:   ^Client, // borrowed, for on_call
 	next:     int,
 	captured: [dynamic]Captured,
 	sleeps:   [dynamic]u64,
 	clocks:   []i64,
 	clock_at: int,
+	clock_calls: int,
+	clock_fail_at: int, // this reading fails, counted from one; zero never
 }
 
 @(private)
 script_clock :: proc(user: rawptr) -> (i64, bool) {
 	s := (^Script)(user)
+	s.clock_calls += 1
+	if s.clock_calls == s.clock_fail_at { return 0, false }
 	if len(s.clocks) == 0 { return 1767225600, true }
 	i := min(s.clock_at, len(s.clocks) - 1)
 	s.clock_at += 1

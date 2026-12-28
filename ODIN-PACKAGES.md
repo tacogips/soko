@@ -30,6 +30,13 @@ whole packages. `odin/s3` translates HTTP failures and answers into that
 evidence. The runner `odin/s3/replay_effect` imports s3 and has no production
 callers.
 
+The pure `odin/s3/retry` package decides whether a failed attempt is repeated,
+how long to wait and what is left of the budget. It is separate for the same
+reason. `odin/s3` keeps the exported wrappers in `status.odin` and sleeps and
+sends itself. The runner `odin/s3/replay` drives the public operations of s3
+with scripted hooks and signs each request again with sigv4. It has no
+production callers.
+
 The HTTP build prepares TLS sources under .raven. Check native linkage
 separately with the repository TLS tests.
 
@@ -42,6 +49,7 @@ mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay -
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 ```

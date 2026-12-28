@@ -6,7 +6,7 @@ Batch 3 of the Soko completion plan.
 
 | Place | Today | Risk |
 | --- | --- | --- |
-| `run` in `odin/s3/client.odin`, for PUT and DELETE | a lost reply ends as `Unavailable`, like a refused connection | The caller cannot tell "nothing happened" from "it may have happened" |
+| `run` in `odin/s3/machine.odin`, for PUT and DELETE | a lost reply ends as `Unavailable`, like a refused connection | The caller cannot tell "nothing happened" from "it may have happened" |
 | conditional PUT with retries | the first write succeeds, its reply is lost, the second gets 412 | Our own write looks like somebody else's object |
 | DELETE with retries | the same, the second gets 404 | Our own deletion looks like a missing object |
 | `snapshot_file` in `odin/s3/files.odin` | copies up to the size seen at the start | A file that grows is uploaded cut short, and one rewritten in place is uploaded mixed, both as a success |

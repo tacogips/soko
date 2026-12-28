@@ -1,460 +1,146 @@
 #+build darwin
+#+test
 package main
 
-// Tests of the replay driver itself, offline and in memory.
-//   mise exec -- odin test odin/s3/replay -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3/replay-tests
-//
-// Baseline traces are rendered from the real transition function (m_step) in
-// the exact shape `quint run --out-itf` writes. Each test then corrupts the
-// trace, either the expected state of one step or the text itself, and
-// requires the driver to reject it with the right failure kind and field.
-// The independent oracle is the hand-derived traces/*.itf.json, replayed by the
-// CLI (see main.odin); the tests here prove that corruption cannot pass.
-
-import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:testing"
-import q "../../../vendor/raven/quint-odin"
-import s3 ".."
 
-Step :: struct {
-	op:  string,
-	tok: int,
-	tr:  bool,
-}
-
-Corruption :: enum {
-	Exchanges,
-	Phase,
-	Published,
-	History,
-	Stage,
-	Outcome,
-	Retries_Left,
-	Fresh_Sig,
-	Pending_Retry,
-	Signed_Mode,
-}
-
-CORRUPTION_FIELD := [Corruption]string {
-	.Exchanges     = "exchanges",
-	.Phase         = "phase",
-	.Published     = "published",
-	.History       = "history",
-	.Stage         = "stage",
-	.Outcome       = "outcome",
-	.Retries_Left  = "retriesLeft",
-	.Fresh_Sig     = "freshSig",
-	.Pending_Retry = "pendingRetry",
-	.Signed_Mode   = "signedMode",
-}
-
-// corrupt changes exactly one field to a different value.
-corrupt :: proc(s: ^s3.M_State, c: Corruption) {
-	switch c {
-	case .Exchanges:
-		s.exchanges += 1
-	case .Phase:
-		s.phase = .Failed if s.phase != .Failed else .Done
-	case .Published:
-		s.published = !s.published
-	case .History:
-		if s.hist_len > 0 {
-			s.history[0] += 1
-		} else {
-			s.hist_len = 1
-			s.history[0] = 1
-		}
-	case .Stage:
-		s.stage = .Orphaned if s.stage != .Orphaned else .None
-	case .Outcome:
-		s.outcome = .Success if s.outcome != .Success else .Pending
-	case .Retries_Left:
-		s.retries_left = 0 if s.retries_left != 0 else 1
-	case .Fresh_Sig:
-		s.fresh_sig = !s.fresh_sig
-	case .Pending_Retry:
-		s.pending_retry = !s.pending_retry
-	case .Signed_Mode:
-		s.signed_mode = !s.signed_mode
-	}
-}
-
-BYTES_OK := []Step {
-	{"validateOk", 0, false},
-	{"authorizeOk", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"writeBody", 0, false},
-	{"bodyOk", 0, false},
-	{"finish", 0, false},
-}
-
-BYTES_RETRY := []Step {
-	{"validateOk", 0, false},
-	{"authorizeOk", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"transientFail", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"bodyOk", 0, false},
-	{"finish", 0, false},
-}
-
-FILE_PUBLISHED := []Step {
-	{"validateOk", 0, false},
-	{"authorizeOk", 0, false},
-	{"stageCreate", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"writeBody", 0, false},
-	{"bodyOk", 0, false},
-	{"closeOk", 0, false},
-	{"renameOk", 0, false},
-}
-
-FILE_ORPHAN := []Step {
-	{"validateOk", 0, false},
-	{"authorizeOk", 0, false},
-	{"stageCreate", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headReject", 0, false},
-	{"unlinkFail", 0, false},
-}
-
-LIST_CYCLE := []Step {
-	{"validateOk", 0, false},
-	{"authorizeOk", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"bodyOk", 0, false},
-	{"pageAccept", 1, true},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"bodyOk", 0, false},
-	{"pageAccept", 2, true},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"bodyOk", 0, false},
-	{"pageAccept", 1, true},
-}
-
-LIST_DONE := []Step {
-	{"validateOk", 0, false},
-	{"authorizeOk", 0, false},
-	{"sign", 0, false},
-	{"send", 0, false},
-	{"headAccept", 0, false},
-	{"bodyOk", 0, false},
-	{"pageAccept", 0, false},
-}
-
-DENIED := []Step{{"validateOk", 0, false}, {"authorizeDenied", 0, false}}
-
-render_state :: proc(b: ^strings.Builder, s: s3.M_State) {
-	fmt.sbprintf(
-		b,
-		`{{"kind":"%s","phase":"%s","outcome":"%s","signedMode":%v,"authorized":%v,"freshSig":%v,"exchanges":%d,"retriesLeft":%d,"pagesUsed":%d,"history":[`,
-		kind_text(s.kind),
-		phase_text(s.phase),
-		outcome_text(s.outcome),
-		s.signed_mode,
-		s.authorized,
-		s.fresh_sig,
-		s.exchanges,
-		s.retries_left,
-		s.pages_used,
-	)
-	for i in 0 ..< s.hist_len {
-		if i > 0 {
-			strings.write_byte(b, ',')
-		}
-		fmt.sbprintf(b, "%d", s.history[i])
-	}
-	fmt.sbprintf(
-		b,
-		`],"accepted":%v,"wrote":%v,"countOk":%v,"closed":%v,"published":%v,"stage":"%s","cleanupFailed":%v,"completeList":%v,"pendingRetry":%v}}`,
-		s.accepted,
-		s.wrote,
-		s.count_ok,
-		s.closed,
-		s.published,
-		stage_text(s.stage),
-		s.cleanup_failed,
-		s.complete_list,
-		s.pending_retry,
-	)
-}
-
-render_row :: proc(b: ^strings.Builder, index: int, s: s3.M_State, op: string, tok: int, tr: bool) {
-	if index > 0 {
-		strings.write_string(b, ",\n")
-	}
-	fmt.sbprintf(b, `{{"#meta":{{"index":%d}},"st":`, index)
-	render_state(b, s)
-	fmt.sbprintf(b, `,"lastOp":"%s","lastTok":%d,"lastTr":%v}}`, op, tok, tr)
-}
-
-// build_trace renders the trace of steps from m_init(kind), running m_step for
-// every expected state. corrupt_at < 0 renders it faithfully; otherwise the
-// expected state of that index (0 = init) is corrupted with c while the action
-// and the implementation side stay untouched.
-build_trace :: proc(
-	t: ^testing.T,
-	kind: s3.M_Kind,
-	steps: []Step,
-	corrupt_at := -1,
-	c := Corruption.Exchanges,
-) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(
-		&b,
-		`{"#meta":{"format":"ITF","source":"odin/s3/specs/s3.qnt"},"vars":["st","lastOp","lastTok","lastTr"],"states":[` + "\n",
-	)
-	s := s3.m_init(kind)
-	shown := s
-	if corrupt_at == 0 {
-		corrupt(&shown, c)
-	}
-	render_row(&b, 0, shown, "init", 0, false)
-	for step, i in steps {
-		op, known := op_from_text(step.op)
-		testing.expectf(t, known, "unknown op %q in a scenario", step.op)
-		next, enabled := s3.m_step(s, op, step.tok, step.tr)
-		testing.expectf(t, enabled, "scenario step %d (%s) is not enabled", i, step.op)
-		s = next
-		shown = s
-		if corrupt_at == i + 1 {
-			corrupt(&shown, c)
-		}
-		render_row(&b, i + 1, shown, step.op, step.tok, step.tr)
-	}
-	strings.write_string(&b, "\n]}\n")
-	return strings.to_string(b)
-}
-
-Result :: struct {
-	parsed: bool, // the trace decoded as ITF with the declared vars
-	ok:     bool,
-	kind:   q.Failure_Kind,
-	step:   int,
-	fields: string, // comma-separated names of the diffs, temp-allocated
-}
-
-replay_text :: proc(text: string) -> (res: Result) {
-	tr: q.Trace
-	if derr := q.parse_trace(&tr, transmute([]byte)text, context.allocator); derr != nil {
-		return
-	}
-	defer q.destroy_trace(&tr)
-	res.parsed = true
-	f: q.Failure
-	res.ok = q.replay_trace(make_driver(), &tr, "inline.itf.json", &f)
-	if !res.ok {
-		res.kind = f.kind
-		res.step = f.step
-		names := make([dynamic]string, context.temp_allocator)
-		for d in f.diffs {
-			append(&names, fmt.tprintf("%s", d.field))
-		}
-		res.fields = strings.join(names[:], ",", context.temp_allocator)
-		q.destroy_failure(&f)
-	}
-	return
-}
-
-rejected :: proc(r: Result) -> bool {
-	return !r.parsed || !r.ok
-}
-
-replace_first :: proc(text, old, new: string) -> string {
-	out, _ := strings.replace(text, old, new, 1, context.temp_allocator)
-	return out
+DIR :: "odin/s3/replay/traces/"
+TRACES := [?]string {
+	DIR + "bytes_retry.itf.json", DIR + "bytes_exhausted_run.itf.json", DIR + "bytes_changed_run.itf.json",
+	DIR + "bytes_bad_run.itf.json", DIR + "bytes_slow_run.itf.json", DIR + "bytes_clock_run.itf.json",
+	DIR + "bytes_gone_run.itf.json", DIR + "denied_run.itf.json",
+	DIR + "file_saved_run.itf.json", DIR + "file_same_run.itf.json", DIR + "file_changed_run.itf.json",
+	DIR + "file_orphan.itf.json", DIR + "file_rename_run.itf.json", DIR + "file_moved_run.itf.json",
+	DIR + "file_unsaved_run.itf.json", DIR + "list_budget_run.itf.json",
+	DIR + "list_whole_run.itf.json", DIR + "list_cycle.itf.json", DIR + "list_missing_run.itf.json",
+	DIR + "list_gone_run.itf.json", DIR + "list_trust_run.itf.json",
 }
 
 @(test)
-test_replay_accepts_every_scenario :: proc(t: ^testing.T) {
-	Scenario :: struct {
-		kind:  s3.M_Kind,
-		steps: []Step,
+checked_in_traces_agree :: proc(t: ^testing.T) {
+	ops := [?]string{"bytes", "file", "list"}
+	hows := [?]string{"clock", "dial", "cut", "busy", "big", "slow", "gone", "changed", "moved", "same", "trust", "bad", "ok"}
+	faults := [?]string{"", "unlink", "rename", "both"}
+	errors := [?]string {
+		"Policy_Denied", "Clock", "Http_Error", "Not_Found_Object", "Not_Found_Bucket", "Precondition_Failed",
+		"Redirect_Refused", "Not_Modified", "Tls_Validation", "Invalid_Response", "Unavailable",
+		"Page_Missing_Token", "Page_Cycle", "Page_Budget", "File_Io",
 	}
-	scenarios := [?]Scenario {
-		{.Bytes, BYTES_OK},
-		{.Bytes, BYTES_RETRY},
-		{.File, FILE_PUBLISHED},
-		{.File, FILE_ORPHAN},
-		{.List, LIST_CYCLE},
-		{.List, LIST_DONE},
-		{.Bytes, DENIED},
-		{.Bytes, nil},
+	succeeded, failed: [len(ops)]bool
+	how_seen: [len(hows)]bool
+	fault_seen: [len(faults)]bool
+	error_seen: [len(errors)]bool
+	for path in TRACES {
+		code, field, at, _ := replay_trace(path)
+		testing.expectf(t, code == 0, "%s step %d: %s (exit %d)", path, at, field, code)
+		rows, problem, _ := read_rows(path)
+		if !testing.expectf(t, problem == "", "%s: %s", path, problem) { continue }
+		for row in rows {
+			for h, i in hows { how_seen[i] |= row.how == h }
+			for f, i in faults { fault_seen[i] |= row.act == "exchange" && row.fault == f }
+			for e, i in errors { error_seen[i] |= row.err == e }
+		}
+		end := rows[len(rows) - 1]
+		testing.expectf(t, end.phase == "done", "%s stops early", path)
+		for op, i in ops {
+			succeeded[i] |= end.cfg.op == op && end.err == ""
+			failed[i] |= end.cfg.op == op && end.err != ""
+		}
 	}
-	for sc, i in scenarios {
-		res := replay_text(build_trace(t, sc.kind, sc.steps))
-		testing.expectf(t, res.parsed && res.ok, "scenario %d must replay (kind %v step %d fields %s)", i, res.kind, res.step, res.fields)
-	}
+	for op, i in ops { testing.expectf(t, succeeded[i] && failed[i], "%s needs a success and an error", op) }
+	for h, i in hows { testing.expectf(t, how_seen[i], "no trace has %q", h) }
+	for f, i in faults { testing.expectf(t, fault_seen[i], "no trace has the fault %q", f) }
+	for e, i in errors { testing.expectf(t, error_seen[i], "no trace ends with %q", e) }
 }
 
+// A trace may stop while the call runs. Every prefix of a right trace is right.
 @(test)
-test_replay_rejects_each_corrupted_field_at_each_step :: proc(t: ^testing.T) {
-	Scenario :: struct {
-		kind:  s3.M_Kind,
-		steps: []Step,
-	}
-	scenarios := [?]Scenario {
-		{.Bytes, BYTES_RETRY},
-		{.File, FILE_PUBLISHED},
-		{.File, FILE_ORPHAN},
-		{.List, LIST_CYCLE},
-	}
-	for sc, si in scenarios {
-		for at in 0 ..= len(sc.steps) {
-			for c in Corruption {
-				res := replay_text(build_trace(t, sc.kind, sc.steps, at, c))
-				testing.expectf(t, res.parsed && !res.ok, "scenario %d state %d corruption %v must be rejected", si, at, c)
-				testing.expectf(t, res.kind == .State_Mismatch, "scenario %d state %d corruption %v: kind %v", si, at, c, res.kind)
-				testing.expectf(t, res.step == at, "scenario %d corruption %v: failed at %d, corrupted %d", si, c, res.step, at)
-				testing.expectf(
-					t,
-					strings.contains(res.fields, CORRUPTION_FIELD[c]),
-					"scenario %d state %d: diffs %q do not name %s",
-					si,
-					at,
-					res.fields,
-					CORRUPTION_FIELD[c],
-				)
-			}
+prefixes_agree :: proc(t: ^testing.T) {
+	for path in TRACES {
+		rows, problem, _ := read_rows(path)
+		if !testing.expect_value(t, problem, "") { continue }
+		for n in 1 ..< len(rows) {
+			field, at := replay_rows(rows[:n], .None)
+			testing.expectf(t, field == "", "%s cut to %d states, step %d: %s", path, n, at, field)
 		}
 	}
 }
 
+// Each wrong executor must be caught by the named comparison.
 @(test)
-test_replay_rejects_unknown_disabled_and_restarting_actions :: proc(t: ^testing.T) {
-	// Raven resets the temporary allocator after each replay. Keep the
-	// source alive across all the independently corrupted copies.
-	good := strings.clone(build_trace(t, .Bytes, BYTES_OK), context.allocator)
-	defer delete(good)
-
-	// An operation the model does not have.
-	res := replay_text(replace_first(good, `"lastOp":"send"`, `"lastOp":"bogus"`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 4)
-
-	// A real operation that is not enabled: send straight after authorizeOk.
-	res = replay_text(replace_first(good, `"lastOp":"sign"`, `"lastOp":"send"`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 3)
-
-	// init may only be the first state.
-	res = replay_text(replace_first(good, `"lastOp":"validateOk"`, `"lastOp":"init"`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 1)
-
-	// The first state must be init, with the model's kind, token 0 and truncated false.
-	res = replay_text(replace_first(good, `"lastOp":"init"`, `"lastOp":"validateOk"`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 0)
-	res = replay_text(replace_first(good, `"kind":"bytes"`, `"kind":"bogus"`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 0)
-	res = replay_text(replace_first(good, `"lastTok":0`, `"lastTok":1`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 0)
-	res = replay_text(replace_first(good, `"lastTr":false`, `"lastTr":true`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 0)
-}
-
-@(test)
-test_replay_rejects_page_accept_with_out_of_range_token :: proc(t: ^testing.T) {
-	// Raven resets the temporary allocator after each replay. Keep the
-	// source alive across all the independently corrupted copies.
-	good := strings.clone(build_trace(t, .List, LIST_DONE), context.allocator)
-	defer delete(good)
-	// The last state is pageAccept with token 0 and not truncated; token 3 is outside 0..2.
-	res := replay_text(replace_first(good, `"lastOp":"pageAccept","lastTok":0`, `"lastOp":"pageAccept","lastTok":3`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Action_Rejected && res.step == 7)
-}
-
-@(test)
-test_replay_rejects_malformed_traces :: proc(t: ^testing.T) {
-	// Raven resets the temporary allocator after each replay. Keep the
-	// source alive across all the independently corrupted copies.
-	good := strings.clone(build_trace(t, .Bytes, BYTES_OK), context.allocator)
-	defer delete(good)
-
-	// Truncated JSON.
-	testing.expect(t, rejected(replay_text(good[:len(good) / 2])))
-	// Not a trace.
-	testing.expect(t, rejected(replay_text("[]")))
-	testing.expect(t, rejected(replay_text("")))
-
-	// A variable the declared vars do not list, and one that is missing.
-	testing.expect(t, rejected(replay_text(replace_first(good, `"lastTok":0`, `"extra":1,"lastTok":0`))))
-	testing.expect(t, rejected(replay_text(replace_first(good, `"lastTr":false`, `"lastX":false`))))
-
-	// A state field that is missing or extra inside st decodes to a failure at that step.
-	res := replay_text(replace_first(good, `"signedMode":true,`, ``))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Decode && res.step == 0)
-	res = replay_text(replace_first(good, `"phase":"init",`, `"phase":"init","extra":0,`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Decode && res.step == 0)
-
-	// Wrong types.
-	res = replay_text(replace_first(good, `"exchanges":0`, `"exchanges":"0"`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Decode && res.step == 0)
-	res = replay_text(replace_first(good, `"lastTok":0`, `"lastTok":true`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Decode && res.step == 0)
-	res = replay_text(replace_first(good, `"history":[]`, `"history":{"#set":[]}`))
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Decode && res.step == 0)
-
-	// No states at all.
-	res = replay_text(`{"vars":["st","lastOp","lastTok","lastTr"],"states":[]}`)
-	testing.expect(t, res.parsed && !res.ok && res.kind == .Bad_Trace)
-}
-
-@(test)
-test_replay_checks_machine_safety_independently_of_the_model :: proc(t: ^testing.T) {
-	// A trace whose expected state agrees with a machine that has left its
-	// invariant still fails, through the independent m_safe check.
-	h := Machine {
-		s = s3.m_init(.Bytes),
+wrong_executors_are_caught :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		path:     string,
+		mutation: Mutation,
+		want:     string,
+	} {
+		{DIR + "bytes_changed_run.itf.json", .Final_As_Busy, "sends"},
+		{DIR + "file_changed_run.itf.json", .Gate_Ignored, "wrote"},
+		{DIR + "bytes_retry.itf.json", .Old_Signature, "signature"},
+		{DIR + "list_whole_run.itf.json", .Half_Sleep, "wait"},
+		{DIR + "file_saved_run.itf.json", .Dirty_Stage, "stage"},
+		{DIR + "denied_run.itf.json", .All_Rights, "sends"},
+		// The client goes on after a removal that should have failed.
+		{DIR + "file_orphan.itf.json", .Removal_Works, "sends"},
+		{DIR + "file_rename_run.itf.json", .Removal_Works, "cleanup"},
+		{DIR + "list_whole_run.itf.json", .Wrong_Token, "token"},
 	}
-	h.s.signed_mode = false // a downgrade
-	e := Expected {
-		kind         = "bytes",
-		phase        = "init",
-		outcome      = "pending",
-		signed_mode  = false,
-		retries_left = 1,
-		stage        = "none",
+	for item in cases {
+		code, field, _, _ := replay_trace(item.path, item.mutation)
+		testing.expectf(t, code == 1 && field == item.want, "%v on %s: exit %d, got %q, want %q", item.mutation, item.path, code, field, item.want)
 	}
-	diffs := make([dynamic]q.Field_Diff, context.temp_allocator)
-	ok := compare(&h, e, &diffs)
-	testing.expect(t, !ok)
-	named := false
-	for d in diffs {
-		if d.field == "m_safe" {
-			named = true
-		}
+}
+
+// Each value of the last state is compared with the client, not copied from the trace.
+@(test)
+wrong_expectations_are_caught :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		path, field: string,
+		change:      proc(r: ^Row),
+	} {
+		{"bytes_retry", "sends", proc(r: ^Row) { r.sends += 1 }},
+		{"bytes_retry", "err", proc(r: ^Row) { r.err = "Unavailable" }},
+		{"bytes_retry", "wait", proc(r: ^Row) { r.wait = 50 }},
+		{"bytes_exhausted_run", "tries", proc(r: ^Row) { r.tries = 1 }},
+		{"bytes_changed_run", "status", proc(r: ^Row) { r.status = 503 }},
+		{"file_orphan", "cleanup", proc(r: ^Row) { r.cleanup = false }},
+		{"file_orphan", "stage", proc(r: ^Row) { r.stage = "none" }},
+		{"file_orphan", "wrote", proc(r: ^Row) { r.wrote = "" }},
+		{"list_whole_run", "got", proc(r: ^Row) { r.pages = 2 }},
 	}
-	testing.expect(t, named)
+	for item in cases {
+		path := strings.concatenate({DIR, item.path, ".itf.json"}, context.temp_allocator)
+		rows, problem, _ := read_rows(path)
+		if !testing.expect_value(t, problem, "") { continue }
+		item.change(&rows[len(rows) - 1])
+		field, _ := replay_rows(rows, .None)
+		testing.expectf(t, field == item.field, "%s: got %q, want %q", item.path, field, item.field)
+	}
 }
 
 @(test)
-test_replay_driver_agrees_with_machine_on_every_enabled_first_step :: proc(t: ^testing.T) {
-	// From each fresh machine, the driver accepts exactly the operations m_step enables.
-	for kind in s3.M_Kind {
-		for name, op in OP_NAMES {
-			_, enabled := s3.m_step(s3.m_init(kind), op, 0, false)
-			h: Machine
-			testing.expect(t, apply_init(&h, Action{op = "init", kind = kind_text(kind)}))
-			testing.expectf(
-				t,
-				apply_step(&h, Action{op = name}) == enabled,
-				"kind %v op %s: driver and m_step disagree on enabledness",
-				kind,
-				name,
-			)
-		}
+damaged_traces_are_refused :: proc(t: ^testing.T) {
+	good, err := os.read_entire_file(DIR + "bytes_retry.itf.json", context.temp_allocator)
+	if !testing.expect(t, err == nil) { return }
+	dir, de := os.make_directory_temp("", "s3-damaged-*", context.temp_allocator)
+	if !testing.expect(t, de == nil) { return }
+	defer os.remove_all(dir)
+	path := strings.concatenate({dir, "/trace.itf.json"}, context.temp_allocator)
+	cases := [?][2]string {
+		{`"how":"big"`, `"how":"bigger"`}, // an unknown name
+		{`"how":"big"`, `"how":"big","extra":1`}, // a new field
+		{`"wrote":""`, `"wrotten":""`}, // a renamed variable
+		{`"fault":""`, `"fault":"unlink"`}, // a fault in a state that is no exchange
+		{`"phase":"running"`, `"phase":"done"`}, // an exchange after the end
+		{`"act":"init"`, `"act":"rest"`}, // no beginning
+	}
+	for item in cases {
+		text, n := strings.replace(string(good), item[0], item[1], 1, context.temp_allocator)
+		if !testing.expectf(t, n, "%s is not in the trace", item[0]) { continue }
+		testing.expect(t, os.write_entire_file(path, text) == nil)
+		code, _, _, _ := replay_trace(path)
+		testing.expectf(t, code == 2, "%s became %s: exit %d", item[0], item[1], code)
 	}
 }

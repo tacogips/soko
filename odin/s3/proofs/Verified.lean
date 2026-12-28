@@ -6,7 +6,9 @@ Scope: natural-number models of
   1. range resolution (range.odin: resolve_range),
   2. the remaining-budget guard (page.odin: budget_ok),
   3. the checked decimal digit step (meta.odin: parse_u64_dec),
-  4. the page/retry exchange bound (page.odin and client.odin: run).
+  4. the page/retry exchange bound (page.odin and machine.odin: run). This covers only the
+     model below. The retry policy is proved on the shipped code in ../retry/proofs, and
+     ../replay counts the exchanges of the real client.
 Signing, XML parsing, HTTP framing and OS behaviour are outside these theorems.
 The Odin tests mirror the boundary vectors (zero, maximum, first overflow).
 
