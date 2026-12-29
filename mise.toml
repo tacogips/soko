@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:writes", "test:batch", "test:buckets", "test:stream", "test:reader", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:writes", "test:batch", "test:buckets", "test:stream", "test:reader", "test:cache", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -319,6 +319,16 @@ run = [
   "odin test odin/s3/replay_reader -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/reader-replay-tests",
   "odin build tests/reader -o:none -vet -out:.raven/reader-check",
   "python -B tests/signing/reader.py .raven/reader-check",
+]
+
+[tasks."test:cache"]
+description = "Check the cache directory: rules, replay and loopback HTTP with a killed program"
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin test odin/s3/partial -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/cache-partial-native",
+  "odin test odin/s3/replay_cache -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/cache-replay-tests",
+  "odin build tests/cache -o:none -vet -out:.raven/cache-check",
+  "python -B tests/signing/cache.py .raven/cache-check",
 ]
 
 [tasks."verify:packages"]

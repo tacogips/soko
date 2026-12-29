@@ -24,6 +24,7 @@ BUCKET = "/example-bucket"
 
 class Objects(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    tokens = {TOKEN}  # session tokens that it accepts
 
     def log_message(self, *_):
         pass
@@ -56,7 +57,7 @@ class Objects(BaseHTTPRequestHandler):
         signed = {k: " ".join(self.headers[k].split()) for k in names}
         digest = sha256(body).hexdigest()
         if (signed["host"] != f"127.0.0.1:{self.server.server_port}"
-                or signed["x-amz-security-token"] != TOKEN
+                or signed["x-amz-security-token"] not in self.tokens
                 or self.headers.get("x-amz-content-sha256") != digest):
             return False
         expected = authorization(self.command, self.path, REGION, signed, digest)

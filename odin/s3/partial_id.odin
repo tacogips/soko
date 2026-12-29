@@ -11,13 +11,13 @@ Digest :: sigv4.Digest
 
 #assert(size_of(Digest) == partial.ENTRY)
 
-@(private = "file")
+@(private)
 eight_bytes :: proc(n: u64) -> (out: [8]u8) {
 	for &b, i in out { b = partial.length_byte(n, u64(i)) }
 	return
 }
 
-@(private = "file")
+@(private)
 hash_field :: proc(h: ^sigv4.Sha256, data: []u8) {
 	size := eight_bytes(u64(len(data)))
 	sigv4.sha256_update(h, size[:])

@@ -18,6 +18,10 @@
       {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(all|some|temporary|silent|both|stranger|lost|late|inside|garbled|denied|spent)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
+    "odin/s3/specs/cache.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(hit|changed|during|damaged|cut|alien|removed|other|other_fails|blank|odd|weak|deaf|denied|spent|write|jammed|killed_early|killed_late)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 14, "seed": 12345, "runs": "^wrong_(trusts|offline|unchecked|gives_up|in_place)_run$"}
+    ],
     "odin/s3/specs/create.qnt": [
       {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(made|small|exists|small_exists|rival|own|small_own|lost|gone|conflict|unknown|spent|cancel|denied)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
@@ -72,6 +76,7 @@
     "odin/s3/multipart/replay": {"models": ["odin/s3/multipart/upload.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
     "odin/s3/replay_batch": {"models": ["odin/s3/specs/batch.qnt"]},
+    "odin/s3/replay_cache": {"models": ["odin/s3/specs/cache.qnt"]},
     "odin/s3/replay_create": {"models": ["odin/s3/specs/create.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
     "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},

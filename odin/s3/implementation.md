@@ -97,6 +97,21 @@ If one worker is enough and there is no `cancel`, the calling thread does the wo
 `replay_reader` runs each trace of `specs/reader.qnt` as the life of one reader. It has its own table of the
 calls and refuses a trace that states other ranges or requests.
 
+## Local cache
+
+`get_object_cached` (`cache.odin`) reads the entry first, sends its ETag as `If-None-Match`, and asks
+`partial.after_get` what follows. `get_bytes` is the body of `get_object_bytes`; for a cached call the gate
+also notes whether a 304 is about another version than the one asked for. Then the call asks once more
+without the condition. The `Failure` that the 304 left is cleared before a result is returned.
+
+`cache_entry.odin` checks both lengths of a file against its size before it allocates anything, and reads the
+body into the buffer that a hit returns. `entry_write` uses the stage of the downloads without `durable`. If
+the stage cannot be removed because `cache_clear` took it, that is `Write_Failed`, not `Cleanup_Failed`.
+`cache_clear` collects all names before it removes the first, because removing can hide names from `readdir`.
+
+`replay_cache` runs each trace of `specs/cache.qnt` in one directory. A program that dies before the rename is
+played by a rename and a removal that both fail, because this leaves the same files.
+
 ## Create-only upload and progress
 
 `upload_condition.odin` holds the rules: `refusal_of` reads a complete answer, `refused` makes it
@@ -151,7 +166,8 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `parallel.odin`, `parallel_plan.odin` | `download_file_parallel`: options, workers, part requests and writes, verification and publication. |
 | `restart.odin` | `download_file` and the loop of both downloads over rounds. |
 | `resume.odin`, `partial_id.odin` | The files, the lock and the hashes of a download that a later call goes on with; `download_discard`. |
-| `partial/` | The proved numbers and the rule for the files of such a download. |
+| `cache.odin`, `cache_entry.odin` | The cache directory: open, clear, the cached GET; the name and the file of one entry. |
+| `partial/` | The proved numbers and rules of such a download and of the cache directory. |
 | `upload_condition.odin` | Create-only uploads: the header, the refusals and the effect of a write. |
 | `progress/`, `transfer_progress.odin` | The proved rule for reported counts, and the meter that calls the hook. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
@@ -166,7 +182,7 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry and restart policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload and the batch delete. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload, the batch delete and the local cache. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

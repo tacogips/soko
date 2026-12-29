@@ -261,7 +261,7 @@ resume_end :: proc(r: ^Resume, s: ^Stage, mismatch: bool) -> (kept, clean: bool)
 
 // ------------------------------------------------------------ parts
 
-@(private = "file")
+@(private)
 pread_all :: proc(fd: c.int, offset: u64, out: []u8) -> bool {
 	for got := 0; got < len(out); {
 		rest := out[got:]

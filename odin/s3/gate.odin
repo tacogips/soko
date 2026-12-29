@@ -18,8 +18,10 @@ Gate :: struct {
 	region:       http.File_Region,
 	part:         ^Part_Sink, // lifetime: borrowed from the worker for one attempt
 	stream:       ^Stream_Sink, // lifetime: get_object_stream owns it until the exchange has returned
+	same_tag:     Maybe(string), // opaque tag that the request names in If-None-Match; borrowed
 	// Outputs.
 	reason:       Error,
+	other_tag:    bool, // with same_tag: the last answer was a 304 for another version than that
 }
 
 // as_pairs reinterprets without copying; the layouts must match exactly.
@@ -33,10 +35,24 @@ as_pairs :: proc(f: []http.Field) -> []Header_Pair {
 	return slice.reinterpret([]Header_Pair, f)
 }
 
+// names_other says whether a 304 is about another version than `tag`. One without an ETag is not.
+@(private = "file")
+names_other :: proc(h: []Header_Pair, tag: string) -> bool {
+	n := header_count(h, "etag")
+	if n == 0 { return false }
+	raw, _ := header_first(h, "etag")
+	got, ok := parse_etag(trim_ows(raw))
+	return n > 1 || !ok || !strong_eq(got, ETag{false, tag})
+}
+
 gate_decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 	g := (^Gate)(user)
 	status := head.status
+	g.other_tag = false
 	if !is_success_status(status) {
+		if tag, asked := g.same_tag.?; asked && status == 304 {
+			g.other_tag = names_other(as_pairs(head.fields), tag)
+		}
 		return http.Decision{action = .Memory, limit = ERROR_BODY_CAP}
 	}
 	if g.op != .Get_Object {

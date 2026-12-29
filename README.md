@@ -8,9 +8,9 @@ a library that operates on a trusted directory. It does not bind a port.
 ## Packages
 
 - [s3](odin/s3) implements bucket health checks, object HEAD, GET, PUT,
-  DELETE, streamed and file transfers, byte ranges, a reader that joins nearby ranges, and
-  paged ListObjectsV2. It also makes,
-  removes and lists buckets, and makes presigned URLs.
+  DELETE, streamed and file transfers, byte ranges, a reader that joins nearby ranges, a
+  directory that keeps answers, and paged ListObjectsV2. It also makes, removes and lists
+  buckets, and makes presigned URLs.
 - [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
   bucket, stages replacements next to their destination and lists by prefix.
 - [sigv4](odin/sigv4), [http](vendor/odin-http-client/odin/http) and [s3xml](odin/s3xml) provide
@@ -200,6 +200,33 @@ call fetches; above it the call gives `Limit` and sends nothing. The client must
 outlive the reader and stay where it is. With more than one worker its allocator and
 hooks must allow concurrent use. `cancel` does not interrupt a silent connection. See
 the [design and its limits](docs/migration/soko-pinned-reader.md).
+
+## Keeping answers in a directory
+
+`s3.get_object_cached` is `get_object_bytes` with a directory. It asks the server on
+every call. If the object is still the same, the server sends no body and you get the
+bytes from the directory.
+
+```odin
+k: s3.Cache
+if s3.cache_open(&k, dir, {scope = "covers"}) != .None { return }
+defer s3.cache_close(&k) // removes no file
+
+r, e := s3.get_object_cached(&c, &k, bucket, key, {}, &f)
+defer s3.cached_result_destroy(&r, c.allocator)
+if e == .None { use(r.data, r.hit) }
+```
+
+A problem with the directory never makes the call fail. `trouble` tells you about it, and
+the bytes come from the server. Without the server you get no bytes, whatever the directory
+holds. `meta` of a hit is that of the answer that brought the bytes.
+
+The directory must be yours, and nobody else may write in it; a new one gets mode 0700.
+The stored bodies are not encrypted. Only answers with a strong ETag and at most
+`max_entry` bytes (64 MiB) are stored. Nothing is ever removed on its own: call
+`cache_clear`. Another endpoint, key, range, access key, session token or `scope` has its
+own entry, so a new session token starts anew. See the
+[design and its limits](docs/migration/soko-local-cache.md).
 
 ## Presigned URLs
 

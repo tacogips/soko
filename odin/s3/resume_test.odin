@@ -207,7 +207,7 @@ leave_parts :: proc(t: ^testing.T, b: ^Bench, at := 8, opts: Maybe(Parallel_Opti
 put :: proc(path: string, data: []u8) { _ = os.write_entire_file(path, data) }
 
 // open_files counts the descriptors of this process that lead to dir or to a file in it.
-@(private = "file")
+@(private)
 open_files :: proc(dir: string) -> int {
 	F_GETPATH :: 50
 	leaf := fmt.tprintf("%s/", dir[strings.last_index_byte(dir, '/'):])

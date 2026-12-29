@@ -61,7 +61,7 @@ valid_dest :: proc(dest: string) -> bool {
 	return name != "." && name != ".."
 }
 
-@(private = "file")
+@(private)
 mkdir_all :: proc(dir: string, allocator: mem.Allocator) -> Error {
 	if dir == "." || dir == "/" || len(dir) == 0 { return .None }
 	for i in 1 ..= len(dir) {

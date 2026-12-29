@@ -61,10 +61,11 @@ and the writes. The runner `odin/s3/replay_parallel` drives `parts` and
 `download_file_parallel` with the traces of one model. It imports s3, parts,
 http and sigv4 and has no production callers.
 
-The pure `odin/s3/partial` package belongs to downloads that a later call goes
-on with. It gives the place of an entry in the table file, the bytes of a length
-before it is hashed, and the files that stay when a call ends. It is separate
-for the same reason. `odin/s3/partial_id.odin` hashes and `odin/s3/resume.odin`
+The pure `odin/s3/partial` package says what a later call may use again. For a
+download that goes on it gives the place of an entry in the table file and the
+files that stay when a call ends; for the cache directory it says when stored
+bytes may be given. Both frame a length in the same way before they hash it, and
+the cache reads it back. It is separate for the same reason. `odin/s3/partial_id.odin` hashes and `odin/s3/resume.odin`
 owns the files and their lock. The runner `odin/s3/replay_resume` drives
 `download_file_parallel` several times for one destination with the traces of
 one model. It imports s3, http and sigv4 and has no production callers.
@@ -87,6 +88,11 @@ It is separate for the same reason. `odin/s3/reader_plan.odin` sorts and loops, 
 workers in `odin/s3/part_group.odin`, and with them the package `parts`. The runner
 `odin/s3/replay_reader` drives the calls of one reader with the traces of one model.
 It imports s3 and http and has no production callers.
+
+The cache directory has no package of its own. `odin/s3/cache_entry.odin` names, reads
+and writes one file, and `odin/s3/cache.odin` makes the calls. The runner
+`odin/s3/replay_cache` drives `get_object_cached` with the traces of one model. It
+imports s3 and http and has no production callers.
 
 A create-only upload has no package of its own. `odin/s3/upload_condition.odin`
 reads the refusal, and the upload controller asks `effect` what the attempts may

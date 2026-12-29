@@ -444,6 +444,19 @@ get_object_bytes :: proc(
 	opts: Get_Options = {},
 	fail: ^Failure = nil,
 ) -> (res: Get_Result, err: Error) {
+	return get_bytes(c, bucket, key, opts, fail, nil)
+}
+
+// get_bytes is get_object_bytes. `other`, if it is not nil, needs a strong opts.if_none_match and
+// receives whether the call ended with a 304 that is about another version than that one.
+@(private)
+get_bytes :: proc(
+	c: ^Client,
+	bucket, key: string,
+	opts: Get_Options,
+	fail: ^Failure,
+	other: ^bool,
+) -> (res: Get_Result, err: Error) {
 	if e := authorize(c, .Get_Object, fail); e != .None { return {}, e }
 	g := Gate{op = .Get_Object, max_memory = opts.max_bytes > 0 ? min(opts.max_bytes, c.max_resp) : c.max_resp}
 	// lifetime: this frame owns the parts until the synchronous exchange has returned.
@@ -453,9 +466,15 @@ get_object_bytes :: proc(
 		return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0)
 	}
 
+	if other != nil {
+		other^ = false
+		if tag, named, _ := strong_tag(opts.if_none_match); named { g.same_tag = tag }
+	}
+
 	s := get_parts_request(&parts, &g)
 	info: Run_Info
 	r, e := run(c, &s, fail, &info)
+	if other != nil { other^ = g.other_tag }
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
 	if r.head.status != 200 && r.head.status != 206 { return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }

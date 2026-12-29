@@ -23,7 +23,7 @@ get_parts_destroy :: proc(p: ^Get_Parts) {
 }
 
 // strong_tag extracts the opaque tag when the wire value is a strong ETag.
-@(private = "file")
+@(private)
 strong_tag :: proc(v: Maybe(string)) -> (tag: string, has: bool, err: Error) {
 	s, ok := v.?
 	if !ok || s == "*" { return "", false, .None } // wildcard pins nothing

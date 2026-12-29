@@ -119,7 +119,7 @@ mise exec -- bin/raven verify odin/s3
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the digit step, range resolution, the text of a `Content-Range`, the date conversions, the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, the framing and the file rule of a resumed one, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the digit step, range resolution, the text of a `Content-Range`, the date conversions, the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, the framing and the file rule of a resumed one, the lengths and the decision of the cache directory, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 
@@ -169,6 +169,16 @@ answers and allocation sweeps.
 - `spans/spans_test.odin`: each step of a span with numbers written by hand, and the end of `u64`.
 - `replay_reader/replay_test.odin`: 16 checked-in traces of `specs/reader.qnt`, each one the life of a real reader; every prefix of them; six wrong worlds that must be caught in a named field; wrong expected values; damaged traces.
 - `tests/signing/reader.py` with `tests/reader`: eight ranges in three requests, two of them open at once, the exact limit, cuts, an object that is replaced, the tail, and cancel.
+
+## Local cache
+
+- `cache_test.odin` (`test:storage`): the name and the file against vectors that Python computed; a change of each field of the name; every byte of a file flipped, every shorter length, huge lengths, and right hashes over wrong heads; hits in all four range forms; replaced objects and 304 answers for another version; what is not stored; errors with an entry; the directory and odd things in the place of an entry; faults of every step of a store; `cache_clear`, also during a store; eight threads with one that clears; an allocation sweep.
+
+`mise run test:cache` runs the parts outside this package:
+
+- `partial/partial_test.odin`: numbers read back, the lengths at the end of `u64`, and the whole table of `after_get`.
+- `replay_cache/replay_test.odin`: 19 checked-in traces of `specs/cache.qnt`, each one a series of real calls on a real directory; every prefix of them; six wrong worlds that must be caught in a named field; wrong expected values; damaged traces.
+- `tests/signing/cache.py` with `tests/cache`: one program for each call, other tokens and scopes, a range, a replaced object, a program that is killed beside its stage, a server that is gone, and a search of the files for secrets.
 
 ## Presigned URLs and buckets
 
