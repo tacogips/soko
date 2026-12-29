@@ -115,6 +115,9 @@ Operation :: enum {
 	List_Objects,
 	Copy_Object,
 	Delete_Objects,
+	Create_Bucket,
+	Delete_Bucket,
+	List_Buckets,
 }
 
 Capability :: enum {
@@ -122,6 +125,7 @@ Capability :: enum {
 	Write,
 	Delete,
 	List,
+	Admin, // make and remove buckets; never given by default
 }
 
 Capabilities :: bit_set[Capability]
@@ -133,7 +137,8 @@ capability_for :: proc "contextless" (op: Operation) -> Capability {
 	case .Head_Bucket, .Head_Object, .Get_Object: return .Read
 	case .Put_Object, .Copy_Object:               return .Write
 	case .Delete_Object, .Delete_Objects:         return .Delete
-	case .List_Objects:                           return .List
+	case .List_Objects, .List_Buckets:            return .List
+	case .Create_Bucket, .Delete_Bucket:          return .Admin
 	}
 	return .Read
 }
@@ -165,7 +170,7 @@ Config :: struct {
 	addressing:         Addressing,
 	auth:               Auth_Mode,
 	credentials:        Credentials,
-	// nil selects every capability (the Rust builder default). An explicit
+	// nil selects ALL_CAPABILITIES, which does not hold Admin. An explicit
 	// empty set denies everything; it is never promoted.
 	capabilities:       Maybe(Capabilities),
 	allow_plain_http:   bool, // explicit test opt-in, loopback only
@@ -188,6 +193,8 @@ Config :: struct {
 	ca_cert_path:       Maybe(string),
 }
 
+// ALL_CAPABILITIES is every capability for objects. It does not hold Admin, although the Rust
+// builder gives it: a caller that makes or removes buckets asks for ALL_CAPABILITIES + {.Admin}.
 ALL_CAPABILITIES :: Capabilities{.Read, .Write, .Delete, .List}
 
 DEFAULT_MAX_PAGES :: 1000

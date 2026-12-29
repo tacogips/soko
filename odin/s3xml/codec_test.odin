@@ -584,6 +584,43 @@ list_buckets_and_errors :: proc(t: ^testing.T) {
 	expect_local(t, o, .Malformed)
 }
 
+// A list of buckets that is only a part says so in one of three ways.
+@(test)
+list_buckets_in_pages :: proc(t: ^testing.T) {
+	Case :: struct {
+		extra: string,
+		fails: bool,
+		more:  bool,
+	}
+	for cs in ([]Case {
+		{"", false, false},
+		{"<IsTruncated>false</IsTruncated>", false, false},
+		{"<IsTruncated>true</IsTruncated>", false, true},
+		{"<IsTruncated>maybe</IsTruncated>", true, false},
+		{"<IsTruncated>True</IsTruncated>", true, false},
+		{"<IsTruncated/>", true, false},
+		{"<IsTruncated><x/></IsTruncated>", true, false},
+		{"<IsTruncated>false</IsTruncated><IsTruncated>false</IsTruncated>", true, false},
+		{"<ContinuationToken>t</ContinuationToken>", false, true},
+		{"<ContinuationToken/>", false, false},
+		{"<ContinuationToken/><ContinuationToken/>", true, false},
+		{"<NextContinuationToken>t</NextContinuationToken>", false, true},
+		{"<NextContinuationToken></NextContinuationToken>", false, false},
+		{"<NextContinuationToken/><NextContinuationToken/>", true, false},
+		{"<IsTruncated>false</IsTruncated><ContinuationToken>t</ContinuationToken>", false, true},
+		{"<Owner><IsTruncated>true</IsTruncated></Owner>", false, false}, // not of the list
+	}) {
+		body := strings.concatenate({"<ListAllMyBucketsResult><Buckets><Bucket><Name>one</Name><CreationDate>d</CreationDate></Bucket></Buckets>", cs.extra, "</ListAllMyBucketsResult>"}, context.temp_allocator)
+		r, o := parse_list_buckets(200, body)
+		defer destroy_list_buckets(&r)
+		if cs.fails {
+			testing.expectf(t, o.kind == .Local_Failure && o.failure == .Wrong_Shape && r.backing == nil, "%s: %v", cs.extra, o)
+			continue
+		}
+		testing.expectf(t, o.kind == .Success && r.more == cs.more && len(r.buckets) == 1 && r.buckets[0].name == "one", "%s: %v %v", cs.extra, o, r)
+	}
+}
+
 @(test)
 embedded_errors_on_200 :: proc(t: ^testing.T) {
 	slow := "<Error><Code>SlowDown</Code><Message>retry</Message></Error>"

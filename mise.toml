@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:writes", "test:batch", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:writes", "test:batch", "test:buckets", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -291,6 +291,14 @@ run = [
   "odin test odin/s3/replay_batch -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/batch-replay-tests",
   "odin build tests/batch -o:none -vet -out:.raven/batch-check",
   "python -B tests/signing/batch.py .raven/batch-check",
+]
+
+[tasks."test:buckets"]
+description = "Make, remove and list buckets over loopback HTTP, and use presigned URLs without the client"
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin build tests/buckets -o:none -vet -out:.raven/buckets-check",
+  "python -B tests/signing/buckets.py .raven/buckets-check",
 ]
 
 [tasks."verify:packages"]

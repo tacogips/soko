@@ -156,6 +156,13 @@ call_operation :: proc(c: ^Client, n: int, source, dest: string, f: ^Failure) ->
 	case 7:
 		_, e = download_file(c, "example-bucket", "k", dest, {}, f)
 		return "download_file", e
+	case 8:
+		return "create_bucket", create_bucket(c, "example-bucket", f)
+	case 9:
+		return "delete_bucket", delete_bucket(c, "example-bucket", f)
+	case 10:
+		_, e = list_buckets(c, f)
+		return "list_buckets", e
 	}
 	return "", .None
 }
@@ -168,8 +175,9 @@ test_failing_clock_ends_every_operation :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file(source, "x") == nil)
 	cfg := test_config()
 	cfg.scratch_dir = dir
+	cfg.capabilities = ALL_CAPABILITIES + {.Admin}
 	for reading in 1 ..= 2 {
-		for n in 0 ..< 8 {
+		for n in 0 ..< 11 {
 			s := Script{steps = []Step{ok_step(503)}, clock_fail_at = reading}
 			c := new_client(t, &s, cfg)
 			f: Failure

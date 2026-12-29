@@ -73,6 +73,7 @@ Bucket_Item :: struct {
 List_Buckets_Result :: struct {
 	buckets: []Bucket_Item,
 	backing: []u8,
+	more:    bool, // the server says that this list is only a part, or gives a token
 }
 
 Object_Item :: struct {

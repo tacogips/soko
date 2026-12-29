@@ -14,6 +14,11 @@ FAILED_LATE :: "<Error><Code>InternalError</Code></Error>"
 FAILED_INSIDE :: "<Error><Code>AccessDenied</Code></Error>"
 GARBLED :: "<Other/>"
 
+// The refusals of a bucket call.
+TAKEN :: "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>"
+FILLED :: "<Error><Code>BucketNotEmpty</Code></Error>"
+MISSING :: "<Error><Code>NoSuchBucket</Code></Error>"
+
 Mutation :: enum {
 	None,
 	Lost_As_Dial, // the transport reports a lost reply as a refused connection
@@ -23,12 +28,15 @@ Mutation :: enum {
 	Busy_Does_Work, // the server does what the trace says was not done
 	Late_Without_Document, // a copy that failed late is answered with an empty 200
 	Inside_Is_Temporary, // the error inside the 200 has a temporary code
+	Conflict_As_Done, // a bucket that is there already is answered with an empty 200
+	Filled_Is_Removed, // a bucket is removed although another client put an object into it
 }
 
 // Server keeps its own object and decides from the request alone. A trace says only what
 // happens to the exchange (`how`, `does`) and what the rival does before it.
 Server :: struct {
 	copying:  bool, // the call is a copy
+	bucket:   bool, // the call makes or removes a bucket, and `present` is about the bucket
 	rows:     []Row, // borrowed from the replay
 	at:       int, // state of the last exchange
 	mutation: Mutation,
@@ -63,6 +71,18 @@ header :: proc(req: http.Request, name: string) -> string {
 
 // decide gives the status that the request deserves against the present object.
 decide :: proc(s: ^Server, req: http.Request) -> int {
+	if s.bucket {
+		sent, _ := req.source.([]u8)
+		if req.uri != "http://127.0.0.1:9/example-bucket" || len(sent) != 0 { return 400 }
+		#partial switch req.method {
+		case .PUT:
+			return 409 if s.present else 200
+		case .DELETE:
+			if !s.present { return 404 }
+			return 409 if s.object == THEIR_BYTES && s.mutation != .Filled_Is_Removed else 204
+		}
+		return 400
+	}
 	if req.uri != "http://127.0.0.1:9/example-bucket/object" { return 400 }
 	if req.method == .DELETE { return 204 if s.present else 404 }
 	if req.method != .PUT { return 400 }
@@ -87,7 +107,7 @@ perform :: proc(s: ^Server, req: http.Request) {
 		s.present = false
 		return
 	}
-	if s.copying {
+	if s.copying || s.bucket {
 		s.present, s.object = true, OUR_BYTES // the server has the source
 		return
 	}
@@ -168,6 +188,15 @@ transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> 
 		works := row.how == "answer" || !s.copying || row.does
 		if status < 300 && works { perform(s, req) }
 		if status == 200 && s.copying { text = COPIED }
+		switch {
+		case s.bucket && status == 404:
+			text = MISSING
+		case s.bucket && status == 409 && req.method == .DELETE:
+			text = FILLED
+		case s.bucket && status == 409:
+			text = TAKEN
+			if s.mutation == .Conflict_As_Done { status, text = 200, "" }
+		}
 		if row.how == "cut" {
 			failure = {err = .Truncated, phase = .Body, status = 0 if s.mutation == .Cut_Without_Status else status}
 		}

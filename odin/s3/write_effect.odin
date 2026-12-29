@@ -11,9 +11,9 @@ Write_Effect :: effect.Effect // None, Unknown, Committed
 @(private)
 is_write :: proc "contextless" (op: Operation) -> bool {
 	switch op {
-	case .Put_Object, .Delete_Object, .Copy_Object, .Delete_Objects:
+	case .Put_Object, .Delete_Object, .Copy_Object, .Delete_Objects, .Create_Bucket, .Delete_Bucket:
 		return true
-	case .Head_Bucket, .Head_Object, .Get_Object, .List_Objects:
+	case .Head_Bucket, .Head_Object, .Get_Object, .List_Objects, .List_Buckets:
 	}
 	return false
 }

@@ -1,10 +1,12 @@
-// One write (PUT, DELETE or a copy) with retries against a server that may do the work and lose the
-// answer, while another writer may change the object. `applied` is what the server really did
-// for this call; the client never sees it. The client's rule is stated here on its own and is
-// compared with the shipped code by odin/s3/replay_effect.
+// One write (PUT, DELETE, a copy, or a bucket made or removed) with retries against a server that
+// may do the work and lose the answer, while another writer may change the object. `applied` is
+// what the server really did for this call; the client never sees it. The client's rule is stated
+// here on its own and is compared with the shipped code by odin/s3/replay_effect.
 module effect {
   type Cfg = { kind: str, retries: int, old: bool }
-  // kind: "put" | "create" | "replace" | "delete" | "copy"
+  // kind: "put" | "create" | "replace" | "delete" | "copy" | "make" | "drop"
+  // For "make" and "drop" the store is the bucket itself, and "theirs" is a bucket that somebody
+  // else made or put an object into: it can be neither made again nor removed.
   // how: "dial" | "lost" | "cut" | "busy" | "deny" | "answer", and only for a copy, whose 200 may
   // come before the work: "late" | "inside" (a temporary or a final error document in the 200)
   // and "garbled" (a 200 whose document cannot be understood)
@@ -24,11 +26,18 @@ module effect {
 
   // "create" sends If-None-Match: *, "replace" sends If-Match with the tag of "old".
   pure def allowed(k: str, s: str): bool =
-    if (k == "create") s == "absent" else if (k == "replace") s == "old" else true
+    if (k == "create" or k == "make") s == "absent"
+    else if (k == "replace") s == "old"
+    else if (k == "drop") s != "theirs"
+    else true
 
-  pure def written(k: str): str = if (k == "delete") "absent" else "ours"
+  pure def removes(k: str): bool = k == "delete" or k == "drop"
 
-  pure def okStatus(k: str): int = if (k == "delete") 204 else 200
+  pure def refusal(k: str): int = if (k == "make" or k == "drop") 409 else 412
+
+  pure def written(k: str): str = if (removes(k)) "absent" else "ours"
+
+  pure def okStatus(k: str): int = if (removes(k)) 204 else 200
 
   // ---- the client's rule --------------------------------------------------------
 
@@ -45,13 +54,14 @@ module effect {
     else if (r == "Unclear") "Unknown"
     else e
 
-  pure def errorOf(how: str, st: int): str =
+  pure def errorOf(k: str, how: str, st: int): str =
     if (how == "dial" or how == "lost" or how == "cut" or how == "busy" or how == "late") "Unavailable"
     else if (how == "inside") "Access_Denied"
     else if (how == "garbled") "Invalid_Response"
     else if (st == 403) "Access_Denied"
     else if (st == 412) "Precondition_Failed"
-    else if (st == 404) "Not_Found_Object"
+    else if (st == 409) "Http_Error"
+    else if (st == 404) (if (k == "drop") "Not_Found_Bucket" else "Not_Found_Object")
     else ""
 
   action start(c: Cfg): bool = all {
@@ -63,7 +73,7 @@ module effect {
   }
 
   action init = {
-    nondet k = Set("put", "create", "replace", "delete", "copy").oneOf()
+    nondet k = Set("put", "create", "replace", "delete", "copy", "make", "drop").oneOf()
     nondet r = Set(0, 1, 2).oneOf()
     nondet o = Set(true, false).oneOf()
     start({ kind: k, retries: r, old: o })
@@ -73,7 +83,7 @@ module effect {
   // server did the work, where the answer does not say it: `open`. `rule` is the client's evidence rule.
   action exchangeWith(how: str, does: bool, rival: str, rule: (str, str, int) => str): bool = {
     val before = if (rival == "write") "theirs" else if (rival == "remove") "absent" else store
-    val missing = cfg.kind == "delete" and before == "absent"
+    val missing = removes(cfg.kind) and before == "absent"
     val can = allowed(cfg.kind, before)
     val copyOnly = how == "late" or how == "inside" or how == "garbled"
     val open = how == "lost" or how == "busy" or how == "late" or how == "garbled" or
@@ -85,14 +95,14 @@ module effect {
       else if (how == "busy") 503
       else if (how == "deny") 403
       else if (missing) 404
-      else if (not(can)) 412
+      else if (not(can)) refusal(cfg.kind)
       else okStatus(cfg.kind)
     val again = how == "dial" or how == "lost" or how == "cut" or how == "busy" or how == "late"
     val ends = not(again) or attempts == cfg.retries
     all {
       phase == "running",
       // An answer whose body is cut exists only for an accepted PUT here.
-      (how == "cut") implies (can and cfg.kind != "delete"),
+      (how == "cut") implies (can and not(removes(cfg.kind))),
       copyOnly implies cfg.kind == "copy",
       not(open) implies not(does),
       does implies (can and not(missing)),
@@ -103,7 +113,7 @@ module effect {
       applied' = (applied or done),
       attempts' = attempts + 1,
       phase' = if (ends) "done" else "running",
-      err' = if (ends) errorOf(how, st) else "",
+      err' = if (ends) errorOf(cfg.kind, how, st) else "",
       status' = st,
       effect' = add(effect, rule(cfg.kind, how, st)),
       last' = { act: "exchange", how: how, does: does, rival: rival },
@@ -132,13 +142,13 @@ module effect {
   val none_is_true = (effect == "None") implies not(applied)
   val committed_is_true = (effect == "Committed") implies applied
 
-  // E2: a decisive 412 was caused by somebody else's object, or by its absence, and a decisive
-  // 404 by an object that was already missing.
+  // E2: a decisive 412 or 409 was caused by somebody else's object or bucket, or by its absence,
+  // and a decisive 404 by one that was already missing.
   val decisive = and {
-    (err == "Precondition_Failed" and effect == "None") implies and {
+    (err.in(Set("Precondition_Failed", "Http_Error")) and effect == "None") implies and {
       not(applied), store != "ours", not(allowed(cfg.kind, store)),
     },
-    (err == "Not_Found_Object" and effect == "None") implies and {
+    (err.in(Set("Not_Found_Object", "Not_Found_Bucket")) and effect == "None") implies and {
       not(applied), store == "absent",
     },
   }
@@ -198,6 +208,32 @@ module effect {
   run copy_garbled_run = start(COPY)
     .then(exchange("garbled", true, "")).expect(safe and err == "Invalid_Response" and effect == "Unknown")
 
+  // The 409 may be the answer to our own bucket.
+  run make_run = start({ kind: "make", retries: 2, old: false })
+    .then(exchange("lost", true, "")).then(exchange("answer", false, ""))
+    .expect(safe and err == "Http_Error" and status == 409 and effect == "Unknown" and applied)
+
+  run make_taken_run = start({ kind: "make", retries: 1, old: false })
+    .then(exchange("dial", false, "")).then(exchange("answer", false, "write"))
+    .expect(safe and err == "Http_Error" and effect == "None" and store == "theirs")
+
+  run make_new_run = start({ kind: "make", retries: 1, old: false })
+    .then(exchange("busy", false, "")).then(exchange("answer", false, ""))
+    .expect(safe and err == "" and effect == "Committed" and store == "ours")
+
+  pure val DROP: Cfg = { kind: "drop", retries: 1, old: true }
+
+  run drop_run = start(DROP)
+    .then(exchange("lost", true, "")).then(exchange("answer", false, ""))
+    .expect(safe and err == "Not_Found_Bucket" and effect == "Unknown" and applied)
+
+  run drop_filled_run = start(DROP)
+    .then(exchange("lost", false, "")).then(exchange("answer", false, "write"))
+    .expect(safe and err == "Http_Error" and effect == "Unknown" and not(applied) and store == "theirs")
+
+  run drop_empty_run = start(DROP)
+    .then(exchange("answer", false, "")).expect(safe and err == "" and status == 204 and store == "absent")
+
   // Wrong rules: the named invariant must fail.
   run wrong_lost_is_none_run = start(CREATE)
     .then(exchangeWith("lost", true, "", (k, h, s) => if (s == 0) "Not_Sent" else judge(k, h, s)))
@@ -220,4 +256,15 @@ module effect {
   run wrong_late_is_refused_run = start(COPY)
     .then(exchangeWith("late", true, "", (k, h, s) => if (h == "late") "Refused" else judge(k, h, s)))
     .expect(not(none_is_true))
+
+  // "You own it already" is no proof that this call made it.
+  run wrong_conflict_is_ours_run = start({ kind: "make", retries: 0, old: true })
+    .then(exchangeWith("answer", false, "", (k, h, s) => if (s == 409) "Accepted" else judge(k, h, s)))
+    .expect(not(committed_is_true))
+
+  // Nor is a 404 a proof that nothing was removed, if an answer was lost before it.
+  run wrong_missing_is_none_run = start(DROP)
+    .then(exchangeWith("lost", true, "", (k, h, s) => if (k == "drop") "Refused" else judge(k, h, s)))
+    .then(exchange("answer", false, ""))
+    .expect(not(none_is_true) and not(decisive))
 }

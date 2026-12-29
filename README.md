@@ -8,7 +8,8 @@ a library that operates on a trusted directory. It does not bind a port.
 ## Packages
 
 - [s3](odin/s3) implements bucket health checks, object HEAD, GET, PUT,
-  DELETE, file transfers, byte ranges and paged ListObjectsV2.
+  DELETE, file transfers, byte ranges and paged ListObjectsV2. It also makes,
+  removes and lists buckets, and makes presigned URLs.
 - [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
   bucket, stages replacements next to their destination and lists by prefix.
 - [sigv4](odin/sigv4), [http](vendor/odin-http-client/odin/http) and [s3xml](odin/s3xml) provide
@@ -101,8 +102,8 @@ not success: the completion, the digest check and the rename follow.
 
 ## Failed writes
 
-A PUT, a DELETE, a copy or a batch delete can fail after the server has done the work, for example
-when only the answer is lost. `s3.Failure.effect` says what the call may
+A PUT, a DELETE, a copy, a batch delete or a bucket call can fail after the server
+has done the work, for example when only the answer is lost. `s3.Failure.effect` says what the call may
 have done to the object: `None` (nothing), `Unknown` (perhaps) or
 `Committed` (the server accepted the write, although the call failed).
 With `Unknown` or `Committed`, a "precondition failed" or "not found" answer
@@ -126,6 +127,38 @@ line for each key, in the order of the call: `Deleted`, `Failed` with a code, or
 report is there **also when the call returns an error**, whenever the server sent
 a list, so always call `s3.delete_report_destroy`. The codes in it are borrowed.
 See the [design and its limits](docs/migration/soko-copy-and-batch-delete.md).
+
+## Presigned URLs
+
+`s3.presign_object` returns a URL with which any program can make one kind of
+request (`Get`, `Head`, `Put` or `Delete`) for one object, for 1 to 604800
+seconds. It sends nothing. The client needs the capability of that operation and
+must sign. Release the URL with `delete(url, c.allocator)`.
+
+**The URL is a password.** Whoever has it can use it until it expires. There
+is no call to withdraw it. It holds the session token, if there is one, and stops
+working when that token expires. Do not write it to a log. A URL for `Put` lets its
+holder store any bytes, also over an existing object, because only the host is
+signed. Avoid keys with a segment `.` or `..`: most programs shorten such a path,
+and the server then refuses the signature.
+
+## Buckets
+
+`s3.create_bucket` and `s3.delete_bucket` need the capability `Admin`, which is
+**not** in `ALL_CAPABILITIES`, `default_config` or a nil set. Set `capabilities` to
+`s3.ALL_CAPABILITIES + {.Admin}`. `s3.list_buckets` needs `List`.
+
+A bucket that is there already gives `Http_Error` with status 409, also when it is
+yours. `Failure.code` says which: `BucketAlreadyOwnedByYou` or
+`BucketAlreadyExists`. With `Failure.effect` `Unknown`, an earlier attempt of the
+same call may have made it; with `None`, this call did not. In the same way
+`Not_Found_Bucket` with `Unknown` may be the result of your own removal. A bucket
+with objects gives the code `BucketNotEmpty`.
+
+`create_bucket` sends no location, so Amazon accepts it only in `us-east-1`.
+`list_buckets` returns the whole list or an error: a list that the server calls
+incomplete is `Page_Budget`. See the
+[design and its limits](docs/migration/soko-presign-and-buckets.md).
 
 ## Durable file publication
 

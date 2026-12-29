@@ -38,7 +38,7 @@ Use distinct outcomes for typed success, S3 service error and local codec failur
 
 | Operation | Wire contract |
 | --- | --- |
-| ListBuckets | ListAllMyBucketsResult requires one Buckets container. Each Bucket requires Name and CreationDate. Empty Buckets is valid. |
+| ListBuckets | ListAllMyBucketsResult requires one Buckets container. Each Bucket requires Name and CreationDate. Empty Buckets is valid. `more` is true when IsTruncated is true or either of ContinuationToken and NextContinuationToken is not empty: the list is then only a part. An IsTruncated other than true or false, or one of the three given twice, is a wrong shape. |
 | DeleteObjects | Emit Delete with ordered Object/Key pairs followed by explicit Quiet in lowercase. Decode DeleteResult into Deleted/Key values and separate per-item Error records requiring Key, Code and Message. A nested Error is part of a successful batch response. |
 | CopyObject | CopyObjectResult requires LastModified and ETag. Root Error takes precedence even on 200. |
 | CreateMultipartUpload | InitiateMultipartUploadResult requires Bucket, Key and UploadId. Preserve the ID verbatim after XML decoding. |

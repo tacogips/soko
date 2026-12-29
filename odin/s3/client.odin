@@ -50,8 +50,8 @@ Client :: struct {
 	trust:       ^Trust, // lifetime: owned by this Client until client_destroy
 }
 
-// default_config enables every capability explicitly and the default retry
-// budget. Callers narrow `capabilities`; an explicit empty set denies all.
+// default_config enables every capability for objects explicitly (not Admin) and
+// the default retry budget. Callers narrow `capabilities`; an explicit empty set denies all.
 default_config :: proc() -> Config {
 	return Config{retries = DEFAULT_RETRIES, capabilities = ALL_CAPABILITIES}
 }
@@ -134,7 +134,7 @@ client_init :: proc(c: ^Client, cfg: Config, hooks: Hooks = {}, allocator := con
 			c.token = t
 		}
 	}
-	// Only an absent (nil) set selects everything; an explicit empty set stays
+	// Only an absent (nil) set selects all but Admin; an explicit empty set stays
 	// deny-all.
 	caps, caps_set := cfg.capabilities.?
 	c.caps = caps if caps_set else ALL_CAPABILITIES

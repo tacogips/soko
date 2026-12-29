@@ -1,7 +1,7 @@
 // Replays traces of ../specs/effect.qnt on the real client. One trace is one call of
-// put_object_bytes, delete_object or copy_object with a scripted clock, sleep and transport. The trace
-// supplies the configuration and the fate of each exchange; the runner's own server decides
-// every answer from the request that the client sent.
+// put_object_bytes, delete_object, copy_object, create_bucket or delete_bucket with a scripted
+// clock, sleep and transport. The trace supplies the configuration and the fate of each exchange;
+// the runner's own server decides every answer from the request that the client sent.
 //
 // Exit status: 0 every trace agrees, 1 a mismatch, 2 usage or an invalid trace.
 package main
@@ -18,7 +18,14 @@ sleep :: proc(_: rawptr, _: u64) {}
 // replay_rows makes the call and returns the first field that differs, and where.
 replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int) {
 	start := rows[0]
-	s := Server{rows = rows, mutation = mutation, present = start.cfg.old, object = OLD_BYTES, copying = start.cfg.kind == "copy"}
+	s := Server {
+		rows     = rows,
+		mutation = mutation,
+		present  = start.cfg.old,
+		object   = OLD_BYTES,
+		copying  = start.cfg.kind == "copy",
+		bucket   = start.cfg.kind == "make" || start.cfg.kind == "drop",
+	}
 	if object_name(&s) != start.store { return "object", 0 }
 
 	cfg := s3.default_config()
@@ -28,6 +35,7 @@ replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int)
 	cfg.allow_plain_http = true
 	cfg.credentials = {"EXAMPLE", "fixture-only", nil}
 	cfg.retries = start.cfg.retries
+	if s.bucket { cfg.capabilities = s3.Capabilities{.Admin} }
 	if mutation == .One_Retry_Less { cfg.retries = max(cfg.retries - 1, 0) }
 	c: s3.Client
 	hooks := s3.Hooks{user = &s, clock = clock, sleep = sleep, transport = transport}
@@ -41,18 +49,19 @@ replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int)
 	copied: s3.Copy_Result
 	defer s3.copy_result_destroy(&copied, c.allocator)
 	err: s3.Error
-	if start.cfg.kind == "delete" {
+	switch start.cfg.kind {
+	case "delete":
 		err = s3.delete_object(&c, "example-bucket", "object", &f)
-	} else if start.cfg.kind == "copy" {
+	case "copy":
 		copied, err = s3.copy_object(&c, "source-bucket", "a source?version", "example-bucket", "object", {}, &f)
-	} else {
+	case "make":
+		err = s3.create_bucket(&c, "example-bucket", &f)
+	case "drop":
+		err = s3.delete_bucket(&c, "example-bucket", &f)
+	case "put", "create", "replace":
 		cond: s3.Put_Conditions
-		switch start.cfg.kind {
-		case "create":
-			cond.if_none_match = "*"
-		case "replace":
-			cond.if_match = "\"old\""
-		}
+		if start.cfg.kind == "create" { cond.if_none_match = "*" }
+		if start.cfg.kind == "replace" { cond.if_match = "\"old\"" }
 		put, err = s3.put_object_bytes(&c, "example-bucket", "object", transmute([]u8)string(OUR_BYTES), "", &f, cond)
 	}
 	if s.field != "" { return s.field, s.at }
@@ -74,8 +83,9 @@ replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int)
 			if !copied.has_etag || copied.etag != "ours" || copied.weak || copied.last_modified != "2026-01-01T00:00:00.000Z" { return "result", s.at }
 			return "", 0
 		}
+		if start.cfg.kind == "delete" || s.bucket { return "", 0 }
 		digest := sigv4.digest_hex(sigv4.sha256(transmute([]u8)string(OUR_BYTES)))
-		if start.cfg.kind != "delete" && (put.size != u64(len(OUR_BYTES)) || put.sha256 != digest) { return "result", s.at }
+		if put.size != u64(len(OUR_BYTES)) || put.sha256 != digest { return "result", s.at }
 		return "", 0
 	}
 	if f.err != err { return "err", s.at }

@@ -12,7 +12,11 @@ is_success_status :: proc "contextless" (status: int) -> bool {
 }
 
 is_bucket_level :: proc "contextless" (op: Operation) -> bool {
-	return op == .Head_Bucket || op == .List_Objects || op == .Delete_Objects
+	#partial switch op {
+	case .Head_Bucket, .List_Objects, .Delete_Objects, .Create_Bucket, .Delete_Bucket:
+		return true
+	}
+	return false // List_Buckets names no bucket
 }
 
 // map_status converts a failed final status into a typed error. `code` is the
@@ -29,6 +33,7 @@ map_status :: proc "contextless" (op: Operation, status: int, code: string) -> E
 		return .Access_Denied
 	case status == 404:
 		if code == "NoSuchBucket" || is_bucket_level(op) { return .Not_Found_Bucket }
+		if op == .List_Buckets { return .Http_Error } // neither a bucket nor an object was asked for
 		return .Not_Found_Object
 	case status == 412:
 		return .Precondition_Failed
@@ -64,6 +69,7 @@ fallback_code :: proc "contextless" (op: Operation, status: int) -> string {
 	case status == 403:
 		return "AccessDenied"
 	case status == 404:
+		if op == .List_Buckets { return "UnknownError" }
 		return is_bucket_level(op) ? "NoSuchBucket" : "NoSuchKey"
 	case status == 412:
 		return "PreconditionFailed"

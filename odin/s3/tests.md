@@ -8,7 +8,7 @@ and TLS are outside the replay driver. See [review.md](review.md) for the indepe
 
 - `retry/retry_test.odin`: the policy for every kind, statuses 0 to 999, both flags and three budgets, the wait table, and a budget spent to its end.
 - `replay/replay_test.odin`: 21 checked-in traces of `specs/s3.qnt`, each one real call; every prefix of them; nine wrong executors that must be caught in a named field; wrong expected values; damaged traces.
-- `request_test.odin`: error bodies over the cap, exactly at the cap, cut and empty, 401 and 416 with and without a code, server text that must not reach `Failure`, a clock that fails on the first or second attempt of eight operations, the attempts of a refused HEAD in both downloads, a capability lost between two attempts, an allocation sweep over a get with one repeat, and the wrappers of `retry` for negative and huge numbers.
+- `request_test.odin`: error bodies over the cap, exactly at the cap, cut and empty, 401 and 416 with and without a code, server text that must not reach `Failure`, a clock that fails on the first or second attempt of eleven operations, the attempts of a refused HEAD in both downloads, a capability lost between two attempts, an allocation sweep over a get with one repeat, and the wrappers of `retry` for negative and huge numbers.
 - `test_part_retries_an_oversize_503` and the `Busy_Over_Once` case of `test_parallel_download_retry_and_rollback`: the same answer for a multipart part and a parallel part.
 
 ## Page walk
@@ -86,7 +86,7 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `test_status_mapping` now expects `403 -> AccessDenied` and `304 -> NotModified`.
 
 `client_test.odin`
-- `test_capability_defaults`: nil selects all, explicit empty set is deny-all for all seven public operations with nothing sent.
+- `test_capability_defaults`: nil selects `ALL_CAPABILITIES`, explicit empty set is deny-all for all seven public operations with nothing sent.
 - `test_config_validation`, `test_timeouts_reach_http`: A cut CA bundle gives `Invalid_Input` and a missing bundle file gives `File_Io`. Negative timeouts and limits give `Invalid_Input`, mapped IPv6 endpoint fails at init, configured and default durations reach `http.Limits`.
 - `test_put_conditions_and_content_type`: OWS trimmed, blank defaults to octet-stream, `If-None-Match: *` and `If-Match` sent and signed.
 - `test_put_validation_precedes_io`: CR/LF/NUL/control/DEL content types and bad conditions give `Invalid_Header` in Signed and Anonymous modes; `put_object_file` on a missing source returns the header error, proving validation precedes file I/O; nothing is sent.
@@ -135,7 +135,7 @@ advances the real stage executor through one operation at a time.
 `mise run test:writes` runs the parts outside this package:
 
 - `effect/effect_test.odin`: `judge` for statuses 0 to 999 with all flags, and all 12 cells of `add`; `judge_body` for the same with each `Said`.
-- `replay_effect`: eleven checked-in Quint traces, each one real call of `put_object_bytes`, `delete_object` or `copy_object`, and seven wrong executors that must be caught in a named field.
+- `replay_effect`: 17 checked-in Quint traces, each one real call of `put_object_bytes`, `delete_object`, `copy_object`, `create_bucket` or `delete_bucket`, and ten controls with a wrong executor that must be caught in a named field.
 - `tests/signing/writes.py` with `tests/writes`: real files over real HTTP, with lost and cut answers, a closed port and interrupted downloads.
 
 `mise run test:batch` runs the parts of the copy and the batch delete outside this package:
@@ -145,9 +145,17 @@ advances the real stage executor through one operation at a time.
 - `tests/signing/batch.py` with `tests/batch`: copies and batches over real HTTP, with lost answers, an error inside a 200, 1000 keys, a denied key and a key left out. Every signature and MD5 is checked.
 
 `copy_object_test.odin` and `delete_objects_test.odin` in this package (`test:storage`) cover
-the requests, all 16 capability sets, a right that is taken away before a repeat, every way in
+the requests, all 32 capability sets, a right that is taken away before a repeat, every way in
 which a 200 is not a success, the codes, every answer of up to four entries over three keys, lost
 answers and allocation sweeps.
+
+## Presigned URLs and buckets
+
+- `presign_test.odin`: path and object equal to the client's own request for every addressing, the spelling of the host, the exact query, the limits of the lifetime, all 32 capability sets with all methods, the order of the checks, and an allocation sweep.
+- `buckets_test.odin`: the requests in both addressings with and without a base path, all 32 capability sets, `Admin` missing from every default and taken away before a repeat, the answers to both writes with code and effect, every way in which a list is not complete, names that are too long, allocation sweeps, and the tables of status, code and capability for every operation.
+- `mise run test:buckets`: `tests/signing/buckets.py` with `tests/buckets`. Real HTTP with lost answers, a foreign and a filled bucket, and a list with a token. Python's `urllib` then uses the URLs without this client, and a check written from the AWS description refuses another method, another key, another lifetime and a URL whose time is over.
+
+## Local failures of a write
 
 `write_effect_test.odin` in this package covers the error, the attempts and the effect of
 each kind of failure, operations that only read, requests that were never sent, local

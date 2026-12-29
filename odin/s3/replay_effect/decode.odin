@@ -62,7 +62,7 @@ decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 	last := record(&d, q.field_value(r, "last"), "act", "how", "does", "rival")
 	row = Row{
 		cfg = {
-			kind = choice(&d, cfg, "kind", "put", "create", "replace", "delete", "copy"),
+			kind = choice(&d, cfg, "kind", "put", "create", "replace", "delete", "copy", "make", "drop"),
 			retries = number(&d, cfg, "retries", 0, 2),
 			old = flag(&d, cfg, "old"),
 		},
@@ -74,7 +74,7 @@ decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 		applied = flag(&d, r, "applied"),
 		attempts = number(&d, r, "attempts", 0, 3),
 		phase = choice(&d, r, "phase", "running", "done"),
-		err = choice(&d, r, "err", "", "Unavailable", "Access_Denied", "Precondition_Failed", "Not_Found_Object", "Invalid_Response"),
+		err = choice(&d, r, "err", "", "Unavailable", "Access_Denied", "Precondition_Failed", "Not_Found_Object", "Not_Found_Bucket", "Http_Error", "Invalid_Response"),
 		status = number(&d, r, "status", 0, 599),
 		effect = choice(&d, r, "effect", "None", "Unknown", "Committed"),
 	}

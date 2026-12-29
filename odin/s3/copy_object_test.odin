@@ -122,7 +122,7 @@ test_required_capabilities :: proc(t: ^testing.T) {
 		want := Capabilities{.Read, .Write} if op == .Copy_Object else Capabilities{capability_for(op)}
 		testing.expect_value(t, required_capabilities(op), want)
 	}
-	for bits in 0 ..< 16 {
+	for bits in 0 ..< 32 {
 		caps: Capabilities
 		for cap in Capability { if bits & (1 << uint(cap)) != 0 { caps += {cap} } }
 		for batch_call in ([]bool{false, true}) {

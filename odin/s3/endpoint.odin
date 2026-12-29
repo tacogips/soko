@@ -1,5 +1,6 @@
 package s3
 
+import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 import "../sigv4"
@@ -457,6 +458,26 @@ build_target :: proc(
 		return {}, cerr
 	}
 	return t, .None
+}
+
+// build_service_target is the service itself, not a bucket: the host of the endpoint in both
+// addressing modes, and its base path. Free with target_destroy.
+@(private)
+build_service_target :: proc(p: Endpoint_Parts, allocator: mem.Allocator) -> (t: Target, err: Error) {
+	path := p.base if len(p.base) > 0 else "/"
+	made: Target
+	if made.host, err = dup(p.authority, allocator); err != .None { return {}, err }
+	if made.path, err = dup(path, allocator); err != .None {
+		target_destroy(&made, allocator)
+		return {}, err
+	}
+	uri, e := strings.concatenate({p.https ? "https://" : "http://", p.authority, path}, allocator)
+	if e != nil {
+		target_destroy(&made, allocator)
+		return {}, .Allocation
+	}
+	made.uri = uri
+	return made, .None
 }
 
 target_destroy :: proc(t: ^Target, allocator := context.allocator) {

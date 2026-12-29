@@ -9,12 +9,14 @@ TRACES := [?]string {
 	DIR + "delete_run.itf.json", DIR + "exhausted_run.itf.json", DIR + "recovered_run.itf.json",
 	DIR + "denied_run.itf.json", DIR + "copy_run.itf.json", DIR + "copy_inside_run.itf.json",
 	DIR + "copy_late_run.itf.json", DIR + "copy_garbled_run.itf.json",
+	DIR + "make_run.itf.json", DIR + "make_taken_run.itf.json", DIR + "make_new_run.itf.json",
+	DIR + "drop_run.itf.json", DIR + "drop_filled_run.itf.json", DIR + "drop_empty_run.itf.json",
 }
 
 @(test)
 effect_traces :: proc(t: ^testing.T) {
 	hows := [?]string{"dial", "lost", "cut", "busy", "deny", "answer", "late", "inside", "garbled"}
-	kinds := [?]string{"put", "create", "replace", "delete", "copy"}
+	kinds := [?]string{"put", "create", "replace", "delete", "copy", "make", "drop"}
 	how_seen: [len(hows)]bool
 	kind_seen: [len(kinds)]bool
 	for path in TRACES {
@@ -46,6 +48,9 @@ effect_trace_controls :: proc(t: ^testing.T) {
 		{DIR + "recovered_run.itf.json", .Busy_Does_Work, "object"},
 		{DIR + "copy_run.itf.json", .Late_Without_Document, "attempts"},
 		{DIR + "copy_inside_run.itf.json", .Inside_Is_Temporary, "attempts"},
+		{DIR + "make_run.itf.json", .Conflict_As_Done, "status"},
+		{DIR + "drop_filled_run.itf.json", .Filled_Is_Removed, "object"},
+		{DIR + "drop_run.itf.json", .Lost_As_Dial, "effect"},
 	}
 	for item in cases {
 		code, field, _, _ := replay_trace(item.path, item.mutation)

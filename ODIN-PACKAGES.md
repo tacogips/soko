@@ -27,8 +27,8 @@ objectfs and have no production callers.
 The pure `odin/s3/effect` package decides what a failed write may have
 done, from the evidence of each attempt. It is separate because Raven extracts
 whole packages. `odin/s3` translates HTTP failures and answers into that
-evidence. The runner `odin/s3/replay_effect` imports s3 and has no production
-callers.
+evidence. The runner `odin/s3/replay_effect` drives a PUT, a DELETE, a copy, and the
+making and removing of a bucket. It imports s3 and http and has no production callers.
 
 The pure `odin/s3/batch` package decides what the answer to a batch delete says
 about one key and about the whole request. It never sees a name:

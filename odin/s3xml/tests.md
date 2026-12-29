@@ -40,6 +40,7 @@ standalone error parsing live in `regress_test.odin`.
 **Rust-fixture tests** (`codec_test.odin`): `list_round_trip_fields`,
 `list_url_decoding_audit_fixture`, `list_pagination_pages_pass_through`,
 `list_japanese_entities_cdata`, `list_buckets_and_errors`,
+`list_buckets_in_pages` (not from Rust: each sign of an incomplete list),
 `embedded_errors_on_200`, `delete_copy_create_results`,
 `complete_multipart_compat`, `encode_delete_bytes`, `encode_complete_bytes`.
 

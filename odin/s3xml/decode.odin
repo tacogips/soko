@@ -191,6 +191,23 @@ extract_buckets :: proc(c: ^Ctx, out: ^List_Buckets_Result) -> Failure {
 	bi, f := child_container(d, 0, "Buckets")
 	if f != .None {return f}
 	if bi == NONE {return .Wrong_Shape}
+	// IsTruncated of the document, or either token, marks a list in pages.
+	truncated, token, next: int
+	if truncated, f = child_leaf(d, 0, "IsTruncated"); f != .None {return f}
+	if token, f = child_leaf(d, 0, "ContinuationToken"); f != .None {return f}
+	if next, f = child_leaf(d, 0, "NextContinuationToken"); f != .None {return f}
+	more := false
+	if truncated != NONE {
+		switch leaf_bytes(d, truncated) {
+		case "true":
+			more = true
+		case "false":
+		case:
+			return .Wrong_Shape
+		}
+	}
+	for i in ([?]int{token, next}) {more ||= i != NONE && d.nodes[i].text_len > 0}
+	if c.build {out.more = more}
 	k := 0
 	for ch := d.nodes[bi].first_child; ch != NONE; ch = d.nodes[ch].next {
 		if !name_is(d, ch, "Bucket") {continue}
