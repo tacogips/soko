@@ -176,7 +176,7 @@ client_destroy :: proc(c: ^Client) {
 }
 
 // another tick.
-@(private = "file")
+@(private)
 year_at :: proc "contextless" (now: i64) -> i64 {
 	return year_of_unix(now)
 }
@@ -208,7 +208,7 @@ condition_ok :: proc "contextless" (s: string) -> bool {
 	return valid
 }
 
-@(private = "file")
+@(private)
 add_condition :: proc(hdrs: ^[dynamic]sigv4.Header, name: string, v: Maybe(string)) -> Error {
 	if s, ok := v.?; ok {
 		if !condition_ok(s) { return .Invalid_Header }
@@ -438,16 +438,6 @@ get_result_destroy :: proc(r: ^Get_Result, allocator: mem.Allocator) {
 	r^ = {}
 }
 
-// strong_tag extracts the opaque tag when the wire value is a strong ETag.
-@(private = "file")
-strong_tag :: proc(v: Maybe(string)) -> (tag: string, has: bool, err: Error) {
-	s, ok := v.?
-	if !ok || s == "*" { return "", false, .None } // wildcard pins nothing
-	e, valid := parse_etag(s)
-	if !valid || e.weak { return "", false, .Invalid_Header }
-	return e.tag, true, .None
-}
-
 get_object_bytes :: proc(
 	c: ^Client,
 	bucket, key: string,
@@ -455,41 +445,15 @@ get_object_bytes :: proc(
 	fail: ^Failure = nil,
 ) -> (res: Get_Result, err: Error) {
 	if e := authorize(c, .Get_Object, fail); e != .None { return {}, e }
-	t, te := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
-	if te != .None { return {}, set_fail(c, fail, .Get_Object, te, 0, "", "", 0) }
-	defer target_destroy(&t, c.allocator)
-
-	extra, xerr := make([dynamic]sigv4.Header, 0, 4, c.allocator)
-	if xerr != nil { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
-	defer delete(extra)
-	range_buf: sigv4.Buf
-	sigv4.buf_init(&range_buf, c.allocator)
-	defer sigv4.buf_destroy(&range_buf)
-
 	g := Gate{op = .Get_Object, max_memory = opts.max_bytes > 0 ? min(opts.max_bytes, c.max_resp) : c.max_resp}
-	if spec, ok := opts.range.?; ok {
-		if e := validate_range_spec(spec); e != .None { return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
-		// A pinned total makes satisfiability known locally: resolve it before
-		// anything is sent.
-		if total, pinned := opts.pin_total.?; pinned {
-			if _, re := resolve_range(spec, total); re != .None { return {}, set_fail(c, fail, .Get_Object, re, 0, "", "", 0) }
-		}
-		format_range_header(&range_buf, spec)
-		if range_buf.err != .None { return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }
-		if _, ae := append(&extra, sigv4.Header{"range", string(range_buf.data[:])}); ae != nil {
-			return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
-		}
-		g.want_range = true
-		g.spec = spec
-		g.pin_total = opts.pin_total
+	// lifetime: this frame owns the parts until the synchronous exchange has returned.
+	parts: Get_Parts
+	defer get_parts_destroy(&parts)
+	if e := get_parts_prepare(&parts, c, bucket, key, opts.range, opts.if_match, opts.if_none_match, opts.pin_total, &g); e != .None {
+		return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0)
 	}
-	if e := add_condition(&extra, "if-match", opts.if_match); e != .None { return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
-	if e := add_condition(&extra, "if-none-match", opts.if_none_match); e != .None { return {}, set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
-	tag, has_tag, terr := strong_tag(opts.if_match)
-	if terr != .None { return {}, set_fail(c, fail, .Get_Object, terr, 0, "", "", 0) }
-	if has_tag { g.pin_etag = tag }
 
-	s := Request_Spec{op = .Get_Object, method = .GET, target = t, extra = extra[:], digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
+	s := get_parts_request(&parts, &g)
 	info: Run_Info
 	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }

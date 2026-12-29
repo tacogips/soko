@@ -2213,7 +2213,7 @@ test_sleeping_worker_stops_after_a_sibling_failure :: proc(t: ^testing.T) {
 	mock_init(&m)
 	defer mock_destroy(&m)
 	m.handler = race_handler
-	m.sleep_hold_ms = 100 // part 2 fails while part 1 is inside its backoff
+	m.sleep_hold_ms = 1000 // part 2 fails while part 1 is inside its backoff, also on a busy machine
 	cfg := mp_config()
 	cfg.retries = 3
 	c := mp_client(t, &m, cfg)

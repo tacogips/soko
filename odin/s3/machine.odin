@@ -187,7 +187,7 @@ classify_http :: proc(hf: http.Failure, gate: ^Gate) -> (Error, Attempt_Failure)
 	case .Allocation:
 		return .Allocation, .Local
 	case .Cancelled:
-		if gate != nil && gate.part != nil {
+		if gate != nil && (gate.part != nil || gate.stream != nil) {
 			return gate.reason if gate.reason != .None else .Invalid_Response, .Local
 		}
 	case .Head_Rejected:

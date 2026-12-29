@@ -17,6 +17,7 @@ Gate :: struct {
 	file:         bool,
 	region:       http.File_Region,
 	part:         ^Part_Sink, // lifetime: borrowed from the worker for one attempt
+	stream:       ^Stream_Sink, // lifetime: get_object_stream owns it until the exchange has returned
 	// Outputs.
 	reason:       Error,
 }
@@ -75,6 +76,7 @@ gate_decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 			g.reason = e
 			return http.Decision{action = .Reject}
 		}
+		if g.stream != nil { return stream_accept(g, status, h, res.first, res.length, total) }
 		return sink_decision(g, res.length)
 	}
 	// Whole representation: 200 only; an unsolicited 206 is rejected.
@@ -94,6 +96,7 @@ gate_decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 			return http.Decision{action = .Reject}
 		}
 	}
+	if g.stream != nil { return stream_accept(g, status, h, 0, nil, nil) }
 	if n, known := g.expect_len.?; known { return sink_decision(g, n) }
 	return sink_decision(g, g.max_memory)
 }

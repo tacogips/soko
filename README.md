@@ -8,7 +8,7 @@ a library that operates on a trusted directory. It does not bind a port.
 ## Packages
 
 - [s3](odin/s3) implements bucket health checks, object HEAD, GET, PUT,
-  DELETE, file transfers, byte ranges and paged ListObjectsV2. It also makes,
+  DELETE, streamed and file transfers, byte ranges and paged ListObjectsV2. It also makes,
   removes and lists buckets, and makes presigned URLs.
 - [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
   bucket, stages replacements next to their destination and lists by prefix.
@@ -127,6 +127,48 @@ line for each key, in the order of the call: `Deleted`, `Failed` with a code, or
 report is there **also when the call returns an error**, whenever the server sent
 a list, so always call `s3.delete_report_destroy`. The codes in it are borrowed.
 See the [design and its limits](docs/migration/soko-copy-and-batch-delete.md).
+
+## Streaming downloads
+
+`s3.get_object_stream` hands the body to your procedure while it arrives, so an
+object of any size needs little memory. `open` is called once, before the first
+bytes, with the metadata; `chunk` gets the bytes in order. Both may stop the call,
+which then ends with `Invalid_Input` and `Failure.cancelled`.
+
+**Bytes that you got are not yet a success.** Only the return value is: the
+connection can break after any byte. The client repeats a request only until you
+heard about the object. After that it reports the error, and `Failure.delivered`
+says how many bytes you got. To go on, ask for the rest of the same object:
+
+```odin
+open :: proc(user: rawptr, head: ^s3.Stream_Head) -> s3.Stream_Action {
+	mine := (^Mine)(user)
+	delete(mine.quoted) // a second call opens again
+	// Copy what you need: head ends with the call. Go on only with a strong ETag.
+	mine.first = head.first
+	mine.quoted = strings.concatenate({"\"", head.meta.etag, "\""})
+	return .Continue
+}
+
+r, e := s3.get_object_stream(&c, bucket, key, {&mine, open, chunk}, {}, &f)
+if e == .Unavailable && f.delivered > 0 {
+	rest := s3.Range_Spec{kind = .Open, first = mine.first + f.delivered}
+	tag := strings.clone(mine.quoted) // open replaces the old one
+	defer delete(tag)
+	r, e = s3.get_object_stream(&c, bucket, key, {&mine, open, chunk}, {range = rest, if_match = tag}, &f)
+}
+defer s3.stream_result_destroy(&r, c.allocator)
+```
+
+If the object was replaced in the meantime, the second call gives
+`Precondition_Failed` and no bytes. If the connection broke after the last byte,
+it gives `Invalid_Range`, because nothing is left; compare `f.delivered` with
+`head.length` first. For a closed range keep its `last`.
+
+Time spent in your procedures counts against `idle_timeout`: a slow one ends the
+call with `Unavailable`. A silent connection is not interrupted by `Stop`, which is
+seen when bytes arrive. `max_response_bytes` does not apply; set `max_bytes` for a
+limit. See the [design and its limits](docs/migration/soko-stream-get.md).
 
 ## Presigned URLs
 

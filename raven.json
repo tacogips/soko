@@ -42,6 +42,10 @@
       {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)?run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats_412|any_head|endless|unchecked)_run$"}
     ],
+    "odin/s3/specs/stream.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(whole|fresh|cut|cut_last|spent|garbled|garbled_early|short|large|range|range_other|changed|gone|same|trust|stop|stop_last|refuse|unsized|empty|empty_refuse)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats|early|short|deaf|endless)_run$"}
+    ],
     "odin/s3/specs/walk.qnt": [
       {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(whole|stray|cycle|missing|pages|entries|entries_edge|tokens|size|room|room_edge|spent|gone|garbage)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_(missing_is_done|forgets|late_check|partial)_run$"}
@@ -69,6 +73,7 @@
     "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},
     "odin/s3/replay_restart": {"models": ["odin/s3/specs/restart.qnt"]},
     "odin/s3/replay_resume": {"models": ["odin/s3/specs/resume.qnt"]},
+    "odin/s3/replay_stream": {"models": ["odin/s3/specs/stream.qnt"]},
     "odin/s3/replay_walk": {"models": ["odin/s3/specs/walk.qnt"]},
     "odin/s3xml/replay": {"models": ["odin/s3xml/parser.qnt"]},
     "odin/sigv4/replay": {"models": ["odin/sigv4/model/sigv4.qnt"]},

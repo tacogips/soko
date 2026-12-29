@@ -8,7 +8,7 @@ and TLS are outside the replay driver. See [review.md](review.md) for the indepe
 
 - `retry/retry_test.odin`: the policy for every kind, statuses 0 to 999, both flags and three budgets, the wait table, and a budget spent to its end.
 - `replay/replay_test.odin`: 21 checked-in traces of `specs/s3.qnt`, each one real call; every prefix of them; nine wrong executors that must be caught in a named field; wrong expected values; damaged traces.
-- `request_test.odin`: error bodies over the cap, exactly at the cap, cut and empty, 401 and 416 with and without a code, server text that must not reach `Failure`, a clock that fails on the first or second attempt of eleven operations, the attempts of a refused HEAD in both downloads, a capability lost between two attempts, an allocation sweep over a get with one repeat, and the wrappers of `retry` for negative and huge numbers.
+- `request_test.odin`: error bodies over the cap, exactly at the cap, cut and empty, 401 and 416 with and without a code, server text that must not reach `Failure`, a clock that fails on the first or second attempt of twelve operations, the attempts of a refused HEAD in both downloads, a capability lost between two attempts, an allocation sweep over a get with one repeat, and the wrappers of `retry` for negative and huge numbers.
 - `test_part_retries_an_oversize_503` and the `Busy_Over_Once` case of `test_parallel_download_retry_and_rollback`: the same answer for a multipart part and a parallel part.
 
 ## Page walk
@@ -148,6 +148,16 @@ advances the real stage executor through one operation at a time.
 the requests, all 32 capability sets, a right that is taken away before a repeat, every way in
 which a 200 is not a success, the codes, every answer of up to four entries over three keys, lost
 answers and allocation sweeps.
+
+## Streamed download
+
+- `stream_test.odin` (`test:storage`): whole, ranged, chunked and empty objects; repeats before the first byte with the metadata of the last answer; cuts after a byte and after the last one; `Stop` and unknown actions in both hooks; the limit; heads that do not fit; fourteen failures compared with `get_object_bytes`; the order of the checks; eleven ways in which a transport hook breaks the rules; the allocator that the hooks see; an allocation sweep.
+
+`mise run test:stream` runs the parts outside this package:
+
+- `delivery/delivery_test.odin`: every list of up to four events on six limits against a list kept by the test, and the end of `u64`.
+- `replay_stream/replay_test.odin`: 21 checked-in traces of `specs/stream.qnt`, each one a real call; every prefix of them; six wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `tests/signing/stream.py` with `tests/stream`: an object of 20 MiB in less than 1 MiB of memory, the same one chunked, cuts and going on, an object that is replaced in between, a close after the head, `Stop`, and a hook that is slower than the idle timeout.
 
 ## Presigned URLs and buckets
 

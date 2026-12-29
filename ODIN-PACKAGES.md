@@ -74,6 +74,12 @@ caller hears about, so that they rise and stay within the total. It is separate
 for the same reason. `odin/s3/transfer_progress.odin` calls the hook, and the
 upload and the parallel download count the bytes.
 
+The pure `odin/s3/delivery` package counts what the caller of a streamed download
+was given and says when it is told about the object. It is separate for the same
+reason. `odin/s3/stream.odin` checks the answers and calls the hooks. The runner
+`odin/s3/replay_stream` drives `get_object_stream` with the traces of one model. It
+imports s3 and http and has no production callers.
+
 A create-only upload has no package of its own. `odin/s3/upload_condition.odin`
 reads the refusal, and the upload controller asks `effect` what the attempts may
 have done. The runner `odin/s3/replay_create` drives `upload_reader` against a
@@ -119,6 +125,7 @@ mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/htt
 mise exec -- python "$deps" odin/sigv4/fold --forbid odin/s3 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/s3/batch --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/delivery --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

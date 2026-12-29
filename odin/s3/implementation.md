@@ -70,6 +70,18 @@ of this call. `resume_end` asks `partial.leave` which files stay. `download_para
 `call`. It checks every request against its own arithmetic, damages bytes or entries between the
 calls, and compares results, failures, the destination and the files after each call.
 
+## Streamed download
+
+`get_request.odin` prepares the target, the headers and the checks of the gate for `get_object_bytes`
+and `get_object_stream`. `Stream_Sink` (`stream.odin`) lives in the frame of the call; `Gate.stream`
+points to it. After the shared checks of the head `gate_decide` calls `stream_accept`, which reads the
+metadata and sets up a `delivery.State`. `stream_chunk` clears `Request_Spec.replayable` before it
+calls `open`; `run` reads the same struct when the transport has returned, so nothing that ends the
+answer leads to a repeat. A set `Gate.reason` ends all further pieces of that attempt, and
+`stream_attempt` empties the sink before the next one. An empty object is told in `stream_end`.
+`max_response` of the request is the limit of the stream, so the cap for answers in memory does not
+count. The hooks see the `context.allocator` of the caller; the HTTP client puts its own there.
+
 ## Create-only upload and progress
 
 `upload_condition.odin` holds the rules: `refusal_of` reads a complete answer, `refused` makes it

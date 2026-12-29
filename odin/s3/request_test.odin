@@ -163,6 +163,9 @@ call_operation :: proc(c: ^Client, n: int, source, dest: string, f: ^Failure) ->
 	case 10:
 		_, e = list_buckets(c, f)
 		return "list_buckets", e
+	case 11:
+		_, e = get_object_stream(c, "example-bucket", "k", {chunk = proc(_: rawptr, _: []u8) -> Stream_Action { return .Continue }}, {}, f)
+		return "get_object_stream", e
 	}
 	return "", .None
 }
@@ -177,7 +180,7 @@ test_failing_clock_ends_every_operation :: proc(t: ^testing.T) {
 	cfg.scratch_dir = dir
 	cfg.capabilities = ALL_CAPABILITIES + {.Admin}
 	for reading in 1 ..= 2 {
-		for n in 0 ..< 11 {
+		for n in 0 ..< 12 {
 			s := Script{steps = []Step{ok_step(503)}, clock_fail_at = reading}
 			c := new_client(t, &s, cfg)
 			f: Failure

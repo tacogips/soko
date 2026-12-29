@@ -246,6 +246,7 @@ Failure :: struct {
 	source_changed: bool, // put_object_file: the file changed while it was copied, nothing was sent
 	restarts: int, // downloads: rounds before the last one, which the other fields describe
 	resumable: bool, // download_file_parallel with `resume`: this call left parts that the same call can use
+	delivered: u64, // get_object_stream: bytes that the caller got before the error
 }
 
 failure_destroy :: proc(f: ^Failure) {
