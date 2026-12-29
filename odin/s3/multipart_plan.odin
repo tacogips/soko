@@ -1,7 +1,7 @@
 package s3
 
 import "core:mem"
-import "layout"
+import layout "layout"
 import "parts"
 
 // Bounded multipart upload: frozen public declarations and the pure upload

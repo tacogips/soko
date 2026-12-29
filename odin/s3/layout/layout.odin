@@ -1,6 +1,6 @@
 // Package layout cuts an upload into parts: how long a part is, how many there are, and whether
 // the parts in memory at one time fit. It sees numbers only.
-package layout
+package upload_layout
 
 // Layout is the length of every part but the last one, and the number of parts. Without `ok`
 // no layout exists and both are zero.

@@ -3,7 +3,7 @@
 package s3
 
 import "core:testing"
-import "layout"
+import layout "layout"
 
 // The plan of an upload and the place of its parts come from the packages ./layout and ./parts.
 // Here they are compared with the arithmetic that they replaced.

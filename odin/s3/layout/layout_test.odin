@@ -1,5 +1,5 @@
 #+test
-package layout
+package upload_layout
 
 import "core:testing"
 
