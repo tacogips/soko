@@ -37,7 +37,7 @@ All in `multipart_test.odin` unless noted. Mock additions: `single_mode`, `abort
 | scopes | `test_concurrent_clients_keep_their_own_scopes` | Two clients with different region/key/secret upload concurrently on two threads; each captured request verifies against its own secret by the independent verifier. |
 | M5, L2 | `upload.qnt` | New runs `commit_local_run`, `commit_local_single_run`, `idle_cancel_create_run`, `idle_cancel_single_run`, `idle_cancel_complete_run`, `cancel_retryable_complete_run`, `cancel_commit_wins_run`, `serial_probe_run`; the thirteen original runs are textually unchanged. `step` is now an `any` of per-operation draws and a repeated no-change `cancel` is not a transition. Model configurations carry `workers`; `PROBE1` has the one slot production uses. |
 | L2 | `replay/` | `commit_local` op, `workers` input, independent checks of retry budgets, `eof_seen`/`verified`, `session == Unknown <-> effect == Session_Unknown`, cleanup/commit exclusion, duplicate set elements and map keys rejected; tests `test_commit_local_trace_replays`, `test_idle_cancel_trace_replays`, `test_duplicate_set_and_map_entries_are_malformed`, `test_worker_count_is_validated`, `test_independent_safety_checks_budgets_and_effects`. |
-| later | `replay/traces_test.odin` | The checked-in traces reach every operation, cause, effect and abort value. 6 wrong executors, 8 changed values and 11 damaged traces are caught. |
+| later | `replay/traces_test.odin` | The checked-in traces reach every operation, cause, effect and abort value. 8 wrong executors, 8 changed values and 11 damaged traces are caught. |
 | L2 | `Upload.lean` | `size_fits_int`, `counts_fit_int`, `probe_split`, `probe_single_iff`, `probe_consumed`. |
 
 ## Commands
@@ -48,9 +48,9 @@ mise run test:storage
 mise exec -- bin/raven verify odin/s3/multipart
 ```
 
-`raven verify` proves `Upload.lean`, runs the 24 right and 35 wrong runs of the
+`raven verify` proves `Upload.lean`, runs the 30 right and 39 wrong runs of the
 model, samples 1,000 histories, searches all states with TLC and replays 300
-generated and 24 checked-in traces on the real controller.
+generated and 30 checked-in traces on the real controller.
 
 The Odin test directory is `.raven/s3/multipart-files` (created by the tests). The coordinator additionally runs `mise run test` and the independent loopback check.
 
@@ -67,7 +67,7 @@ The Odin test directory is `.raven/s3/multipart-files` (created by the tests). T
 
 * `test_plan_boundaries`: 0, T, T+1, 10,000×P and +1, 10,000×5 GiB and +1, max u64, per-request cap, W×D budget ±1, invalid concurrency (0, 65), part size below/above range, zero budget, reader threshold above part size, 1 GiB threshold with 8 MiB parts, unknown length.
 * `test_plan_extents_partition`: extents exactly partition [0, S) for several sizes and part sizes; the extent after the last is rejected; max u64 offset check.
-* `test_ctl_random_walks_stay_safe`: 12,000 seeded random event walks over three controller configurations; `ctl_safe` after every accepted event, and a state fingerprint proves a rejected event changes nothing.
+* `test_ctl_random_walks_stay_safe`: 12,000 seeded random event walks over five controller configurations, two of them with `create_only`; `ctl_safe` after every accepted event, and a state fingerprint proves a rejected event changes nothing.
 * `test_ctl_scripted_paths`: authorization first, single slot, per-part retry budget, no part M+1, overflow to abort, terminal absorption.
 * `test_preflight_rejections_send_nothing`: nil reader, empty key, invalid bucket, concurrency 0/65, reader threshold above part, header-injecting content type, write denied (a nonexistent path is not opened), anonymous client. Zero requests and zero reads.
 * `test_reader_matrix`: private limits D=64, M=3; T ∈ {0, 32, 64}; lengths 0, 1, 31, 32, 33, 64, 65, 128, 192, 193. Checks Single vs multipart selection, Create at exactly T+1 consumed bytes, byte-for-byte reconstruction from the part bodies, independent SHA-256, exact-cap success, no fourth PUT, one abort and `.Limit` on excess, no read after EOF.
@@ -86,6 +86,10 @@ The Odin test directory is `.raven/s3/multipart-files` (created by the tests). T
 * `test_file_source_changes_never_commit`: truncation after part 1 and one appended byte after the last part: `source_changed`, no Complete, one abort.
 * `test_bukko_epub_like_upload`: P+4097 bytes (two slots) and 2P+77 bytes (four slots), T=1024, P=5 MiB, content type `application/epub+zip`, bytes `i mod 253`, reversed replies; two or three parts, tag ending in the part count. Bytes are synthetic; `documents/cc/source.epub` is not read.
 * `test_independent_signing_of_every_stage`: every captured Create, Part, Complete, Abort and Single request (including an empty body) is checked by rebuilding the canonical request and HMAC chain with `core:crypto` only: method, host with port, path, sorted query, signed headers, exact body SHA-256, token, scope; the clock crosses midnight; a second client with a different region, key and secret is verified against its own secret.
+
+## Create-only uploads and progress
+
+The tests are `../create_only_test.odin` and `../transfer_progress_test.odin`, the runner is `../replay_create`; see [the list](../tests.md). Not covered: a server that ignores the condition. It answers 200 and replaces the object, and nothing in the answer shows it.
 
 ## Not covered by the written tests
 

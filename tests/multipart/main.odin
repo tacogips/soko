@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:sync"
 import s3 "../../odin/s3"
 
 Reader :: struct {
@@ -17,6 +18,50 @@ read_some :: proc(user: rawptr, dst: []u8) -> (n: int, eof: bool, err: s3.Error)
 	copy(dst[:n], r.data[r.at:r.at+n])
 	r.at += n
 	return n, r.at == len(r.data), .None
+}
+
+Heard :: struct {
+	calls: int,
+	last: u64,
+	total: Maybe(u64),
+	thread: int,
+	wrong: bool, // a fall, a value above the total, or a call from another thread
+}
+
+hear :: proc(user: rawptr, done: u64, total: Maybe(u64)) {
+	h := (^Heard)(user) // lifetime: main owns it until the upload returns
+	h.wrong ||= done <= h.last || done > (total.? or_else done) || sync.current_thread_id() != h.thread
+	h.calls += 1
+	h.last, h.total = done, total
+}
+
+SIZE :: u64((10 << 20) + 5)
+
+// check_only checks what a create-only upload reports; the server checks what it sent.
+check_only :: proc(mode: string, r: s3.Put_Result, f: s3.Upload_Failure, h: Heard) {
+	want := s3.Upload_Failure{stage = .Complete, attempts = 1, abort = .Succeeded, abort_status = 204}
+	switch mode {
+	case "only":
+		assert(f == {} && r.has_etag && r.etag == "final" && r.size == SIZE)
+	case "exists":
+		want.err, want.refusal, want.status = .Precondition_Failed, .Exists, 412
+	case "own": // the first request made the object that refuses the second
+		want.err, want.refusal, want.status = .Precondition_Failed, .Exists, 412
+		want.attempts, want.retries, want.effect = 2, 1, .Commit_Unknown
+		want.abort, want.abort_err, want.abort_status, want.cleanup_failed = .Failed, .Not_Found_Object, 404, true
+	case "quiet":
+		want.err, want.effect = .Unavailable, .Commit_Unknown
+		want.abort, want.abort_err, want.abort_status, want.cleanup_failed = .Failed, .Not_Found_Object, 404, true
+	case "old-server":
+		want.err, want.refusal, want.status = .Unsupported, .Unsupported, 501
+	case:
+		assert(false, "unknown mode")
+	}
+	if mode != "only" && (f != want || r != {}) {
+		fmt.eprintln(mode, "got", f, "want", want)
+		os.exit(1)
+	}
+	assert(!h.wrong && h.calls >= 1 && h.calls <= 3 && h.last == SIZE && h.total == SIZE)
 }
 
 main :: proc() {
@@ -40,6 +85,10 @@ main :: proc() {
 	opts.multipart_threshold = opts.part_size
 	opts.concurrency = 2
 	opts.max_buffer_bytes = 2 * opts.part_size
+	mode := os.args[2]
+	heard := Heard{thread = sync.current_thread_id()}
+	opts.progress, opts.progress_user = hear, &heard
+	switch mode { case "only", "exists", "own", "quiet", "old-server": opts.create_only = true }
 	bucket, key := "example-bucket", "試験 +.bin"
 	result: s3.Put_Result
 	f: s3.Upload_Failure
@@ -55,7 +104,11 @@ main :: proc() {
 		result, f = s3.upload_file(&c, bucket, key, os.args[3], opts)
 	}
 	defer s3.put_result_destroy(&result, c.allocator)
-	mode := os.args[2]
+	if opts.create_only {
+		check_only(mode, result, f, heard)
+		return
+	}
+	assert(!heard.wrong && f.refusal == .None)
 	if mode == "reject" || mode == "lost-abort" || mode == "bad-tag" {
 		assert(f.err != .None && !result.has_etag && result.size == 0)
 		if mode == "bad-tag" {
@@ -74,7 +127,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		assert(result.has_etag && !result.weak && result.etag == "final")
-		assert(result.size == (10 << 20) + 5)
+		assert(result.size == SIZE && heard.last == SIZE && heard.calls <= 3)
 		assert(string(result.sha256[:]) == os.args[4])
 	}
 }

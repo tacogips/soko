@@ -71,6 +71,34 @@ The client's allocator and its hooks must be safe to use from several threads.
 between chunks, attempts and parts, not while a connection is being opened or
 is silent. See the [design and its limits](docs/migration/soko-parallel-download.md).
 
+## Uploads in parts
+
+`s3.upload_file` and `s3.upload_reader` send a small source with one PUT and a
+larger one in parts. Set `create_only` in `Upload_Options` to make an object
+only if none is there. The request that makes the object, the PUT or the
+completion, then carries `If-None-Match: *`, also when it is repeated.
+`Upload_Failure` reports two facts:
+
+- `refusal` says why the server refused: `Exists` (`Precondition_Failed`),
+  `Conflict` (another write was in progress) or `Unsupported`.
+- `effect` says what this call may have done. `Exists` with `None` means that
+  the object is somebody else's. `Exists` with `Commit_Unknown` means that an
+  earlier attempt of the same call may have made it: compare the bytes.
+
+The condition is only as good as the server. One that ignores it answers 200
+and replaces the object, and the client cannot see that. The former Rust server
+of Soko ignores it on the completion. The refusal comes at the end, after all
+parts were sent. See the [design and its limits](docs/migration/soko-create-only-upload.md).
+
+## Progress
+
+Set `progress` and `progress_user` in `Upload_Options` or `Parallel_Options`.
+The hook gets the bytes that are safe on the other side, and the total, which
+is nil until the end of a reader was seen. The count rises from call to call,
+also across `restarts`, so there is at most one call for each part. The hook
+runs on the thread that made the call, with no lock held. `done == total` is
+not success: the completion, the digest check and the rename follow.
+
 ## Failed writes
 
 A PUT or DELETE can fail after the server has done the work, for example

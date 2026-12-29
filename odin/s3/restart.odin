@@ -101,16 +101,17 @@ download_parallel_limits :: proc(
 	if condition, has := o.if_none_match.?; has && !condition_ok(condition) {
 		return {}, set_fail(c, fail, .Get_Object, .Invalid_Header, 0, "", "", 0)
 	}
+	meter := Meter{call = o.progress, user = o.progress_user}
 	kept := false // the files of `resume` hold parts of this call
 	if o.restarts == 0 {
-		r, e := download_parallel_round(c, bucket, key, dest, &o, fail, &kept)
+		r, e := download_parallel_round(c, bucket, key, dest, &o, fail, &kept, &meter)
 		if e != .None && fail != nil { fail.resumable = kept }
 		return r, e
 	}
 
 	rounds := rounds_begin(o.restarts)
 	for {
-		r, e := download_parallel_round(c, bucket, key, dest, &o, &rounds.last, &kept)
+		r, e := download_parallel_round(c, bucket, key, dest, &o, &rounds.last, &kept, &meter)
 		if e == .None {
 			r.restarts = rounds_done(&rounds)
 			// The last round did not take the files of an earlier one, because the object is empty now.

@@ -84,6 +84,12 @@ Only the coordinator calls the reader and cancellation callbacks. All `Ctl` muta
 * **L1** Visibility and dead code as listed under "Public API"; `plan_core` rejects `min_part == 0`, `max_part < min_part`, `max_parts == 0` and `max_workers < 1`.
 * **L2** Lean gains `size_fits_int`, `counts_fit_int`, `probe_split`, `probe_single_iff`, `probe_consumed`. The model has a per-configuration `workers` input (`PROBE1` = the one slot production uses; `PROBE` keeps two slots for the fixed runs). The replay driver reads `workers`, adds independent checks (retry budgets, `eof_seen`/`verified`, `session Unknown <-> effect Session_Unknown`, cleanup/commit exclusion, post-commit failure shape) and rejects duplicate set elements and map keys.
 
+## Create-only uploads and progress
+
+`Ctl` has two more fields. `write` is the effect that the replies to the single PUT or Complete leave open; it moves only with `create_only`, and every failure out of those phases takes its effect through `ctl_write_effect`. `acked_bytes` grows in `Part_Ack` by the extent of the part. `ctl_safe` ends with `ctl_write_safe`: `write` stays `None` without `create_only`, a failed controller with an unknown write does not say `None`, and `acked_bytes` is at most `bytes` and equal to it when every issued part is acknowledged.
+
+`Commit_Evidence.refusal` carries the refusal of an error inside a 200. The model has the same fields, two configurations with `create_only` (`ONLY1`, `ONLY3`), six right runs `only_*` and one wrong run for each new line of `safe`. The model adds the recorded length of a part where Odin computes it, so the replay compares the two.
+
 ## Known deviations and gaps
 
 See `review.md` (round 2 disposition) and `tests.md` ("Not covered"). In short: the `fstat` failure branch is not forced by a test; the allocation sweep does not cover the threaded file path; the Quint `PROBE` configuration keeps two slots for the fixed runs while production uses one (`PROBE1` models the real budget).

@@ -32,6 +32,11 @@ Upload_Options :: struct {
 	content_type:                   Maybe(string),
 	cancel:                         Upload_Cancel,
 	cancel_user:                    rawptr,
+	// Make the object only if there is none (upload_condition.odin). The upload is refused at its
+	// end. A server that ignores the condition replaces the object, and its answer does not tell.
+	create_only:                    bool,
+	progress:                       Transfer_Progress,
+	progress_user:                  rawptr, // lifetime: borrowed from the caller for the upload
 }
 
 Upload_Mode :: enum {
@@ -82,6 +87,7 @@ Upload_Failure :: struct {
 	abort:                                     Upload_Abort,
 	abort_err:                                 Error,
 	abort_status:                              int,
+	refusal:                                   Upload_Refusal, // only with create_only
 }
 
 default_upload_options :: proc() -> Upload_Options {
@@ -275,6 +281,7 @@ Ctl_Config :: struct {
 	workers:     int,
 	retries:     int,
 	needs_check: bool, // file multipart: a handle probe must verify the source
+	create_only: bool,
 }
 
 Ctl :: struct {
@@ -301,6 +308,8 @@ Ctl :: struct {
 	aborts:      int,
 	parts:       []Ctl_Part,
 	part_tries:  []u32,
+	write:       Write_Effect, // what the committing requests may have done; only with create_only
+	acked_bytes: u64,
 }
 
 ctl_init :: proc(c: ^Ctl, cfg: Ctl_Config, allocator: mem.Allocator) -> Error {
@@ -490,6 +499,7 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		i := int(ev.part)
 		if i < 1 || i > len(c.parts) || c.parts[i - 1] != .Issued { return false }
 		c.parts[i - 1] = .Acked
+		ctl_ack_bytes(c, ev.part)
 		c.acked += 1
 		c.in_flight -= 1
 		if c.phase == .Draining { ctl_settle(c) }
@@ -533,7 +543,7 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 			// commit wins. flag marks a cancellation observed while idle
 			// (retry backoff, after a definitive rejection): nothing is
 			// pending, so stop before the next attempt.
-			if ev.flag { ctl_fail(c, .Cancelled, .None) }
+			if ev.flag { ctl_fail(c, .Cancelled, ctl_write_effect(c, .None)) }
 		case .Init, .Draining, .Aborting, .Succeeded, .Failed:
 		}
 		return true
@@ -550,27 +560,27 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 
 	case .Complete_Result:
 		if c.phase != .Completing { return false }
+		ctl_note_write(c, ev.res)
 		switch ev.res {
 		case .Ok:
 			c.phase = .Succeeded
 			c.effect = .Committed
 			c.session = .Disarmed
 		case .Retryable:
-			// A definitive rejection proves nothing was committed, so a
-			// cancellation seen meanwhile stops the retry.
+			// Nothing is pending, so a cancellation seen meanwhile stops the retry.
 			if c.cancelled {
-				ctl_fail(c, .Cancelled, .None)
+				ctl_fail(c, .Cancelled, ctl_write_effect(c, .None))
 			} else if c.req_retries < c.cfg.retries {
 				c.req_retries += 1
 				c.attempts += 1
 				c.completes += 1
 			} else {
-				ctl_fail(c, .Exhausted, .None)
+				ctl_fail(c, .Exhausted, ctl_write_effect(c, .None))
 			}
 		case .Rejected:
-			ctl_fail(c, .Rejected, .None)
+			ctl_fail(c, .Rejected, ctl_write_effect(c, .None))
 		case .Local:
-			ctl_fail(c, .Local, .None)
+			ctl_fail(c, .Local, ctl_write_effect(c, .None))
 		case .Lost:
 			ctl_fail(c, .Ambiguous, .Commit_Unknown)
 		}
@@ -578,23 +588,24 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 
 	case .Single_Result:
 		if c.phase != .Single_Put { return false }
+		ctl_note_write(c, ev.res)
 		switch ev.res {
 		case .Ok:
 			c.phase = .Succeeded
 			c.effect = .Committed
 		case .Retryable:
 			if c.cancelled {
-				ctl_fail(c, .Cancelled, .None)
+				ctl_fail(c, .Cancelled, ctl_write_effect(c, .None))
 			} else if c.req_retries < c.cfg.retries {
 				c.req_retries += 1
 				c.attempts += 1
 			} else {
-				ctl_fail(c, .Exhausted, .None)
+				ctl_fail(c, .Exhausted, ctl_write_effect(c, .None))
 			}
 		case .Rejected:
-			ctl_fail(c, .Rejected, .None)
+			ctl_fail(c, .Rejected, ctl_write_effect(c, .None))
 		case .Local:
-			ctl_fail(c, .Local, .None)
+			ctl_fail(c, .Local, ctl_write_effect(c, .None))
 		case .Lost:
 			ctl_fail(c, .Ambiguous, .Commit_Unknown)
 		}
@@ -620,6 +631,7 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		// retained. Disarm cleanup, report Committed with a local failure and
 		// never claim rollback.
 		if c.phase != .Completing && c.phase != .Single_Put { return false }
+		ctl_note_write(c, .Ok)
 		if c.phase == .Completing { c.session = .Disarmed }
 		c.failed = true
 		c.cause = .Local
@@ -712,5 +724,5 @@ ctl_safe :: proc(c: ^Ctl) -> bool {
 	}
 	// A multipart commit needs the whole input.
 	if c.phase == .Succeeded && c.completes > 0 && c.acked != c.issued { return false }
-	return true
+	return ctl_write_safe(c)
 }

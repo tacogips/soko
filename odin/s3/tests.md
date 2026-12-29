@@ -60,6 +60,17 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `tests/resume` with `tests/signing/resume.py`: the client is killed after eight whole parts and started again over loopback HTTP, for the same object and for a new one.
 - `resume_test.odin` (in `test:storage`): vectors of the identity and of entries; `resume` off; only missing parts are fetched; close, sync and rename faults, also with durability; restarts; a cancel during a fetch and during a read; a wrong digest; a table that cannot be removed; a second call while the first one runs and just before its rename; a holder that ends before the lock is taken; links, directories, pipes and files that others can read or write; files replaced during the call; damaged, short, long and missing files; another object, range or part size; an entry that cannot be written; an empty object; `download_discard`; and allocation sweeps.
 
+## Create-only uploads and progress
+
+`mise run test:create` runs the first two, `mise run test:storage` the others:
+
+- `progress/progress_test.odin`: `offer` at its borders, and every short list of counts.
+- `replay_create/replay_test.odin`: 14 checked-in traces of `specs/create.qnt`, each one a real call; every prefix of them; wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `create_only_test.odin`: the header on every request of both shapes; each refusal and each lost, cut or temporary answer with its error, refusal and effect; the same answers with `create_only` off; a cancel and a failing clock before a repeat; `refusal_of` for statuses 0 to 999; an allocation sweep.
+- `transfer_progress_test.odin`: files with 1, 2 and 4 workers and reversed answers, a reader, a repeated part, a failure and a cancel, downloads whole, by range, resumed and restarted; the thread of the hook and that no lock is held.
+- `tests/multipart` with `tests/signing/multipart.py`: five create-only uploads over loopback HTTP: made, refused, refused by the call's own object, no answer, and a server that answers 501.
+- `tests/parallel` (in `test:parallel`): progress of a download with four workers.
+
 ## Suites
 
 - `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages).

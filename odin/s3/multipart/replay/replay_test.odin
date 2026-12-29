@@ -42,13 +42,15 @@ state_json :: proc(e: Exp) -> string {
 		`"authorized":%v,"failed":%v,"cause":"%s","effect":"%s","abort":"%s","cancelled":%v,"eof_seen":%v,` +
 		`"verified":%v,"carry":%v,"issued_set":%s,"acked_set":%s,"dead_set":%s,"issued_n":%d,"acked_n":%d,` +
 		`"in_flight":%d,"bytes":%d,"attempts":%d,"req_retries":%d,"completes":%d,"aborts":%d,` +
-		`"part_tries":{{"#map":[[1,{{"#bigint":"%d"}}],[2,%d],[3,%d]]}}}}}}`,
+		`"part_tries":{{"#map":[[1,{{"#bigint":"%d"}}],[2,%d],[3,%d]]}},"create_only":%v,"write":"%s","acked_bytes":%d,` +
+		`"lens":{{"#map":[[1,%d],[2,%d],[3,%d]]}}}}}}`,
 		e.op, e.in_part, e.in_n, e.in_flag, e.in_flag2, e.in_res, e.in_cause,
 		e.cfg_mode, e.mode, e.known, e.size, e.needs_check, e.workers, e.phase, e.session,
 		e.authorized, e.failed, e.cause, e.effect, e.abort, e.cancelled, e.eof_seen,
 		e.verified, e.carry, mask_json(e.issued_set), mask_json(e.acked_set), mask_json(e.dead_set),
 		e.issued_n, e.acked_n, e.in_flight, e.bytes, e.attempts, e.req_retries, e.completes, e.aborts,
-		e.tries[1], e.tries[2], e.tries[3],
+		e.tries[1], e.tries[2], e.tries[3], e.create_only, e.write, e.acked_bytes,
+		e.lens[1], e.lens[2], e.lens[3],
 	)
 }
 
@@ -71,7 +73,7 @@ init_state :: proc() -> Exp {
 	return Exp{
 		op = "init", in_res = "ok", in_cause = "none",
 		cfg_mode = "probe", mode = "probe", phase = "init", session = "none", cause = "none",
-		effect = "none", abort = "unneeded", workers = 2,
+		effect = "none", abort = "unneeded", workers = 2, write = "none",
 	}
 }
 

@@ -63,6 +63,17 @@ owns the files and their lock. The runner `odin/s3/replay_resume` drives
 `download_file_parallel` several times for one destination with the traces of
 one model. It imports s3, http and sigv4 and has no production callers.
 
+The pure `odin/s3/progress` package decides which byte counts of a transfer the
+caller hears about, so that they rise and stay within the total. It is separate
+for the same reason. `odin/s3/transfer_progress.odin` calls the hook, and the
+upload and the parallel download count the bytes.
+
+A create-only upload has no package of its own. `odin/s3/upload_condition.odin`
+reads the refusal, and the upload controller asks `effect` what the attempts may
+have done. The runner `odin/s3/replay_create` drives `upload_reader` against a
+small store in memory with the traces of one model. It imports s3 and http and
+has no production callers.
+
 The pure packages `odin/decimal` and `odin/calendar` are leaves that several
 packages share, as `odin/publish` is. `decimal` holds the digit step of the
 number readers, the reader of `first-last/total` and the resolution of a byte

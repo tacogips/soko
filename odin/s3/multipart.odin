@@ -52,8 +52,10 @@ Mp :: struct {
 	lim:          Plan_Limits,
 	base:         Target,
 	have_base:    bool,
-	ct:           [1]sigv4.Header,
+	ct:           [2]sigv4.Header, // content type, then the condition of a create-only upload
 	ct_n:         int,
+	refusal:      Upload_Refusal, // coordinator only
+	meter:        Meter, // coordinator only
 	plan:         Upload_Plan,
 	ctl:          Ctl,
 	have_ctl:     bool,
@@ -193,6 +195,24 @@ commit_local :: proc(m: ^Mp, e: Error, stage: Upload_Stage, status: int) {
 	sync.mutex_unlock(&m.mu)
 }
 
+// report_acked tells the caller about newly acknowledged parts (coordinator thread only).
+@(private = "file")
+report_acked :: proc(m: ^Mp) {
+	if m.meter.call == nil || !m.have_ctl { return }
+	sync.mutex_lock(&m.mu)
+	quiet := m.ctl.failed || m.cancel_seen
+	done, limit, ended := m.ctl.acked_bytes, m.ctl.bytes, m.ctl.eof_seen
+	sync.mutex_unlock(&m.mu)
+	if quiet { return }
+	total: Maybe(u64)
+	if m.is_file {
+		limit, total = m.size, m.size
+	} else if ended {
+		total = limit
+	}
+	meter_report(&m.meter, done, limit, total) // not under the mutex: the hook is the caller's
+}
+
 @(private = "file")
 wait_done :: proc(m: ^Mp) {
 	// The caller holds m.mu.
@@ -208,6 +228,7 @@ wait_done :: proc(m: ^Mp) {
 @(private = "file")
 acquire_slot :: proc(m: ^Mp) -> ^Slot {
 	for {
+		report_acked(m)
 		sync.mutex_lock(&m.mu)
 		if m.ctl.failed {
 			sync.mutex_unlock(&m.mu)
@@ -234,6 +255,7 @@ acquire_slot :: proc(m: ^Mp) -> ^Slot {
 @(private = "file")
 wait_idle :: proc(m: ^Mp) {
 	for {
+		report_acked(m)
 		sync.mutex_lock(&m.mu)
 		if m.ctl.in_flight == 0 || !m.threaded {
 			sync.mutex_unlock(&m.mu)
@@ -476,7 +498,10 @@ dispatch :: proc(m: ^Mp, s: ^Slot, part: u32, n: int, eof, carry_next: bool) -> 
 		ctl_apply(&m.ctl, Ctl_Event{op = .Local_Fail, cause = .Local})
 	}
 	sync.mutex_unlock(&m.mu)
-	if ok && !m.threaded { run_inline(m) }
+	if ok && !m.threaded {
+		run_inline(m)
+		report_acked(m)
+	}
 	return ok
 }
 
@@ -523,6 +548,14 @@ note_request_failure :: proc(m: ^Mp, e: Error, stage: Upload_Stage, status: int)
 	rec_fail(m, e, stage, 0, status, m.ctl.attempts, m.ctl.req_retries)
 }
 
+// commit_headers gives the extra headers of the request that makes the object. The condition is
+// always there with create_only, also on a repeat.
+@(private = "file")
+commit_headers :: proc(m: ^Mp, content_type: bool) -> []sigv4.Header {
+	from := 0 if content_type else m.ct_n
+	return m.ct[from:m.ct_n + (1 if m.opts.create_only else 0)]
+}
+
 // do_single sends the buffered body as one PUT.
 @(private = "file")
 do_single :: proc(m: ^Mp, body: []u8) {
@@ -532,7 +565,7 @@ do_single :: proc(m: ^Mp, body: []u8) {
 	for {
 		g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
 		spec := Request_Spec{
-			op = .Put_Object, method = .PUT, target = m.base, extra = m.ct[:m.ct_n], source = body,
+			op = .Put_Object, method = .PUT, target = m.base, extra = commit_headers(m, true), source = body,
 			digest = string(hex[:]), gate = &g,
 		}
 		info: Attempt_Info
@@ -553,7 +586,9 @@ do_single :: proc(m: ^Mp, body: []u8) {
 			}
 		} else {
 			res = classify(e, info, .Single)
+			if m.opts.create_only { m.refusal = refusal_of_failure(&info) }
 		}
+		res, err = refused(m.refusal, res, err)
 		if res == .Ok && err != .None {
 			// The PUT is proven but its tag could not be retained.
 			commit_local(m, err, .Put, status)
@@ -566,6 +601,7 @@ do_single :: proc(m: ^Mp, body: []u8) {
 		again := res == .Retryable && m.ctl.phase == .Single_Put
 		sync.mutex_unlock(&m.mu)
 		if res != .Ok && !again { note_request_failure(m, err, .Put, status) }
+		if res == .Ok { meter_report(&m.meter, m.single.size, m.single.size, m.single.size) }
 		if again {
 			sleep_retry(m)
 			// Cancellation during the backoff stops before the next attempt.
@@ -658,7 +694,7 @@ do_complete :: proc(m: ^Mp) {
 	for {
 		g := Gate{op = .Put_Object, max_memory = min(cl.max_resp, u64(s3xml.MAX_BYTES))}
 		spec := Request_Spec{
-			op = .Put_Object, method = .POST, target = t, source = xml,
+			op = .Put_Object, method = .POST, target = t, extra = commit_headers(m, false), source = xml,
 			digest = string(hex[:]), gate = &g,
 		}
 		info: Attempt_Info
@@ -672,9 +708,12 @@ do_complete :: proc(m: ^Mp) {
 			ev, res, err = eval_complete(cl, &resp, m.bucket, m.key)
 			http.response_destroy(&resp)
 			if res == .Ok && err == .None { m.commit = ev }
+			if m.opts.create_only { m.refusal = ev.refusal }
 		} else {
 			res = classify(e, info, .Complete)
+			if m.opts.create_only { m.refusal = refusal_of_failure(&info) }
 		}
+		res, err = refused(m.refusal, res, err)
 		if res == .Ok && err != .None {
 			// The commit is proven but its tag could not be retained: no
 			// abort, no rollback claim.
@@ -989,6 +1028,7 @@ upload_impl :: proc(
 	m.is_file = is_file
 	m.fd = -1
 	m.stage = .Validate
+	m.meter = {call = opts.progress, user = opts.progress_user}
 	if ct, has := opts.content_type.?; has {
 		v := trim_ows(ct)
 		if len(v) == 0 { v = DEFAULT_OCTET_STREAM }
@@ -996,6 +1036,7 @@ upload_impl :: proc(
 		m.ct[0] = sigv4.Header{"content-type", v}
 		m.ct_n = 1
 	}
+	m.ct[m.ct_n] = ONLY_IF_ABSENT // sent only by commit_headers
 	t, te := build_target(cl.parts, cl.addressing, bucket, key, nil, cl.allocator)
 	if te != .None { return {}, pre_fail(te) }
 	m.base = t
@@ -1035,6 +1076,7 @@ upload_impl :: proc(
 		mode = plan.mode, known = is_file, size = m.size, part_size = plan.part_size,
 		part_count = plan.part_count, max_parts = lim.max_parts, workers = plan.workers,
 		retries = retries, needs_check = is_file && plan.mode == .Multipart,
+		create_only = opts.create_only,
 	}
 	if ie := ctl_init(&m.ctl, cfg, cl.allocator); ie != .None { return {}, Upload_Failure{err = ie, stage = .Validate} }
 	m.have_ctl = true
@@ -1135,6 +1177,7 @@ finish :: proc(m: ^Mp, out: ^Put_Result) -> Upload_Failure {
 		attempts = m.rec.attempts, retries = m.rec.retries,
 		cancelled = ct.cause == .Cancelled, source_changed = ct.cause == .Source_Changed,
 		effect = ct.effect, abort = ct.abort, abort_err = m.abort_err, abort_status = m.abort_status,
+		refusal = m.refusal,
 	}
 	if !m.rec.set { f.err = .Invalid_Input }
 	if f.err == .None { f.err = .Invalid_Input }

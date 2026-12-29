@@ -520,6 +520,7 @@ fingerprint :: proc(c: ^Ctl) -> u64 {
 	for b in ([?]bool{c.authorized, c.failed, c.cancelled, c.eof_seen, c.verified, c.carry}) { mix(&h, b ? 1 : 0) }
 	for p in c.parts { mix(&h, u64(p)) }
 	for p in c.part_tries { mix(&h, u64(p)) }
+	mix(&h, u64(c.write)); mix(&h, c.acked_bytes)
 	return h
 }
 
@@ -529,6 +530,8 @@ test_ctl_random_walks_stay_safe :: proc(t: ^testing.T) {
 		{mode = .Probe, known = false, part_size = 2, max_parts = 3, workers = 2, retries = 1},
 		{mode = .Single, known = true, size = 1, part_size = 2, max_parts = 3, workers = 1, retries = 1},
 		{mode = .Multipart, known = true, size = 5, part_size = 2, part_count = 3, max_parts = 3, workers = 2, retries = 1, needs_check = true},
+		{mode = .Single, known = true, size = 1, part_size = 2, max_parts = 3, workers = 1, retries = 1, create_only = true},
+		{mode = .Multipart, known = true, size = 3, part_size = 2, part_count = 2, max_parts = 3, workers = 2, retries = 1, needs_check = true, create_only = true},
 	}
 	seed := u64(88172645463325252)
 	next :: proc(s: ^u64) -> u64 {

@@ -6,6 +6,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:sync"
 import s3 "../../odin/s3"
 import "../../odin/sigv4"
 
@@ -19,6 +20,20 @@ check :: proc(ok: bool, what: string) {
 		fmt.eprintln("parallel check failed:", what)
 		os.exit(1)
 	}
+}
+
+Heard :: struct {
+	calls:  int,
+	last:   u64,
+	thread: int,
+	wrong:  bool, // a fall, a value above the total, or a call from another thread
+}
+
+hear :: proc(user: rawptr, done: u64, total: Maybe(u64)) {
+	h := (^Heard)(user) // lifetime: main owns it until the download returns
+	h.wrong ||= done <= h.last || done > (total.? or_else 0) || sync.current_thread_id() != h.thread
+	h.calls += 1
+	h.last = done
 }
 
 // started is the caller's cancel button: pressed once a part is in the stage beside the file.
@@ -79,8 +94,12 @@ main :: proc() {
 		hex := sigv4.digest_hex(sigv4.sha256(source))
 		o := options
 		o.expected_sha256 = string(hex[:])
+		heard := Heard{thread = sync.current_thread_id()}
+		o.progress, o.progress_user = hear, &heard
 		r, e := s3.download_file_parallel(&c, BUCKET, "whole", fmt.tprintf("%s/whole", out), o, &f)
 		check(e == .None && r.verified && r.parts == 16 && r.downloaded == u64(len(source)), "whole object")
+		check(!heard.wrong && heard.calls >= 1 && heard.calls <= 16 && heard.last == u64(len(source)), "its progress")
+		o.progress = nil
 		s3.parallel_result_destroy(&r, c.allocator)
 
 		hex = sigv4.digest_hex(sigv4.sha256(source[RANGE_FIRST:RANGE_LAST + 1]))

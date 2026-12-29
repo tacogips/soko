@@ -11,8 +11,12 @@
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
     ],
     "odin/s3/multipart/upload.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
+    ],
+    "odin/s3/specs/create.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(made|small|exists|small_exists|rival|own|small_own|lost|gone|conflict|unknown|spent|cancel|denied)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/effect.qnt": [
       {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied)_run$", "verify": ["--backend", "tlc"]},
@@ -55,6 +59,7 @@
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
     "odin/s3/multipart/replay": {"models": ["odin/s3/multipart/upload.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
+    "odin/s3/replay_create": {"models": ["odin/s3/specs/create.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
     "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},
     "odin/s3/replay_restart": {"models": ["odin/s3/specs/restart.qnt"]},

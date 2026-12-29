@@ -37,10 +37,11 @@ download_file_parallel :: proc(
 
 // download_parallel_round is one round of download_parallel_limits (restart.odin), which has
 // resolved and checked the options. Every worker has been joined when it returns. kept changes only
-// if the round took the files of `resume`: it says whether they still hold parts.
+// if the round took the files of `resume`: it says whether they still hold parts. The meter belongs to
+// the whole call, so a new round cannot make the reported progress fall.
 @(private)
 download_parallel_round :: proc(
-	c: ^Client, bucket, key, dest: string, o: ^Parallel_Options, fail: ^Failure, kept: ^bool,
+	c: ^Client, bucket, key, dest: string, o: ^Parallel_Options, fail: ^Failure, kept: ^bool, meter: ^Meter,
 ) -> (Parallel_Result, Error) {
 	if download_cancelled(o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
 	head: Run_Info
@@ -69,9 +70,10 @@ download_parallel_round :: proc(
 	if use_parts(length, o^) {
 		span := parts.Span{first = first, length = length, size = o.part_size}
 		res.parts = parts.count(span)
-		e = download_parts(c, bucket, key, dest, &meta, o, span, &res, kept, fail)
+		e = download_parts(c, bucket, key, dest, &meta, o, span, &res, kept, meter, fail)
 	} else {
 		e = download_single(c, bucket, key, dest, &meta, first, length, ranged, o, o.durable, &res.durable, fail)
+		if e == .None { meter_report(meter, length, length, length) }
 	}
 	if e != .None { return {}, e }
 	published = true
@@ -315,7 +317,17 @@ download_worker :: proc(job: Download_Job) {
 }
 
 @(private = "file")
-join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
+report_received :: proc(group: ^Download_Group, meter: ^Meter) {
+	if meter.call == nil { return }
+	sync.mutex_lock(&group.mutex)
+	received, stopped := group.state.received, group.state.stopped
+	sync.mutex_unlock(&group.mutex)
+	if stopped { return }
+	meter_report(meter, received, group.span.length, group.span.length) // not under the mutex
+}
+
+@(private = "file")
+join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options, meter: ^Meter) {
 	workers: [MAX_DOWNLOAD_WORKERS]^thread.Thread
 	started := 0
 	for _ in 0 ..< int(min(u64(opts.workers), group.pieces)) {
@@ -334,6 +346,7 @@ join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 	if started == 0 { give_up(group, .Stop, {err = .Allocation}) }
 	for handle in workers[:started] {
 		for !thread.is_done(handle) {
+			report_received(group, meter)
 			if !sync.atomic_load(&group.stop) && download_cancelled(opts) {
 				give_up(group, .Stop, {err = .Invalid_Input, cancelled = true})
 			}
@@ -341,6 +354,7 @@ join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 		}
 		thread.destroy(handle)
 	}
+	report_received(group, meter)
 }
 
 // download_parts makes or takes the files, runs the workers and publishes. It owns the files until
@@ -348,7 +362,7 @@ join_download_workers :: proc(group: ^Download_Group, opts: ^Parallel_Options) {
 @(private = "file")
 download_parts :: proc(
 	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, span: parts.Span,
-	res: ^Parallel_Result, kept: ^bool, fail: ^Failure,
+	res: ^Parallel_Result, kept: ^bool, meter: ^Meter, fail: ^Failure,
 ) -> Error {
 	target, e := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if e != .None { return set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
@@ -377,7 +391,7 @@ download_parts :: proc(
 		})}
 	}
 	mismatch := false
-	e = run_parts(&group, &files, &stage, opts, res, &mismatch, fail)
+	e = run_parts(&group, &files, &stage, opts, res, &mismatch, meter, fail)
 	clean := true
 	if files.active {
 		kept^, clean = resume_end(&files, &stage, mismatch)
@@ -393,10 +407,11 @@ download_parts :: proc(
 // run_parts returns when every worker has been joined. The caller ends the stage.
 @(private = "file")
 run_parts :: proc(
-	group: ^Download_Group, files: ^Resume, stage: ^Stage, opts: ^Parallel_Options, res: ^Parallel_Result, mismatch: ^bool, fail: ^Failure,
+	group: ^Download_Group, files: ^Resume, stage: ^Stage, opts: ^Parallel_Options, res: ^Parallel_Result, mismatch: ^bool,
+	meter: ^Meter, fail: ^Failure,
 ) -> Error {
 	c := group.client
-	join_download_workers(group, opts)
+	join_download_workers(group, opts, meter)
 	res.reused = group.reused
 
 	rec := group.failure

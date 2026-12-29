@@ -15,7 +15,8 @@ RUNS := [?]string {
 	"retry_run", "exhausted_run", "cancel_run", "lost_create_run", "lost_complete_run", "abort_failed_run",
 	"commit_local_run", "commit_local_single_run", "idle_cancel_create_run", "idle_cancel_single_run",
 	"idle_cancel_complete_run", "cancel_retryable_complete_run", "cancel_commit_wins_run", "serial_probe_run",
-	"end_input_run", "read_failed_run", "bad_reader_run",
+	"end_input_run", "read_failed_run", "bad_reader_run", "only_exists_run", "only_own_run", "only_spent_run",
+	"only_cancel_run", "only_single_run", "only_made_run",
 }
 
 load :: proc(t: ^testing.T, name: string) -> string {
@@ -104,6 +105,20 @@ no_retries :: proc(s: ^State, act: Action) -> bool {
 	return ok && apply_init(s, cfg)
 }
 
+// Every part is counted twice.
+acked_twice :: proc(s: ^State, act: Action) -> bool {
+	before := s.c.acked_bytes
+	if !apply_step(s, act) { return false }
+	s.c.acked_bytes += s.c.acked_bytes - before
+	return true
+}
+
+not_create_only :: proc(s: ^State, act: Action) -> bool {
+	cfg, ok := act.(s3.Ctl_Config)
+	cfg.create_only = false
+	return ok && apply_init(s, cfg)
+}
+
 @(test)
 test_wrong_executors_are_caught :: proc(t: ^testing.T) {
 	cases := [?]struct {
@@ -118,6 +133,8 @@ test_wrong_executors_are_caught :: proc(t: ^testing.T) {
 		{"commit_is_success", "commit_local_run", apply_init, commit_is_success, 10, "failed"},
 		{"no_retries", "retry_run", no_retries, apply_step, 3, "phase"},
 		{"abort_is_done", "abort_failed_run", apply_init, abort_is_done, 11, "abort"},
+		{"acked_twice", "reverse_run", apply_init, acked_twice, 6, "acked_bytes"},
+		{"not_create_only", "only_own_run", not_create_only, apply_step, 0, "create_only"},
 	}
 	for c in cases {
 		d := driver()
@@ -157,6 +174,9 @@ test_changed_expectations_are_caught :: proc(t: ^testing.T) {
 		{"commit_local_run", 10, `"session":"disarmed"`, `"session":"armed"`, "session", .State_Mismatch},
 		{"carry_run", 4, `"carry":true`, `"carry":false`, "carry", .State_Mismatch},
 		{"changed_run", 10, `"cause":"source_changed"`, `"cause":"source_io"`, "cause", .State_Mismatch},
+		{"only_own_run", 10, `"write":"unknown"`, `"write":"none"`, "write", .State_Mismatch},
+		{"only_own_run", 11, `"effect":"commit_unknown"`, `"effect":"none"`, "effect", .State_Mismatch},
+		{"only_exists_run", 7, `"acked_bytes":{"#bigint":"3"}`, `"acked_bytes":{"#bigint":"2"}`, "acked_bytes", .State_Mismatch},
 	})
 }
 
@@ -171,6 +191,7 @@ test_damaged_traces_are_refused :: proc(t: ^testing.T) {
 		{"single_run", 1, `"in_flag2":false,`, ``, "", .Parse}, // a missing variable
 		{"single_run", 1, `"acked_set":{"#set":[]}`, `"acked_set":{"#set":[{"#bigint":"31"}]}`, "", .Decode}, // no such part
 		{"single_run", 1, `[{"#bigint":"3"},{"#bigint":"0"}]`, `[{"#bigint":"4"},{"#bigint":"0"}]`, "", .Decode}, // no such part
+		{"single_run", 1, `"create_only":false,`, ``, "", .Decode}, // a missing field that is new
 		{"single_run", 0, `"op":"init"`, `"op":"authorize"`, "", .Action_Rejected}, // no beginning
 		{"single_run", 2, `"op":"probe"`, `"op":"init"`, "", .Action_Rejected}, // a second beginning
 		{"single_run", 2, `"op":"probe"`, `"op":"begin_complete"`, "", .Action_Rejected}, // not possible here

@@ -24,6 +24,8 @@ Parallel_Options :: struct {
 	// Keep the parts of a failed or killed call beside dest, and go on with them in the next one.
 	// Then everything but an empty object goes by parts. download_discard removes what is left.
 	resume: bool,
+	progress: Transfer_Progress,
+	progress_user: rawptr, // lifetime: borrowed from the caller for the download
 }
 
 @(private)

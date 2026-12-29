@@ -70,6 +70,23 @@ of this call. `resume_end` asks `partial.leave` which files stay. `download_para
 `call`. It checks every request against its own arithmetic, damages bytes or entries between the
 calls, and compares results, failures, the destination and the files after each call.
 
+## Create-only upload and progress
+
+`upload_condition.odin` holds the rules: `refusal_of` reads a complete answer, `refused` makes it
+a final `Rejected` whatever `classify` said, and `ctl_note_write` moves `Ctl.write` with
+`effect.add`. `multipart.odin` adds the header to the PUT or the completion from one list,
+`commit_headers`, so no attempt can go without it. The controller is in
+[multipart/implementation.md](multipart/implementation.md).
+
+`Meter` (`transfer_progress.odin`) holds the hook and the state of `progress`. The upload copies
+its counts under the mutex, unlocks and reports, at every turn of its two waiting loops and after a
+part that was sent inline. The parallel download does the same with `parts.State.received` in its
+join loop. `download_parallel_limits` owns the meter, so a restart goes on with the same one.
+
+`replay_create` runs each trace of `specs/create.qnt` as one call of `upload_reader`. Its store
+decides from the method, the target and the headers that it receives, and takes from the trace only
+the configuration and what happens to the answer.
+
 ## Round 3: remaining round-2 findings
 
 * **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
@@ -106,6 +123,8 @@ Still open from the review, deliberately: a streaming SHA-256 in `sigv4` (still 
 | `restart.odin` | `download_file` and the loop of both downloads over rounds. |
 | `resume.odin`, `partial_id.odin` | The files, the lock and the hashes of a download that a later call goes on with; `download_discard`. |
 | `partial/` | The proved numbers and the rule for the files of such a download. |
+| `upload_condition.odin` | Create-only uploads: the header, the refusals and the effect of a write. |
+| `progress/`, `transfer_progress.odin` | The proved rule for reported counts, and the meter that calls the hook. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. A transport hook that wraps the network calls `client_transport` (`machine.odin`), which keeps the configured certificate bundle. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
@@ -114,7 +133,7 @@ Still open from the review, deliberately: a streaming SHA-256 in `sigv4` (still 
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry and restart policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download and the resumed download. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download and the create-only upload. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

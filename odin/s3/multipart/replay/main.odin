@@ -6,7 +6,7 @@
 //   .raven/s3-multipart/replay .raven/s3-multipart/*.itf.json
 //
 // State 0 must be the model's init state. Its configuration record (cfg_mode,
-// known, size, needs_check, workers) plus the model capacities below are the
+// known, size, needs_check, workers, create_only) plus the model capacities below are the
 // only inputs to s3.ctl_init. Every later state is decoded for its operation and inputs
 // only (op, in_part, in_n, in_flag, in_flag2, in_res, in_cause). The driver
 // applies the matching s3.Ctl_Event and requires the controller to accept it,
@@ -84,6 +84,15 @@ effect_name :: proc(e: s3.Upload_Effect) -> string {
 	case .None: return "none"
 	case .Session_Unknown: return "session_unknown"
 	case .Commit_Unknown: return "commit_unknown"
+	case .Committed: return "committed"
+	}
+	return "?"
+}
+
+write_name :: proc(w: s3.Write_Effect) -> string {
+	switch w {
+	case .None: return "none"
+	case .Unknown: return "unknown"
 	case .Committed: return "committed"
 	}
 	return "?"
@@ -201,6 +210,7 @@ config_of :: proc(e: ^Exp) -> (cfg: s3.Ctl_Config, ok: bool) {
 		workers = e.workers,
 		retries = MODEL_RETRIES,
 		needs_check = e.needs_check,
+		create_only = e.create_only,
 	}
 	if e.known && mode == .Multipart {
 		cfg.part_count = u32(s3.ceil_div(u64(e.size), MODEL_D))
@@ -312,7 +322,26 @@ independent_safe :: proc(c: ^s3.Ctl) -> bool {
 	if c.completes > 0 && (c.acked != c.issued || dead != 0) {
 		return false
 	}
-	return true
+	// Progress counts each acknowledged part once, with its own length.
+	acked_bytes := u64(0)
+	for k in 1 ..= MODEL_MAXP {
+		if ack & (u32(1) << u32(k)) != 0 { acked_bytes += length_of(c, k) }
+	}
+	if c.acked_bytes != acked_bytes {
+		return false
+	}
+	// A committing request that may have worked is not reported as "nothing happened".
+	if c.write != .None && !c.cfg.create_only {
+		return false
+	}
+	return !(c.failed && c.write == .Unknown) || c.effect == .Commit_Unknown
+}
+
+// length_of is the length of part k, read off the bytes issued so far: only the last part may be short.
+length_of :: proc(c: ^s3.Ctl, k: int) -> u64 {
+	n := int(c.issued)
+	if k > n { return 0 }
+	return MODEL_D if k < n else c.bytes - u64(n - 1) * MODEL_D
 }
 
 PART_OPS :: bit_set[s3.Ctl_Op]{.Dispatch, .Part_Ack, .Part_Retry, .Part_Fail}
@@ -365,7 +394,7 @@ same :: proc(a, b: ^s3.Ctl) -> bool {
 		a.abort == b.abort && a.cancelled == b.cancelled && a.eof_seen == b.eof_seen && a.verified == b.verified &&
 		a.carry == b.carry && a.issued == b.issued && a.acked == b.acked && a.in_flight == b.in_flight &&
 		a.bytes == b.bytes && a.attempts == b.attempts && a.req_retries == b.req_retries &&
-		a.completes == b.completes && a.aborts == b.aborts
+		a.completes == b.completes && a.aborts == b.aborts && a.write == b.write && a.acked_bytes == b.acked_bytes
 }
 
 compare :: proc(state: ^State, e: Exp, diffs: ^[dynamic]q.Field_Diff) -> bool {
@@ -394,6 +423,9 @@ compare :: proc(state: ^State, e: Exp, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	q.check_field(diffs, "req_retries", e.req_retries, c.req_retries)
 	q.check_field(diffs, "completes", e.completes, c.completes)
 	q.check_field(diffs, "aborts", e.aborts, c.aborts)
+	q.check_field(diffs, "create_only", e.create_only, c.cfg.create_only)
+	q.check_field(diffs, "write", e.write, write_name(c.write))
+	q.check_field(diffs, "acked_bytes", e.acked_bytes, int(c.acked_bytes))
 	iss, ack, dead := identities(c)
 	q.check_field(diffs, "issued_set", e.issued_set, iss)
 	q.check_field(diffs, "acked_set", e.acked_set, ack)
@@ -404,6 +436,7 @@ compare :: proc(state: ^State, e: Exp, diffs: ^[dynamic]q.Field_Diff) -> bool {
 			got = int(c.part_tries[k - 1])
 		}
 		q.check_field(diffs, fmt.tprintf("part_tries[%d]", k), e.tries[k], got)
+		q.check_field(diffs, fmt.tprintf("lens[%d]", k), e.lens[k], int(length_of(c, k)))
 	}
 	q.check_field(diffs, "ctl_safe", true, s3.ctl_safe(c))
 	q.check_field(diffs, "independent safety", true, independent_safe(c))

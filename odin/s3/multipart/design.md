@@ -130,6 +130,15 @@ Caller keeps client, options, strings, reader and hook state live and stable thr
 * **Lost cleanup evidence** (framing, length, limit or allocation failure after the abort was dispatched) is `Unknown`, never `Failed`.
 * **Package-private internals.** Only the frozen declarations and what the replay driver imports (`ceil_div`, controller types and procedures) are exported; reduced limits stay private.
 
+### Create-only uploads and progress (additive, off by default)
+
+* `Upload_Options` ends with `create_only`, `progress` and `progress_user`, and `Upload_Failure` with `refusal`. The declarations above are otherwise unchanged. Without `create_only` every request, error and effect is as before.
+* **Condition.** The single PUT and Complete carry a signed `if-none-match: *` in every attempt. Create, parts and the abort never do. A complete answer that refuses the condition is final, also a 501 with `NotImplemented`, and leads to the one abort.
+* **Effect.** With `create_only` the controller adds up the replies to the committing request with the proved `effect.add`. A temporary error may hide a commit, so a later failure, refusal or idle cancel says `Commit_Unknown`.
+* **Progress.** `Ctl.acked_bytes` is the length of all acknowledged parts, each counted once. The coordinator reports it with no lock held and stays silent once a failure or a cancel was seen.
+
+See [the design](../../../docs/migration/soko-create-only-upload.md) for the table of refusals and the limits.
+
 ## Verification contract
 
 **Standalone Lean** in `Upload.lean` must prove ceiling division and its minimal upper bound, D and N feasibility through M×5 GiB, rejection above that limit, interval adjacency, exact total, positive final length and nonfinal bounds. Prove W×D ≤ B iff D ≤ B/W for W > 0, and that filling plus a one-byte carry preserves the input prefix and detects excess at M without issuing M+1. Use natural numbers with u64 and int fit obligations, no sorry, admits, new axioms or runtime bindings. Mirror boundary vectors in Odin. This excludes cryptography, XML, scheduling and OS behavior.

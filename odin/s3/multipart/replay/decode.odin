@@ -22,6 +22,10 @@ Exp :: struct {
 	workers:                                                   int,
 	issued_set, acked_set, dead_set:                           u32, // bit i = part i
 	tries:                                                     [32]int,
+	create_only:                                               bool,
+	write:                                                     string,
+	acked_bytes:                                               int,
+	lens:                                                      [32]int,
 }
 
 // Action is what the runner takes from a state: the configuration of an init
@@ -37,7 +41,7 @@ ST_FIELDS := [?]string {
 	"cfg_mode", "mode", "known", "size", "needs_check", "workers", "phase", "session", "authorized",
 	"failed", "cause", "effect", "abort", "cancelled", "eof_seen", "verified", "carry", "issued_set",
 	"acked_set", "dead_set", "issued_n", "acked_n", "in_flight", "bytes", "attempts", "req_retries",
-	"completes", "aborts", "part_tries",
+	"completes", "aborts", "part_tries", "create_only", "write", "acked_bytes", "lens",
 }
 
 fault :: proc(detail: string) -> q.Decode_Error {
@@ -68,6 +72,20 @@ mask :: proc(r: q.Record, k: string) -> (m: u32, err: q.Decode_Error) {
 		m |= u32(1) << u32(n)
 	}
 	return m, nil
+}
+
+// by_part reads a map with one number for each part. The decoder has refused repeated keys, so
+// three keys in range are all keys.
+by_part :: proc(r: q.Record, k: string) -> (out: [32]int, err: q.Decode_Error) {
+	entries := q.expect_map(q.field_value(r, k)) or_return
+	if len(entries) != MODEL_MAXP { return {}, fault("a map has the wrong size") }
+	for entry in entries {
+		i := q.expect_int(entry.key, int) or_return
+		n := q.expect_int(entry.value, int) or_return
+		if i < 1 || i > MODEL_MAXP || n < 0 { return {}, fault("a map is out of range") }
+		out[i] = n
+	}
+	return out, nil
 }
 
 decode_row :: proc(row: q.Record) -> (e: Exp, err: q.Decode_Error) {
@@ -111,15 +129,11 @@ decode_row :: proc(row: q.Record) -> (e: Exp, err: q.Decode_Error) {
 	e.acked_set = mask(st, "acked_set") or_return
 	e.dead_set = mask(st, "dead_set") or_return
 
-	// The decoder has refused repeated keys, so three keys in range are all keys.
-	tries := q.expect_map(q.field_value(st, "part_tries")) or_return
-	if len(tries) != MODEL_MAXP { return {}, fault("part_tries has the wrong size") }
-	for t in tries {
-		k := q.expect_int(t.key, int) or_return
-		n := q.expect_int(t.value, int) or_return
-		if k < 1 || k > MODEL_MAXP || n < 0 { return {}, fault("part_tries out of range") }
-		e.tries[k] = n
-	}
+	e.tries = by_part(st, "part_tries") or_return
+	e.create_only = flag(st, "create_only") or_return
+	e.write = text(st, "write") or_return
+	e.acked_bytes = number(st, "acked_bytes") or_return
+	e.lens = by_part(st, "lens") or_return
 	return e, nil
 }
 

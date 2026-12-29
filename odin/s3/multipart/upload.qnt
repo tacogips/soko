@@ -8,7 +8,7 @@
 // replay/ can drive the real controller from the inputs alone and compare every
 // observable after initialization and after each action. The machine state is
 // one record `st`; its configuration fields (cfg_mode, known, size,
-// needs_check) are the initial inputs the replay hands to ctl_init.
+// needs_check, workers, create_only) are the initial inputs the replay hands to ctl_init.
 //
 // Capacities are small: MAXP = 3 parts, D = 2 bytes per part, RETRIES = 1 and
 // a per-configuration number of send slots (`workers`): production uses one
@@ -53,19 +53,25 @@ module upload {
     req_retries: int,
     completes: int,
     aborts: int,
-    part_tries: int -> int
+    part_tries: int -> int,
+    create_only: bool,
+    write: str, // "none" | "unknown" | "committed": what the committing requests may have done
+    acked_bytes: int,
+    lens: int -> int // length of each issued part, recorded when it is sent
   }
 
-  type Cfg = { mode: str, known: bool, size: int, needs_check: bool, workers: int }
+  type Cfg = { mode: str, known: bool, size: int, needs_check: bool, workers: int, create_only: bool }
   type Out = { ok: bool, s: State }
 
-  pure val PROBE: Cfg = { mode: "probe", known: false, size: 0, needs_check: false, workers: 2 }
-  pure val PROBE1: Cfg = { mode: "probe", known: false, size: 0, needs_check: false, workers: 1 }
-  pure val SINGLE: Cfg = { mode: "single", known: true, size: 1, needs_check: false, workers: 1 }
-  pure val FILE3: Cfg = { mode: "multi", known: true, size: 3, needs_check: true, workers: 2 }
-  pure val FILE4: Cfg = { mode: "multi", known: true, size: 4, needs_check: true, workers: 2 }
-  pure val FILE5: Cfg = { mode: "multi", known: true, size: 5, needs_check: true, workers: 2 }
-  pure val CONFIGS: Set[Cfg] = Set(PROBE, PROBE1, SINGLE, FILE3, FILE4, FILE5)
+  pure val PROBE: Cfg = { mode: "probe", known: false, size: 0, needs_check: false, workers: 2, create_only: false }
+  pure val PROBE1: Cfg = { mode: "probe", known: false, size: 0, needs_check: false, workers: 1, create_only: false }
+  pure val SINGLE: Cfg = { mode: "single", known: true, size: 1, needs_check: false, workers: 1, create_only: false }
+  pure val FILE3: Cfg = { mode: "multi", known: true, size: 3, needs_check: true, workers: 2, create_only: false }
+  pure val FILE4: Cfg = { mode: "multi", known: true, size: 4, needs_check: true, workers: 2, create_only: false }
+  pure val FILE5: Cfg = { mode: "multi", known: true, size: 5, needs_check: true, workers: 2, create_only: false }
+  pure val ONLY1: Cfg = { ...SINGLE, create_only: true }
+  pure val ONLY3: Cfg = { ...FILE3, create_only: true }
+  pure val CONFIGS: Set[Cfg] = Set(PROBE, PROBE1, SINGLE, FILE3, FILE4, FILE5, ONLY1, ONLY3)
 
   pure val OPS = Set(
     "authorize", "probe", "begin_create", "create_result", "dispatch", "end_input",
@@ -123,17 +129,28 @@ module upload {
   pure def afterArm(s: State): State =
     if (s.cancelled) failWith(s, "cancelled", "none") else s
 
+  // A create-only upload remembers every committing request that may have worked. Without
+  // create_only a temporary error counts as "nothing happened".
+  pure def noteWrite(s: State, res: str): State =
+    if (not(s.create_only) or res == "rejected" or res == "local") s
+    else if (res == "ok" or s.write == "committed") { ...s, write: "committed" }
+    else { ...s, write: "unknown" }
+
+  // The effect of a failure that would claim nothing by itself.
+  pure def quiet(s: State): str = if (s.write == "unknown") "commit_unknown" else "none"
+
   // Create and single-put retry: cancelled stops, budget left retries, else exhausted.
   pure def retryOrFail(s: State): State =
-    if (s.cancelled) failWith(s, "cancelled", "none")
+    if (s.cancelled) failWith(s, "cancelled", quiet(s))
     else if (s.req_retries < RETRIES) { ...s, req_retries: s.req_retries + 1, attempts: s.attempts + 1 }
-    else failWith(s, "exhausted", "none")
+    else failWith(s, "exhausted", quiet(s))
 
   pure def ackPart(s: State, i: int): State = {
     ...s,
     acked_set: s.acked_set.union(Set(i)),
     acked_n: s.acked_n + 1,
-    in_flight: s.in_flight - 1
+    in_flight: s.in_flight - 1,
+    acked_bytes: s.acked_bytes + s.lens.get(i)
   }
 
   pure def killPart(s: State, i: int): State = {
@@ -180,6 +197,7 @@ module upload {
     else yes({
       ...s,
       bytes: s.bytes + n,
+      lens: s.lens.put(i, n),
       issued_set: s.issued_set.union(Set(i)),
       issued_n: i,
       in_flight: s.in_flight + 1,
@@ -231,7 +249,7 @@ module upload {
   pure def tCancel(s: State, idle: bool): Out =
     if (s.phase == "init") no(s)
     else if (idle and (s.phase == "creating" or s.phase == "single_put" or s.phase == "completing"))
-      yes(failWith({ ...s, cancelled: true }, "cancelled", "none"))
+      yes(failWith({ ...s, cancelled: true }, "cancelled", quiet(s)))
     else if (s.cancelled) no(s)
     else if (s.phase == "ready" or s.phase == "parts") yes(failWith({ ...s, cancelled: true }, "cancelled", "none"))
     else yes({ ...s, cancelled: true })
@@ -241,7 +259,7 @@ module upload {
   pure def tCommitLocal(s: State): Out =
     if (s.phase != "completing" and s.phase != "single_put") no(s)
     else yes({
-      ...s,
+      ...noteWrite(s, "ok"),
       failed: true,
       cause: "local",
       effect: "committed",
@@ -255,24 +273,28 @@ module upload {
     else if (s.acked_n != s.issued_n or s.completes != 0) no(s)
     else yes(startRequest({ ...s, phase: "completing", completes: 1 }))
 
-  pure def tCompleteResult(s: State, res: str): Out =
-    if (s.phase != "completing") no(s)
+  pure def tCompleteResult(before: State, res: str): Out = {
+    val s = noteWrite(before, res)
+    if (s.phase != "completing") no(before)
     else if (res == "ok") yes({ ...s, phase: "succeeded", effect: "committed", session: "disarmed" })
-    else if (res == "retryable" and s.cancelled) yes(failWith(s, "cancelled", "none"))
+    else if (res == "retryable" and s.cancelled) yes(failWith(s, "cancelled", quiet(s)))
     else if (res == "retryable" and s.req_retries < RETRIES)
       yes({ ...s, req_retries: s.req_retries + 1, attempts: s.attempts + 1, completes: s.completes + 1 })
-    else if (res == "retryable") yes(failWith(s, "exhausted", "none"))
-    else if (res == "rejected") yes(failWith(s, "rejected", "none"))
-    else if (res == "local") yes(failWith(s, "local", "none"))
+    else if (res == "retryable") yes(failWith(s, "exhausted", quiet(s)))
+    else if (res == "rejected") yes(failWith(s, "rejected", quiet(s)))
+    else if (res == "local") yes(failWith(s, "local", quiet(s)))
     else yes(failWith(s, "ambiguous", "commit_unknown"))
+  }
 
-  pure def tSingleResult(s: State, res: str): Out =
-    if (s.phase != "single_put") no(s)
+  pure def tSingleResult(before: State, res: str): Out = {
+    val s = noteWrite(before, res)
+    if (s.phase != "single_put") no(before)
     else if (res == "ok") yes({ ...s, phase: "succeeded", effect: "committed" })
     else if (res == "retryable") yes(retryOrFail(s))
-    else if (res == "rejected") yes(failWith(s, "rejected", "none"))
-    else if (res == "local") yes(failWith(s, "local", "none"))
+    else if (res == "rejected") yes(failWith(s, "rejected", quiet(s)))
+    else if (res == "local") yes(failWith(s, "local", quiet(s)))
     else yes(failWith(s, "ambiguous", "commit_unknown"))
+  }
 
   pure def tAbortResult(s: State, res: str): Out =
     if (s.phase != "aborting") no(s)
@@ -337,7 +359,11 @@ module upload {
     req_retries: 0,
     completes: 0,
     aborts: 0,
-    part_tries: 1.to(MAXP).mapBy(i => 0)
+    part_tries: 1.to(MAXP).mapBy(i => 0),
+    create_only: c.create_only,
+    write: "none",
+    acked_bytes: 0,
+    lens: 1.to(MAXP).mapBy(i => 0)
   }
 
   action start(c: Cfg): bool = all {
@@ -502,8 +528,17 @@ module upload {
       s.phase == "creating" or s.phase == "succeeded"
   }
 
+  // A request that may have made the object is never reported as "nothing happened", and
+  // progress counts each acknowledged byte once.
+  pure def writing(s: State): bool = and {
+    s.create_only or s.write == "none",
+    not(s.failed and s.write == "unknown") or s.effect != "none",
+    s.acked_bytes <= s.bytes,
+    s.acked_n != s.issued_n or s.acked_bytes == s.bytes
+  }
+
   pure def isSafe(s: State): bool = and {
-    identities(s), budgets(s), permission(s), ownership(s), evidence(s), outcome(s)
+    identities(s), budgets(s), permission(s), ownership(s), evidence(s), outcome(s), writing(s)
   }
 
   val safe = isSafe(st)
@@ -751,6 +786,65 @@ module upload {
       .expect(safe and st.phase == "failed" and st.cause == "invalid" and st.session == "none" and
               st.abort == "unneeded")
 
+  // ---- create-only uploads
+
+  // Somebody else's object refuses the completion: nothing was made here.
+  run only_exists_run =
+    start(ONLY3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(check(true)).then(plain("begin_complete"))
+      .then(resu("complete_result", "rejected")).then(resu("abort_result", "ok"))
+      .expect(safe and st.phase == "failed" and st.cause == "rejected" and st.effect == "none" and
+              st.abort == "succeeded" and st.acked_bytes == 3)
+
+  // The first completion may have worked, so the refusal of the second is in doubt.
+  run only_own_run =
+    start(ONLY3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(check(true)).then(plain("begin_complete"))
+      .then(resu("complete_result", "retryable")).then(resu("complete_result", "rejected"))
+      .then(resu("abort_result", "rejected"))
+      .expect(safe and st.cause == "rejected" and st.effect == "commit_unknown" and st.abort == "failed")
+
+  run only_spent_run =
+    start(ONLY3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(check(true)).then(plain("begin_complete"))
+      .then(resu("complete_result", "retryable")).then(resu("complete_result", "retryable"))
+      .then(resu("abort_result", "ok"))
+      .expect(safe and st.cause == "exhausted" and st.effect == "commit_unknown" and st.completes == 2)
+
+  run only_cancel_run =
+    start(ONLY3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(check(true)).then(plain("begin_complete"))
+      .then(resu("complete_result", "retryable")).then(idleCancel).then(resu("abort_result", "ok"))
+      .expect(safe and st.cause == "cancelled" and st.effect == "commit_unknown")
+
+  // The second attempt never left the client, but the first may have worked.
+  run only_single_run =
+    start(ONLY1)
+      .then(authz(true)).then(probe(true))
+      .then(resu("single_result", "retryable")).then(resu("single_result", "local"))
+      .expect(safe and st.phase == "failed" and st.cause == "local" and st.effect == "commit_unknown")
+
+  run only_made_run =
+    start(ONLY3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(check(true)).then(plain("begin_complete"))
+      .then(resu("complete_result", "retryable")).then(resu("complete_result", "ok"))
+      .expect(safe and st.phase == "succeeded" and st.effect == "committed" and st.write == "committed")
+
   // ------------------------------------------------------------ wrong rules
 
   // One wrong step after right ones; each breaks one line of the named group.
@@ -857,4 +951,14 @@ module upload {
     .then(bent({ ...st, abort: "succeeded", session: "disarmed", phase: "failed" })).expect(not(outcome(st)))
   run wrong_cancel_ignored_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
     .then(bent({ ...st, cancelled: true })).expect(not(outcome(st)))
+  run wrong_write_uninvited_run = start(SINGLE).then(authz(true)).then(probe(true)).then(resu("single_result", "retryable"))
+    .then(bent({ ...st, write: "unknown" })).expect(not(writing(st)))
+  run wrong_write_hidden_run = start(ONLY1).then(authz(true)).then(probe(true)).then(resu("single_result", "retryable"))
+    .then(bent({ ...st, failed: true, cause: "rejected", phase: "failed" })).expect(not(writing(st)))
+  run wrong_acked_twice_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(disp(2, 2, false, false)).then(part("part_ack", 1))
+    .then(bent({ ...st, acked_bytes: 5 })).expect(not(writing(st)))
+  run wrong_acked_forgotten_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(disp(1, 2, false, false)).then(part("part_ack", 1))
+    .then(bent({ ...st, acked_bytes: 0 })).expect(not(writing(st)))
 }

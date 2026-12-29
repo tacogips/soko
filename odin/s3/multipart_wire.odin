@@ -197,7 +197,8 @@ eval_create :: proc(c: ^Client, resp: ^http.Response, bucket, key, base: string)
 // Commit_Evidence is the validated completion result.
 @(private = "package")
 Commit_Evidence :: struct {
-	tag: string, // owned opaque tag without quotes
+	tag:     string, // owned opaque tag without quotes
+	refusal: Upload_Refusal, // of an error document
 }
 
 // eval_complete decides whether a 2xx to Complete proves the commit. As with
@@ -211,10 +212,11 @@ eval_complete :: proc(c: ^Client, resp: ^http.Response, bucket, key: string) -> 
 	case .Service_Error:
 		synthetic := len(out.error.backing) == 0
 		retry := retryable_code(out.error.code)
+		refusal := refusal_of(resp.head.status, out.error.code)
 		s3xml.destroy_outcome(&out, c.allocator)
 		if synthetic { return {}, .Lost, .Invalid_Response } // cannot establish either way
 		if retry { return {}, .Retryable, .Unavailable }
-		return {}, .Rejected, .Http_Error
+		return {refusal = refusal}, .Rejected, .Http_Error
 	case .Local_Failure:
 		return {}, .Lost, .Invalid_Response
 	case .Success:
