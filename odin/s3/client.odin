@@ -6,6 +6,7 @@ import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 import "../s3xml"
 import "../sigv4"
+import "checksum"
 
 // Synchronous signed S3 client for Bukko. One public call equals at most
 // (retries + 1) exchanges per page. Composition only: signing is ../sigv4,
@@ -224,10 +225,11 @@ head_object :: proc(
 	fail: ^Failure = nil,
 ) -> (m: Object_Meta, err: Error) {
 	info: Run_Info
-	return head_object_info(c, bucket, key, if_none_match, fail, &info)
+	return head_object_info(c, bucket, key, if_none_match, fail, &info, nil)
 }
 
-// head_object_info also reports the attempts, for callers that refuse the answer.
+// head_object_info also reports the attempts, for callers that refuse the answer. With `stated` it asks
+// for the SHA-256 of the object, and an unreadable one is Invalid_Response.
 @(private)
 head_object_info :: proc(
 	c: ^Client,
@@ -235,6 +237,7 @@ head_object_info :: proc(
 	if_none_match: Maybe(string),
 	fail: ^Failure,
 	info: ^Run_Info,
+	stated: ^Stated,
 ) -> (m: Object_Meta, err: Error) {
 	info^ = {}
 	if e := authorize(c, .Head_Object, fail); e != .None { return {}, e }
@@ -247,6 +250,11 @@ head_object_info :: proc(
 	if e := add_condition(&extra, "if-none-match", if_none_match); e != .None {
 		return {}, set_fail(c, fail, .Head_Object, e, 0, "", "", 0)
 	}
+	if stated != nil {
+		if _, ae := append(&extra, sigv4.Header{CHECKSUM_MODE_HEADER, "ENABLED"}); ae != nil {
+			return {}, set_fail(c, fail, .Head_Object, .Allocation, 0, "", "", 0)
+		}
+	}
 	g := Gate{op = .Head_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{op = .Head_Object, method = .HEAD, target = t, extra = extra[:], digest = EMPTY_SHA256_HEX, gate = &g, replayable = true}
 	r, e := run(c, &s, fail, info)
@@ -255,6 +263,13 @@ head_object_info :: proc(
 	if r.head.status != 200 { return {}, set_fail(c, fail, .Head_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
 	meta, me := parse_object_meta(r.head.status, as_pairs(r.head.fields), year_at(info.now), c.allocator)
 	if me != .None { return {}, set_fail(c, fail, .Head_Object, me, r.head.status, "", "", info.attempts, info.retries) }
+	if stated != nil {
+		stated^ = stated_sha256(as_pairs(r.head.fields))
+		if stated.said == .Unreadable {
+			object_meta_destroy(&meta, c.allocator)
+			return {}, set_fail(c, fail, .Head_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries)
+		}
+	}
 	return meta, .None
 }
 
@@ -266,6 +281,7 @@ Put_Result :: struct {
 	has_etag: bool,
 	etag:     string, // owned opaque tag, "" when absent
 	weak:     bool,
+	checksum_confirmed: bool, // put_object_bytes and put_object_file with `checksum`: the server stated the same SHA-256
 }
 
 put_result_destroy :: proc(r: ^Put_Result, allocator: mem.Allocator) {
@@ -273,14 +289,28 @@ put_result_destroy :: proc(r: ^Put_Result, allocator: mem.Allocator) {
 	r^ = {}
 }
 
+// put_finish reads the answer to an accepted PUT, so the object is written also if it fails. A server
+// that states another SHA-256 for the whole object holds other bytes than were sent.
 @(private = "file")
-put_finish :: proc(c: ^Client, r: ^http.Response, size: u64, digest: [64]u8) -> (p: Put_Result, err: Error) {
+put_finish :: proc(
+	c: ^Client, r: ^http.Response, size: u64, digest: sigv4.Digest, checked: bool, fail: ^Failure, info: ^Run_Info,
+) -> (p: Put_Result, err: Error) {
 	p.size = size
-	p.sha256 = digest
+	p.sha256 = sigv4.digest_hex(digest)
+	if checked {
+		stated := stated_sha256(as_pairs(r.head.fields))
+		verdict := checksum.judge(stated.said, stated.digest == digest)
+		if verdict == .Differs {
+			fail_after_write(c, fail, .Put_Object, .Invalid_Response, r.head.status, info)
+			if fail != nil { fail.digest_mismatch = true }
+			return {}, .Invalid_Response
+		}
+		p.checksum_confirmed = verdict == .Verified
+	}
 	// Tolerant PUT rule: first parseable ETag, otherwise absent.
 	if e, ok := put_etag(as_pairs(r.head.fields)); ok {
 		tag, te := dup(e.tag, c.allocator)
-		if te != .None { return {}, te }
+		if te != .None { return {}, fail_after_write(c, fail, .Put_Object, te, r.head.status, info) }
 		p.has_etag = true
 		p.etag = tag
 		p.weak = e.weak
@@ -332,6 +362,7 @@ put_object_bytes :: proc(
 	content_type: string = "",
 	fail: ^Failure = nil,
 	cond: Put_Conditions = {},
+	checksum := false,
 ) -> (p: Put_Result, err: Error) {
 	if e := authorize(c, .Put_Object, fail); e != .None { return {}, e }
 	if u64(len(data)) > c.max_upload { return {}, set_fail(c, fail, .Put_Object, .Limit, 0, "", "", 0) }
@@ -342,7 +373,14 @@ put_object_bytes :: proc(
 	if te != .None { return {}, set_fail(c, fail, .Put_Object, te, 0, "", "", 0) }
 	defer target_destroy(&t, c.allocator)
 
-	hex := sigv4.digest_hex(sigv4.sha256(data))
+	digest := sigv4.sha256(data)
+	hex := sigv4.digest_hex(digest)
+	text: [SHA256_TEXT]u8 // lifetime: borrowed by hdrs until run has returned
+	if checksum {
+		text = sha256_text(digest)
+		hdrs[nh] = sigv4.Header{CHECKSUM_HEADER, string(text[:])}
+		nh += 1
+	}
 	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{
 		op = .Put_Object, method = .PUT, target = t, extra = hdrs[:nh], source = data,
@@ -352,9 +390,7 @@ put_object_bytes :: proc(
 	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
-	res, pe := put_finish(c, &r, u64(len(data)), hex)
-	if pe != .None { return {}, fail_after_write(c, fail, .Put_Object, pe, r.head.status, &info) }
-	return res, .None
+	return put_finish(c, &r, u64(len(data)), digest, checksum, fail, &info)
 }
 
 // put_object_file uploads a regular file through a private snapshot so the
@@ -367,6 +403,7 @@ put_object_file :: proc(
 	content_type: string = "",
 	fail: ^Failure = nil,
 	cond: Put_Conditions = {},
+	checksum := false,
 ) -> (p: Put_Result, err: Error) {
 	if e := authorize(c, .Put_Object, fail); e != .None { return {}, e }
 	hdrs: [5]sigv4.Header
@@ -384,6 +421,12 @@ put_object_file :: proc(
 	}
 	defer snapshot_close(&snap)
 
+	text: [SHA256_TEXT]u8 // lifetime: borrowed by hdrs until run has returned
+	if checksum {
+		text = sha256_text(snap.sha256)
+		hdrs[nh] = sigv4.Header{CHECKSUM_HEADER, string(text[:])}
+		nh += 1
+	}
 	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
 	s := Request_Spec{
 		op = .Put_Object, method = .PUT, target = t, extra = hdrs[:nh],
@@ -394,9 +437,7 @@ put_object_file :: proc(
 	r, e := run(c, &s, fail, &info)
 	if e != .None { return {}, e }
 	defer http.response_destroy(&r)
-	res, pe := put_finish(c, &r, snap.length, snap.digest)
-	if pe != .None { return {}, fail_after_write(c, fail, .Put_Object, pe, r.head.status, &info) }
-	return res, .None
+	return put_finish(c, &r, snap.length, snap.sha256, checksum, fail, &info)
 }
 
 // ---------------------------------------------------------------- DELETE
@@ -425,11 +466,13 @@ Get_Options :: struct {
 	if_none_match: Maybe(string),
 	pin_total:     Maybe(u64),
 	max_bytes:     u64, // zero selects the client response cap
+	checksum:      bool, // compare the bytes with the SHA-256 that the server states; without a range only
 }
 
 Get_Result :: struct {
 	meta: Object_Meta,
 	data: []u8, // owned by the client allocator
+	checksum: Checksum_Seen, // what the option of the same name compared
 }
 
 get_result_destroy :: proc(r: ^Get_Result, allocator: mem.Allocator) {
@@ -471,6 +514,12 @@ get_bytes :: proc(
 		if tag, named, _ := strong_tag(opts.if_none_match); named { g.same_tag = tag }
 	}
 
+	checked := opts.checksum && opts.range == nil // the server states the hash of the whole object
+	if checked {
+		if _, ae := append(&parts.extra, sigv4.Header{CHECKSUM_MODE_HEADER, "ENABLED"}); ae != nil {
+			return {}, set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
+		}
+	}
 	s := get_parts_request(&parts, &g)
 	info: Run_Info
 	r, e := run(c, &s, fail, &info)
@@ -483,6 +532,19 @@ get_bytes :: proc(
 	if r.count != u64(len(r.body)) {
 		object_meta_destroy(&meta, c.allocator)
 		return {}, set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries)
+	}
+	if checked {
+		stated := stated_sha256(as_pairs(r.head.fields))
+		same := stated.said == .Whole && stated.digest == sigv4.sha256(r.body)
+		verdict := checksum.judge(stated.said, same)
+		seen, right := checksum_seen(verdict)
+		if !right {
+			object_meta_destroy(&meta, c.allocator)
+			set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries)
+			if fail != nil { fail.digest_mismatch = verdict == .Differs }
+			return {}, .Invalid_Response
+		}
+		res.checksum = seen
 	}
 	res.meta = meta
 	res.data = r.body // ownership moves to the caller
@@ -498,6 +560,7 @@ Download_Options :: struct {
 	max_bytes:     u64, // zero applies no extra cap beyond the object length
 	durable:       bool,
 	restarts:      int, // new rounds allowed after the object changed, up to MAX_DOWNLOAD_RESTARTS
+	checksum:      bool, // compare the file with the SHA-256 that the server states; without a range only
 }
 
 Download_Result :: struct {
@@ -505,6 +568,7 @@ Download_Result :: struct {
 	downloaded: u64,
 	durable: bool,
 	restarts: int, // rounds that followed the first one
+	checksum: Checksum_Seen, // what the option of the same name compared
 }
 
 download_result_destroy :: proc(r: ^Download_Result, allocator: mem.Allocator) {
@@ -555,7 +619,8 @@ download_file_round :: proc(
 ) -> (res: Download_Result, err: Error) {
 	// 1. HEAD with the optional condition. A 304 leaves no stage.
 	head: Run_Info
-	meta, he := head_object_info(c, bucket, key, opts.if_none_match, fail, &head)
+	sum := Stage_Checksum{asked = opts.checksum && opts.range == nil}
+	meta, he := head_object_info(c, bucket, key, opts.if_none_match, fail, &head, &sum.stated if sum.asked else nil)
 	if he != .None { return {}, he }
 	committed := false
 	defer if !committed { object_meta_destroy(&meta, c.allocator) }
@@ -575,10 +640,10 @@ download_file_round :: proc(
 	if length > u64(max(i64)) { return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0) }
 
 	durable := false
-	e := download_single(c, bucket, key, dest, &meta, first, length, want_range, nil, opts.durable, &durable, fail)
+	e := download_single(c, bucket, key, dest, &meta, first, length, want_range, nil, &sum, opts.durable, &durable, fail)
 	if e != .None { return {}, e }
 	committed = true
-	return Download_Result{meta = meta, downloaded = length, durable = durable}, .None
+	return Download_Result{meta = meta, downloaded = length, durable = durable, checksum = sum.seen}, .None
 }
 
 @(private)
@@ -589,6 +654,7 @@ download_single :: proc(
 	first, length: u64,
 	want_range: bool,
 	check: ^Parallel_Options,
+	sum: ^Stage_Checksum,
 	durable: bool,
 	flushed: ^bool,
 	fail: ^Failure,
@@ -649,8 +715,8 @@ download_single :: proc(
 	defer http.response_destroy(&r)
 	if r.count != length { return set_fail(c, fail, .Get_Object, .Invalid_Response, r.head.status, "", "", info.attempts, info.retries) }
 
-	if check != nil {
-		if verify_error := verify_download_stage(&sink.st, length, check, c, fail, r.head.status, info.attempts, info.retries); verify_error != .None {
+	if check != nil || sum.asked {
+		if verify_error := verify_download_stage(&sink.st, length, check, sum, c, fail, r.head.status, info.attempts, info.retries); verify_error != .None {
 			return verify_error
 		}
 	}

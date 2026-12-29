@@ -4,6 +4,8 @@ import "core:c"
 import "core:mem"
 import "core:strings"
 import "core:sync"
+import "../sigv4"
+import "checksum"
 import "parts"
 
 Parallel_Result :: struct {
@@ -15,6 +17,7 @@ Parallel_Result :: struct {
 	restarts: int, // rounds that followed the first one
 	reused: u64, // bytes that `resume` took from an earlier call or round
 	leftover: bool, // published, but a file of `resume` could not be removed
+	checksum: Checksum_Seen, // what the option of the same name compared
 }
 
 parallel_result_destroy :: proc(r: ^Parallel_Result, allocator: mem.Allocator) {
@@ -41,7 +44,8 @@ download_parallel_round :: proc(
 ) -> (Parallel_Result, Error) {
 	if download_cancelled(o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
 	head: Run_Info
-	meta, head_error := head_object_info(c, bucket, key, o.if_none_match, fail, &head)
+	sum := Stage_Checksum{asked = o.checksum && o.range == nil}
+	meta, head_error := head_object_info(c, bucket, key, o.if_none_match, fail, &head, &sum.stated if sum.asked else nil)
 	if head_error != .None { return {}, head_error }
 	published := false
 	defer if !published { object_meta_destroy(&meta, c.allocator) }
@@ -66,14 +70,15 @@ download_parallel_round :: proc(
 	if use_parts(length, o^) {
 		span := parts.Span{first = first, length = length, size = o.part_size}
 		res.parts = parts.count(span)
-		e = download_parts(c, bucket, key, dest, &meta, o, span, &res, kept, meter, fail)
+		e = download_parts(c, bucket, key, dest, &meta, o, &sum, span, &res, kept, meter, fail)
 	} else {
-		e = download_single(c, bucket, key, dest, &meta, first, length, ranged, o, o.durable, &res.durable, fail)
+		e = download_single(c, bucket, key, dest, &meta, first, length, ranged, o, &sum, o.durable, &res.durable, fail)
 		if e == .None { meter_report(meter, length, length, length) }
 	}
 	if e != .None { return {}, e }
 	published = true
 	res.meta = meta
+	res.checksum = sum.seen
 	return res, .None
 }
 
@@ -89,26 +94,46 @@ download_cancel_failure :: proc(c: ^Client, fail: ^Failure, status, attempts, re
 	return e
 }
 
+// Stage_Checksum is one round of a download with `checksum`: what the HEAD stated, and what became of it.
+@(private)
+Stage_Checksum :: struct {
+	asked:  bool, // else the rest stays zero
+	stated: Stated,
+	seen:   Checksum_Seen,
+}
+
 // Shared by both download paths. No work on the stage remains after this
 // check except publication. The caller keeps responsibility for discarding it.
+// opts is nil for a call without them. The file is hashed once, for both values.
 @(private)
 verify_download_stage :: proc(
-	stage: ^Stage, length: u64, opts: ^Parallel_Options, c: ^Client, fail: ^Failure, status, attempts, retries: int,
-	mismatch: ^bool = nil,
+	stage: ^Stage, length: u64, opts: ^Parallel_Options, sum: ^Stage_Checksum, c: ^Client, fail: ^Failure,
+	status, attempts, retries: int, mismatch: ^bool = nil,
 ) -> Error {
 	got, e := stage_length(stage)
 	if e == .None && got != length { e = .Invalid_Response }
 	if e != .None { return set_fail(c, fail, .Get_Object, e, status, "", "", attempts, retries) }
-	if expected, has := opts.expected_sha256.?; has {
-		digest, hash_error := stage_sha256(stage, length, opts)
+	expected, has := "", false
+	if opts != nil { expected, has = opts.expected_sha256.? }
+	digest: [64]u8
+	if has || sum.stated.said == .Whole {
+		hash_error: Error
+		digest, hash_error = stage_sha256(stage, length, opts)
 		if hash_error == .Invalid_Input { return download_cancel_failure(c, fail, status, attempts, retries) }
 		if hash_error != .None { return set_fail(c, fail, .Get_Object, hash_error, status, "", "", attempts, retries) }
-		if string(digest[:]) != expected {
-			if mismatch != nil { mismatch^ = true }
-			e = set_fail(c, fail, .Get_Object, .Invalid_Response, status, "", "", attempts, retries)
-			if fail != nil { fail.digest_mismatch = true }
-			return e
-		}
+	}
+	verdict := checksum.Verdict.None_Sent
+	right := true
+	if sum.asked {
+		verdict = checksum.judge(sum.stated.said, digest == sigv4.digest_hex(sum.stated.digest))
+		sum.seen, right = checksum_seen(verdict)
+	}
+	differs := has && string(digest[:]) != expected || verdict == .Differs
+	if differs || !right {
+		if mismatch != nil { mismatch^ = differs }
+		e = set_fail(c, fail, .Get_Object, .Invalid_Response, status, "", "", attempts, retries)
+		if fail != nil { fail.digest_mismatch = differs }
+		return e
 	}
 	if download_cancelled(opts) { return download_cancel_failure(c, fail, status, attempts, retries) }
 	return .None
@@ -172,8 +197,8 @@ report_received :: proc(workers: ^Part_Group) {
 // every worker has been joined.
 @(private = "file")
 download_parts :: proc(
-	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, span: parts.Span,
-	res: ^Parallel_Result, kept: ^bool, meter: ^Meter, fail: ^Failure,
+	c: ^Client, bucket, key, dest: string, meta: ^Object_Meta, opts: ^Parallel_Options, sum: ^Stage_Checksum,
+	span: parts.Span, res: ^Parallel_Result, kept: ^bool, meter: ^Meter, fail: ^Failure,
 ) -> Error {
 	target, e := build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if e != .None { return set_fail(c, fail, .Get_Object, e, 0, "", "", 0) }
@@ -205,7 +230,7 @@ download_parts :: proc(
 		})}
 	}
 	mismatch := false
-	e = run_parts(&group, &files, &stage, opts, res, &mismatch, fail)
+	e = run_parts(&group, &files, &stage, opts, sum, res, &mismatch, fail)
 	clean := true
 	if files.active {
 		kept^, clean = resume_end(&files, &stage, mismatch)
@@ -221,8 +246,8 @@ download_parts :: proc(
 // run_parts returns when every worker has been joined. The caller ends the stage.
 @(private = "file")
 run_parts :: proc(
-	group: ^Download_Group, files: ^Resume, stage: ^Stage, opts: ^Parallel_Options, res: ^Parallel_Result, mismatch: ^bool,
-	fail: ^Failure,
+	group: ^Download_Group, files: ^Resume, stage: ^Stage, opts: ^Parallel_Options, sum: ^Stage_Checksum, res: ^Parallel_Result,
+	mismatch: ^bool, fail: ^Failure,
 ) -> Error {
 	c := group.client
 	join_part_workers(group, {
@@ -231,7 +256,7 @@ run_parts :: proc(
 	})
 	res.reused = group.reused // every worker has been joined
 	if e := part_group_end(group, group.span, fail); e != .None { return e }
-	if e := verify_download_stage(stage, group.span.length, opts, c, fail, 206, 0, 0, mismatch); e != .None { return e }
+	if e := verify_download_stage(stage, group.span.length, opts, sum, c, fail, 206, 0, 0, mismatch); e != .None { return e }
 	// Somebody removed or replaced the files by hand: what would be renamed is not what was filled.
 	if files.active && !resume_ours(files, stage) { return set_fail(c, fail, .Get_Object, .File_Io, 206, "", "", 0) }
 	return promote_download(c, stage, fail, 206, 0, 0, &res.durable)

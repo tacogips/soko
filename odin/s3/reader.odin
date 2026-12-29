@@ -98,7 +98,7 @@ reader_open :: proc(
 	n.target, e = build_target(c.parts, c.addressing, bucket, key, nil, c.allocator)
 	if e != .None { return reader_fail(c, fail, e) }
 	head: Run_Info
-	n.meta, e = head_object_info(c, bucket, key, nil, fail, &head)
+	n.meta, e = head_object_info(c, bucket, key, nil, fail, &head, nil)
 	if e != .None { return e }
 	if !n.meta.has_length || !n.meta.has_etag || n.meta.etag_weak {
 		return set_fail(c, fail, .Head_Object, .Invalid_Response, n.meta.status, "", "", head.attempts, head.retries)

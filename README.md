@@ -228,6 +228,30 @@ The stored bodies are not encrypted. Only answers with a strong ETag and at most
 own entry, so a new session token starts anew. See the
 [design and its limits](docs/migration/soko-local-cache.md).
 
+## A SHA-256 that the server keeps
+
+With `checksum` a PUT also sends the SHA-256 of the bytes as `x-amz-checksum-sha256`. The
+server compares it and keeps it with the object. A later read with `checksum` compares the
+bytes with it, also in another program that never knew the hash.
+
+```odin
+p, e := s3.put_object_file(&c, bucket, key, path, fail = &f, checksum = true)
+defer s3.put_result_destroy(&p, c.allocator)
+if e == .None && !p.checksum_confirmed { warn("the server did not state the value") }
+
+r, de := s3.download_file(&c, bucket, key, dest, {checksum = true}, &f)
+defer s3.download_result_destroy(&r, c.allocator)
+if de == .None && r.checksum != .Verified { warn("nothing was compared", r.checksum) }
+```
+
+Other bytes than the stated ones are an `Invalid_Response` with `digest_mismatch`: you get no
+bytes, and an existing file stays. **A success alone does not mean that something was compared.** Read
+`checksum` of the result: `None_Sent` says that the server stated no SHA-256, `Not_Whole` that
+its value is not one of the whole object, as after an upload in parts. The option exists for
+`put_object_bytes`, `put_object_file`, `get_object_bytes`, `download_file` and
+`download_file_parallel`. With a range it does nothing (`Not_Checked`). A file is read once more
+before it is published. See the [design and its limits](docs/migration/soko-checksum-headers.md).
+
 ## Presigned URLs
 
 `s3.presign_object` returns a URL with which any program can make one kind of

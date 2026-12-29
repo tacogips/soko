@@ -26,6 +26,8 @@ Parallel_Options :: struct {
 	resume: bool,
 	progress: Transfer_Progress,
 	progress_user: rawptr, // lifetime: borrowed from the caller for the download
+	// Compare the file with the SHA-256 that the server states for the object; without a range only.
+	checksum: bool,
 }
 
 @(private)

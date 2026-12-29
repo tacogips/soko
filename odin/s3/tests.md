@@ -119,7 +119,7 @@ mise exec -- bin/raven verify odin/s3
 
 ## Coverage limits
 
-Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the digit step, range resolution, the text of a `Content-Range`, the date conversions, the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, the framing and the file rule of a resumed one, the lengths and the decision of the cache directory, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
+Lean proofs cover range resolution, the budget guard, the decimal parse step and, for a model, the exchange bound; on extracted code they cover the digit step, range resolution, the text of a `Content-Range`, the date conversions, the retry and restart policy, the budgets and decision of the page walk, the parts and scheduler of a parallel download, the framing and the file rule of a resumed one, the lengths and the decision of the cache directory, the text and the verdict of a stated SHA-256, and the evidence rule for writes. The Quint models cover control flow, and the replay checks each signature with the signer itself, which the Python fixture checks independently. Neither covers parsing, TLS or file-system behavior.
 
 ## Durable downloads
 
@@ -179,6 +179,16 @@ answers and allocation sweeps.
 - `partial/partial_test.odin`: numbers read back, the lengths at the end of `u64`, and the whole table of `after_get`.
 - `replay_cache/replay_test.odin`: 19 checked-in traces of `specs/cache.qnt`, each one a series of real calls on a real directory; every prefix of them; six wrong worlds that must be caught in a named field; wrong expected values; damaged traces.
 - `tests/signing/cache.py` with `tests/cache`: one program for each call, other tokens and scopes, a range, a replaced object, a program that is killed beside its stage, a server that is gone, and a search of the files for secrets.
+
+## Checksum headers
+
+- `stated_sha256_test.odin` (`test:storage`): the text of five digests from Python; every byte value at each place of a digest and of a text, and lengths 0 to 50; 28 lists of headers; both PUTs with a repeat, seven answers and a refusal; the three reads for nine ways to state a value, for ten bytes and for none, with and without the option and the details; every byte damaged; ranges; the hash of the caller beside the stated one; kept parts; the value of a new round; cancel during the hash; an allocation sweep over all five calls.
+
+`mise run test:checksum` runs the parts outside this package:
+
+- `checksum/checksum_test.odin`: all 64 letters and 256 bytes, groups with numbers written by hand, and the whole table of `hear` and `judge`.
+- `replay_checksum/replay_test.odin`: 18 checked-in traces of `specs/checksum.qnt`, each one a real call; every prefix of them; six wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+- `tests/signing/checksum.py` with `tests/checksum`: an object of 20,000,003 bytes stored and read by all calls, one bit changed on the server, a value of parts, a broken one, none, and a PUT that the server refuses.
 
 ## Presigned URLs and buckets
 

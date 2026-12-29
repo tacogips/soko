@@ -198,7 +198,7 @@ download :: proc(c: ^Client, call: Call, dest: string, o: Parallel_Options, fail
 		r, e := download_parallel_limits(c, "example-bucket", "book", dest, o, 1, fail)
 		return {r.meta, r.downloaded, r.parts, r.verified, r.durable, r.restarts}, e
 	}
-	r, e := download_file(c, "example-bucket", "book", dest, {o.range, o.if_none_match, o.max_bytes, o.durable, o.restarts}, fail)
+	r, e := download_file(c, "example-bucket", "book", dest, {o.range, o.if_none_match, o.max_bytes, o.durable, o.restarts, o.checksum}, fail)
 	return {r.meta, r.downloaded, 0, false, r.durable, r.restarts}, e
 }
 

@@ -57,6 +57,7 @@ File_Snapshot :: struct {
 	length: u64,
 	digest: [64]u8, // lowercase hex
 	source_changed: bool, // set with File_Io when the source changed while it was copied
+	sha256: sigv4.Digest, // the same hash as digest
 }
 
 Snapshot_Step :: enum {
@@ -188,7 +189,8 @@ snapshot_file :: proc(
 		snap.source_changed = true
 		return snap, .File_Io
 	}
-	snap.digest = sigv4.digest_hex(sigv4.sha256_final(&hash))
+	snap.sha256 = sigv4.sha256_final(&hash)
+	snap.digest = sigv4.digest_hex(snap.sha256)
 	snap.fd = fd
 	snap.length = size
 	return snap, .None

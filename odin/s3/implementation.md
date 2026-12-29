@@ -112,6 +112,18 @@ the stage cannot be removed because `cache_clear` took it, that is `Write_Failed
 `replay_cache` runs each trace of `specs/cache.qnt` in one directory. A program that dies before the rename is
 played by a rename and a removal that both fail, because this leaves the same files.
 
+## Checksum headers
+
+`stated_sha256.odin` writes and reads the Base64 text and reduces the headers of an answer to `Stated`, which
+holds no string. The rules are `checksum/`. `put_finish` compares before it copies the ETag, so nothing has to
+be released after a mismatch. `get_bytes` hashes the body only if a value for the whole object is stated. For
+files `Stage_Checksum` belongs to one round: `head_object_info` fills `stated`, and `verify_download_stage`
+hashes the stage once for it and for `expected_sha256`, and sets `seen`. The call reports `seen` only after the
+file was published. `rounds_next` repeats a 412 only, so a mismatch ends the call.
+
+`replay_checksum` runs each trace of `specs/checksum.qnt` as one real call. The hashes of its
+objects are constants from Python, so a mistake in the client cannot hide in them.
+
 ## Create-only upload and progress
 
 `upload_condition.odin` holds the rules: `refusal_of` reads a complete answer, `refused` makes it
@@ -168,6 +180,7 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `resume.odin`, `partial_id.odin` | The files, the lock and the hashes of a download that a later call goes on with; `download_discard`. |
 | `cache.odin`, `cache_entry.odin` | The cache directory: open, clear, the cached GET; the name and the file of one entry. |
 | `partial/` | The proved numbers and rules of such a download and of the cache directory. |
+| `stated_sha256.odin`, `checksum/` | The SHA-256 that a server keeps with an object: its text, the headers of an answer; the proved rules. |
 | `upload_condition.odin` | Create-only uploads: the header, the refusals and the effect of a write. |
 | `progress/`, `transfer_progress.odin` | The proved rule for reported counts, and the meter that calls the hook. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
@@ -182,7 +195,7 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry and restart policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload, the batch delete and the local cache. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload, the batch delete, the local cache and the checksum headers. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 
