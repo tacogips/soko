@@ -16,10 +16,13 @@ See the independent [review](review.md) and local `.raven/co-fullmp-r2.log`.
 | --- | --- |
 | `odin/s3/multipart_plan.odin` | Frozen public declarations, `plan_upload`, `part_extent`, and the pure controller (`Ctl`, `ctl_init`, `ctl_apply`, `ctl_safe`). No I/O, no allocation after `ctl_init`. |
 | `odin/s3/multipart_wire.odin` | Fixed query forms, opaque upload id validation and one-time encoding, ETag and completion evidence, classification of one attempt into the controller's `Xfer_Result`, completion XML assembly. |
-| `odin/s3/multipart.odin` (`#+build darwin`) | `upload_file`, `upload_reader`, source reading and hashing, slots, bounded worker threads, create/part/complete/abort exchanges, final result and failure assembly. |
+| `odin/s3/multipart.odin` (`#+build darwin`) | `upload_file`, `upload_reader`, source reading and hashing, slots, bounded worker threads, final result and failure assembly. |
+| `odin/s3/multipart_requests.odin` | The create, part, completion, abort and single PUT requests, their repeats and the events for the controller. |
+| `odin/s3/upload_bytes.odin` | `upload_bytes`: the same machine fed from the caller's memory. |
+| `odin/s3/layout/`, `odin/s3/parts/` | The proved arithmetic of the plan and of the parts. |
 | `odin/s3/client.odin` (edit) | Added `Attempt_Info`, `run_once` (one signed attempt, replay disabled, transport entry reported separately from the attempt count) and `client_sleep`, all `@(private = "package")`. `run_once` rechecks signed mode, credentials and the operation's capability before the clock, signer or transport (round 2). No existing declaration or behavior changed. |
 | `odin/s3/multipart_test.odin` | Core tests. |
-| `odin/s3/multipart/Upload.lean` | Standalone proofs of the pure arithmetic. |
+| `odin/s3/multipart/Upload.lean` | A model of the reader fill, with proofs about a second copy of the arithmetic. |
 | `odin/s3/multipart/upload.qnt` | Quint model of the controller. |
 | `odin/s3/multipart/replay/` | Replay driver that applies ITF traces to the real `Ctl`. `decode.odin` reads them strictly with `quint-odin`; `raven verify` generates them. |
 

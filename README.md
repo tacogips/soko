@@ -75,8 +75,21 @@ is silent. See the [design and its limits](docs/migration/soko-parallel-download
 
 ## Uploads in parts
 
-`s3.upload_file` and `s3.upload_reader` send a small source with one PUT and a
-larger one in parts. Set `create_only` in `Upload_Options` to make an object
+`s3.upload_file`, `s3.upload_bytes` and `s3.upload_reader` send a small source with
+one PUT and a larger one in parts. A file and bytes go up with several parts at the same
+time, a reader with one after the other. `upload_bytes` sends pieces of your memory
+without a copy, so it ignores `max_buffer_bytes`. Do not change the bytes before it
+returns: a change is not detected.
+
+```odin
+opts := s3.default_upload_options() // parts of 8 MiB, at most 8 at the same time
+opts.create_only = true
+r, f := s3.upload_bytes(&c, bucket, key, data, opts)
+defer s3.put_result_destroy(&r, c.allocator)
+if f.err != .None { report(f.err, f.refusal, f.effect) }
+```
+
+See the [design and its limits](docs/migration/soko-upload-bytes.md). Set `create_only` in `Upload_Options` to make an object
 only if none is there. The request that makes the object, the PUT or the
 completion, then carries `If-None-Match: *`, also when it is repeated.
 `Upload_Failure` reports two facts:

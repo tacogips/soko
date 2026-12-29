@@ -7,32 +7,32 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
-import "../../vendor/odin-http-client/odin/http"
-import "../s3xml"
 import "../sigv4"
 
 // Bounded multipart upload driver (odin/s3/multipart/design.md). The
 // coordinator thread reads the source, hashes it in order and dispatches
 // parts; at most `workers` joined threads send parts. Every state change goes
 // through the pure controller (multipart_plan.odin) under one mutex. Workers
-// own attempt-local gates and responses and only hand back copied tags.
+// own attempt-local gates and responses and only hand back copied tags. The
+// requests are in multipart_requests.odin; upload_bytes.odin feeds the same
+// machine from the caller's memory.
 
-@(private = "file")
+@(private)
 Slot_State :: enum u8 {
 	Free,
 	Ready,
 	Running,
 }
 
-@(private = "file")
+@(private)
 Slot :: struct {
-	buf:   []u8,
+	buf:   []u8, // owned by the upload; for Upload_Source.Bytes a borrowed piece of Upload_Input.data
 	n:     int,
 	part:  u32,
 	state: Slot_State,
 }
 
-@(private = "file")
+@(private)
 Fail_Rec :: struct {
 	set:      bool,
 	err:      Error,
@@ -43,7 +43,23 @@ Fail_Rec :: struct {
 	retries:  int,
 }
 
-@(private = "file")
+@(private)
+Upload_Source :: enum u8 {
+	File,
+	Reader, // the length is unknown
+	Bytes,
+}
+
+// Upload_Input is what the caller gave. Only the field that `source` names is used.
+@(private)
+Upload_Input :: struct {
+	source: Upload_Source,
+	path:   string,
+	reader: Upload_Reader,
+	data:   []u8, // lifetime: borrowed from the caller until every worker was joined
+}
+
+@(private)
 Mp :: struct {
 	cl:           ^Client,
 	opts:         Upload_Options,
@@ -55,6 +71,7 @@ Mp :: struct {
 	ct_n:         int,
 	refusal:      Upload_Refusal, // coordinator only
 	meter:        Meter, // coordinator only
+	heard_acked:  u64, // coordinator only: the acked_bytes that report_acked read last
 	plan:         Upload_Plan,
 	ctl:          Ctl,
 	have_ctl:     bool,
@@ -73,9 +90,8 @@ Mp :: struct {
 	total:        u64,
 	fd:           c.int,
 	fd_open:      bool,
-	is_file:      bool,
-	size:         u64,
-	reader:       Upload_Reader,
+	from:         Upload_Input,
+	size:         u64, // of a file or of bytes
 	src_eof:      bool,
 	cancel_seen:  bool,
 	threads:      [MAX_UPLOAD_CONCURRENCY]^thread.Thread,
@@ -92,24 +108,24 @@ Mp :: struct {
 // upload_file uploads one regular file. The file is opened once, sized from
 // that handle and never reopened by path.
 upload_file :: proc(c_: ^Client, bucket, key, path: string, opts: Upload_Options) -> (Put_Result, Upload_Failure) {
-	return upload_impl(c_, bucket, key, path, {}, true, opts, PROD_LIMITS)
+	return upload_impl(c_, bucket, key, {source = .File, path = path}, opts, PROD_LIMITS)
 }
 
 // upload_reader uploads a borrowed reader of unknown length. The reader is
 // never closed, seeked or replayed.
 upload_reader :: proc(c_: ^Client, bucket, key: string, reader: Upload_Reader, opts: Upload_Options) -> (Put_Result, Upload_Failure) {
-	return upload_impl(c_, bucket, key, "", reader, false, opts, PROD_LIMITS)
+	return upload_impl(c_, bucket, key, {source = .Reader, reader = reader}, opts, PROD_LIMITS)
 }
 
 // Package-private variants with reduced protocol limits for tests.
 @(private = "package")
 upload_file_limits :: proc(c_: ^Client, bucket, key, path: string, opts: Upload_Options, lim: Plan_Limits) -> (Put_Result, Upload_Failure) {
-	return upload_impl(c_, bucket, key, path, {}, true, opts, lim)
+	return upload_impl(c_, bucket, key, {source = .File, path = path}, opts, lim)
 }
 
 @(private = "package")
 upload_reader_limits :: proc(c_: ^Client, bucket, key: string, reader: Upload_Reader, opts: Upload_Options, lim: Plan_Limits) -> (Put_Result, Upload_Failure) {
-	return upload_impl(c_, bucket, key, "", reader, false, opts, lim)
+	return upload_impl(c_, bucket, key, {source = .Reader, reader = reader}, opts, lim)
 }
 
 // ---------------------------------------------------------------- helpers
@@ -119,20 +135,20 @@ pre_fail :: proc(e: Error) -> Upload_Failure {
 	return Upload_Failure{err = e, stage = .Validate}
 }
 
-@(private = "file")
+@(private)
 rec_locked :: proc(m: ^Mp, e: Error, stage: Upload_Stage, part: u32, status, attempts, retries: int) {
 	if m.rec.set { return }
 	m.rec = Fail_Rec{set = true, err = e, stage = stage, part = part, status = status, attempts = attempts, retries = retries}
 }
 
-@(private = "file")
+@(private)
 rec_fail :: proc(m: ^Mp, e: Error, stage: Upload_Stage, part: u32, status, attempts, retries: int) {
 	sync.mutex_lock(&m.mu)
 	rec_locked(m, e, stage, part, status, attempts, retries)
 	sync.mutex_unlock(&m.mu)
 }
 
-@(private = "file")
+@(private)
 ctl_do :: proc(m: ^Mp, ev: Ctl_Event) -> bool {
 	sync.mutex_lock(&m.mu)
 	ok := ctl_apply(&m.ctl, ev)
@@ -142,7 +158,7 @@ ctl_do :: proc(m: ^Mp, ev: Ctl_Event) -> bool {
 
 // local_fail records the primary cause and moves the controller to its
 // failure path (Ready or Parts only).
-@(private = "file")
+@(private)
 local_fail :: proc(m: ^Mp, e: Error, stage: Upload_Stage, part: u32, cause: Ctl_Cause) {
 	sync.mutex_lock(&m.mu)
 	rec_locked(m, e, stage, part, 0, 0, 0)
@@ -150,7 +166,7 @@ local_fail :: proc(m: ^Mp, e: Error, stage: Upload_Stage, part: u32, cause: Ctl_
 	sync.mutex_unlock(&m.mu)
 }
 
-@(private = "file")
+@(private)
 failed_now :: proc(m: ^Mp) -> bool {
 	sync.mutex_lock(&m.mu)
 	f := m.ctl.failed
@@ -162,7 +178,7 @@ failed_now :: proc(m: ^Mp) -> bool {
 // controller. A true result stays true. `idle` marks a poll made while no
 // exchange is pending (after a retry backoff): the controller then stops
 // before the next attempt instead of waiting for an exchange result.
-@(private = "file")
+@(private)
 poll_cancel :: proc(m: ^Mp, idle := false) -> bool {
 	if !m.cancel_seen {
 		if m.opts.cancel == nil { return false }
@@ -186,7 +202,7 @@ poll_cancel :: proc(m: ^Mp, idle := false) -> bool {
 // commit_local reports a proven commit whose local result could not be
 // retained. It overrides any earlier record: the commit is the primary fact
 // and the upload is never rolled back or cleaned up.
-@(private = "file")
+@(private)
 commit_local :: proc(m: ^Mp, e: Error, stage: Upload_Stage, status: int) {
 	sync.mutex_lock(&m.mu)
 	m.rec = Fail_Rec{set = true, err = e, stage = stage, status = status, attempts = m.ctl.attempts, retries = m.ctl.req_retries}
@@ -195,16 +211,17 @@ commit_local :: proc(m: ^Mp, e: Error, stage: Upload_Stage, status: int) {
 }
 
 // report_acked tells the caller about newly acknowledged parts (coordinator thread only).
-@(private = "file")
+@(private)
 report_acked :: proc(m: ^Mp) {
 	if m.meter.call == nil || !m.have_ctl { return }
 	sync.mutex_lock(&m.mu)
 	quiet := m.ctl.failed || m.cancel_seen
 	done, limit, ended := m.ctl.acked_bytes, m.ctl.bytes, m.ctl.eof_seen
 	sync.mutex_unlock(&m.mu)
+	m.heard_acked = done // also when quiet, or wait_done would never wait
 	if quiet { return }
 	total: Maybe(u64)
-	if m.is_file {
+	if m.from.source != .Reader {
 		limit, total = m.size, m.size
 	} else if ended {
 		total = limit
@@ -212,9 +229,11 @@ report_acked :: proc(m: ^Mp) {
 	meter_report(&m.meter, done, limit, total) // not under the mutex: the hook is the caller's
 }
 
+// wait_done sleeps until a part has ended. It returns at once if a part was acknowledged since the
+// last report_acked: no other part may end before the caller hears of it. The caller holds m.mu.
 @(private = "file")
 wait_done :: proc(m: ^Mp) {
-	// The caller holds m.mu.
+	if m.meter.call != nil && m.ctl.acked_bytes != m.heard_acked { return }
 	if m.opts.cancel != nil {
 		_ = sync.cond_wait_with_timeout(&m.done, &m.mu, 5 * time.Millisecond)
 	} else {
@@ -224,7 +243,7 @@ wait_done :: proc(m: ^Mp) {
 
 // acquire_slot returns a free slot owned by the coordinator, or nil once the
 // upload failed.
-@(private = "file")
+@(private)
 acquire_slot :: proc(m: ^Mp) -> ^Slot {
 	for {
 		report_acked(m)
@@ -251,7 +270,7 @@ acquire_slot :: proc(m: ^Mp) -> ^Slot {
 }
 
 // wait_idle blocks until no part is live.
-@(private = "file")
+@(private)
 wait_idle :: proc(m: ^Mp) {
 	for {
 		report_acked(m)
@@ -272,7 +291,7 @@ wait_idle :: proc(m: ^Mp) {
 read_chunk :: proc(m: ^Mp, dst: []u8) -> (n: int, eof: bool, err: Error) {
 	if m.src_eof { return 0, true, .None }
 	if len(dst) == 0 { return 0, false, .None }
-	if m.is_file {
+	if m.from.source == .File {
 		want := min(len(dst), 1 << 20)
 		for {
 			r := sys_read(m.fd, raw_data(dst), uint(want))
@@ -286,7 +305,7 @@ read_chunk :: proc(m: ^Mp, dst: []u8) -> (n: int, eof: bool, err: Error) {
 	}
 	chunk := dst
 	if len(chunk) > READ_SLICE_BYTES { chunk = chunk[:READ_SLICE_BYTES] }
-	k, e, re := m.reader.read(m.reader.user, chunk)
+	k, e, re := m.from.reader.read(m.from.reader.user, chunk)
 	if re != .None { return 0, false, re }
 	if k < 0 || k > len(chunk) { return 0, false, .File_Io }
 	if k == 0 && !e { return 0, false, .File_Io } // stalled source
@@ -318,125 +337,7 @@ close_src :: proc(m: ^Mp) -> bool {
 	return sys_close(m.fd) == 0
 }
 
-// ---------------------------------------------------------------- exchanges
-
-@(private = "file")
-digest_of :: proc(b: []u8) -> [64]u8 {
-	return sigv4.digest_hex(sigv4.sha256(b))
-}
-
-@(private = "file")
-part_target :: proc(m: ^Mp, uri: string) -> Target {
-	return Target{host = m.base.host, path = m.base.path, uri = uri}
-}
-
-// finish_part_ok publishes a copied tag and acknowledges the part.
-@(private = "file")
-finish_part_ok :: proc(m: ^Mp, s: ^Slot, tag: string, attempts, retries: int) {
-	cl := m.cl
-	sync.mutex_lock(&m.mu)
-	defer sync.mutex_unlock(&m.mu)
-	part := s.part
-	if m.tag_bytes + u64(len(tag)) > u64(s3xml.MAX_BYTES) {
-		delete(tag, cl.allocator)
-		rec_locked(m, .Limit, .Part, part, 200, attempts, retries)
-		ctl_apply(&m.ctl, Ctl_Event{op = .Part_Fail, part = part, cause = .Limit})
-	} else if ctl_apply(&m.ctl, Ctl_Event{op = .Part_Ack, part = part}) {
-		m.tags[part - 1] = tag
-		m.tag_bytes += u64(len(tag))
-	} else {
-		delete(tag, cl.allocator)
-		rec_locked(m, .Invalid_Input, .Part, part, 200, attempts, retries)
-	}
-	s.state = .Free
-	sync.cond_broadcast(&m.done)
-}
-
-@(private = "file")
-finish_part_fail :: proc(m: ^Mp, s: ^Slot, e: Error, cause: Ctl_Cause, status, attempts, retries: int) {
-	sync.mutex_lock(&m.mu)
-	defer sync.mutex_unlock(&m.mu)
-	rec_locked(m, e, .Part, s.part, status, attempts, retries)
-	ctl_apply(&m.ctl, Ctl_Event{op = .Part_Fail, part = s.part, cause = cause})
-	s.state = .Free
-	sync.cond_broadcast(&m.done)
-}
-
-// run_part sends one buffered part with the same bytes, session, number and
-// digest on every attempt. Each retry is authorized by the controller.
-@(private = "file")
-run_part :: proc(m: ^Mp, s: ^Slot) {
-	cl := m.cl
-	body := s.buf[:s.n]
-	hex := digest_of(body)
-	uri, ue := wire_uri(m.base.uri, s.part, m.ev.id_enc, cl.allocator)
-	if ue != .None {
-		finish_part_fail(m, s, ue, .Local, 0, 0, 0)
-		return
-	}
-	defer delete(uri, cl.allocator)
-	t := part_target(m, uri)
-	attempts, retries, status := 0, 0, 0
-	for {
-		g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
-		spec := Request_Spec{
-			op = .Put_Object, method = .PUT, target = t, source = body,
-			digest = string(hex[:]), gate = &g,
-		}
-		info: Attempt_Info
-		attempts += 1
-		resp, e := run_once(cl, &spec, &info)
-		status = info.status
-		res := Xfer_Result.Rejected
-		err := e
-		if e == .None {
-			status = resp.head.status
-			tv, ok := part_tag(as_header_pairs_of(&resp))
-			if ok && status == 200 {
-				tg, ce := clone_bytes(transmute([]u8)tv, cl.allocator)
-				http.response_destroy(&resp)
-				if ce == .None {
-					finish_part_ok(m, s, tg, attempts, retries)
-					return
-				}
-				err = ce
-				res = .Local
-			} else {
-				http.response_destroy(&resp)
-				err = .Invalid_Response
-				res = .Rejected
-			}
-		} else {
-			res = classify(e, info, .Part)
-		}
-		if res == .Retryable {
-			if ctl_do(m, Ctl_Event{op = .Part_Retry, part = s.part}) {
-				retries += 1
-				client_sleep(cl, backoff_ms(retries - 1))
-				// Only the coordinator may call the cancellation hook; a worker
-				// observes cancellation and sibling failures through the
-				// controller. Either stops the retry before another PUT.
-				if !m.threaded { poll_cancel(m) }
-				if failed_now(m) {
-					finish_part_fail(m, s, err, .Local, status, attempts, retries)
-					return
-				}
-				continue
-			}
-			finish_part_fail(m, s, err, .Exhausted, status, attempts, retries)
-			return
-		}
-		cause := Ctl_Cause.Rejected
-		if res == .Local { cause = .Local }
-		finish_part_fail(m, s, err, cause, status, attempts, retries)
-		return
-	}
-}
-
-@(private = "file")
-as_header_pairs_of :: proc(r: ^http.Response) -> []Header_Pair {
-	return as_pairs(r.head.fields)
-}
+// ---------------------------------------------------------------- workers
 
 @(private = "file")
 worker_main :: proc(data: rawptr) {
@@ -483,7 +384,7 @@ run_inline :: proc(m: ^Mp) {
 	}
 }
 
-@(private = "file")
+@(private)
 dispatch :: proc(m: ^Mp, s: ^Slot, part: u32, n: int, eof, carry_next: bool) -> bool {
 	sync.mutex_lock(&m.mu)
 	ok := ctl_apply(&m.ctl, Ctl_Event{op = .Dispatch, part = part, n = u64(n), flag = eof, flag2 = carry_next})
@@ -504,7 +405,7 @@ dispatch :: proc(m: ^Mp, s: ^Slot, part: u32, n: int, eof, carry_next: bool) -> 
 	return ok
 }
 
-@(private = "file")
+@(private)
 start_workers :: proc(m: ^Mp) -> bool {
 	m.threaded = true
 	for _ in 0 ..< m.plan.workers {
@@ -536,250 +437,6 @@ stop_workers :: proc(m: ^Mp) {
 	m.threaded = false
 }
 
-// sleep_retry waits before the next attempt of a non-part request.
-@(private = "file")
-sleep_retry :: proc(m: ^Mp) {
-	client_sleep(m.cl, backoff_ms(m.ctl.req_retries - 1))
-}
-
-@(private = "file")
-note_request_failure :: proc(m: ^Mp, e: Error, stage: Upload_Stage, status: int) {
-	rec_fail(m, e, stage, 0, status, m.ctl.attempts, m.ctl.req_retries)
-}
-
-// commit_headers gives the extra headers of the request that makes the object. The condition is
-// always there with create_only, also on a repeat.
-@(private = "file")
-commit_headers :: proc(m: ^Mp, content_type: bool) -> []sigv4.Header {
-	from := 0 if content_type else m.ct_n
-	return m.ct[from:m.ct_n + (1 if m.opts.create_only else 0)]
-}
-
-// do_single sends the buffered body as one PUT.
-@(private = "file")
-do_single :: proc(m: ^Mp, body: []u8) {
-	cl := m.cl
-	m.stage = .Put
-	hex := digest_of(body)
-	for {
-		g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
-		spec := Request_Spec{
-			op = .Put_Object, method = .PUT, target = m.base, extra = commit_headers(m, true), source = body,
-			digest = string(hex[:]), gate = &g,
-		}
-		info: Attempt_Info
-		resp, e := run_once(cl, &spec, &info)
-		res := Xfer_Result.Lost
-		err := e
-		status := info.status
-		if e == .None {
-			status = resp.head.status
-			p, r, pe := eval_single(cl, &resp)
-			http.response_destroy(&resp)
-			res = r
-			err = pe
-			if r == .Ok && pe == .None {
-				m.single = p
-				m.single.size = u64(len(body))
-				m.single.sha256 = hex
-			}
-		} else {
-			res = classify(e, info, .Single)
-			if m.opts.create_only { m.refusal = refusal_of_failure(&info) }
-		}
-		res, err = refused(m.refusal, res, err)
-		if res == .Ok && err != .None {
-			// The PUT is proven but its tag could not be retained.
-			commit_local(m, err, .Put, status)
-			return
-		}
-		// Cancellation is observed before a retry is authorized.
-		if res == .Retryable { poll_cancel(m) }
-		ctl_do(m, Ctl_Event{op = .Single_Result, res = res})
-		sync.mutex_lock(&m.mu)
-		again := res == .Retryable && m.ctl.phase == .Single_Put
-		sync.mutex_unlock(&m.mu)
-		if res != .Ok && !again { note_request_failure(m, err, .Put, status) }
-		if res == .Ok { meter_report(&m.meter, m.single.size, m.single.size, m.single.size) }
-		if again {
-			sleep_retry(m)
-			// Cancellation during the backoff stops before the next attempt.
-			if poll_cancel(m, true) { return }
-			continue
-		}
-		return
-	}
-}
-
-// do_create sends CreateMultipartUpload; true when a trustworthy id is armed.
-@(private = "file")
-do_create :: proc(m: ^Mp) -> bool {
-	cl := m.cl
-	m.stage = .Create
-	uri, ue := wire_uri(m.base.uri, 0, "", cl.allocator)
-	if ue != .None {
-		ctl_do(m, Ctl_Event{op = .Create_Result, res = .Local})
-		rec_fail(m, ue, .Create, 0, 0, 0, 0)
-		return false
-	}
-	defer delete(uri, cl.allocator)
-	t := part_target(m, uri)
-	for {
-		g := Gate{op = .Put_Object, max_memory = min(cl.max_resp, u64(s3xml.MAX_BYTES))}
-		spec := Request_Spec{
-			op = .Put_Object, method = .POST, target = t, extra = m.ct[:m.ct_n],
-			digest = EMPTY_SHA256_HEX, gate = &g,
-		}
-		info: Attempt_Info
-		resp, e := run_once(cl, &spec, &info)
-		res := Xfer_Result.Lost
-		err := e
-		status := info.status
-		ev: Create_Evidence
-		if e == .None {
-			status = resp.head.status
-			ev, res, err = eval_create(cl, &resp, m.bucket, m.key, m.base.uri)
-			http.response_destroy(&resp)
-		} else {
-			res = classify(e, info, .Create)
-		}
-		if res == .Ok {
-			m.ev = ev
-			m.have_ev = true
-		}
-		// Cancellation is observed before a retry is authorized.
-		if res == .Retryable { poll_cancel(m) }
-		ctl_do(m, Ctl_Event{op = .Create_Result, res = res})
-		sync.mutex_lock(&m.mu)
-		again := res == .Retryable && m.ctl.phase == .Creating
-		armed := m.ctl.session == .Armed
-		sync.mutex_unlock(&m.mu)
-		if res != .Ok && !again { note_request_failure(m, err, .Create, status) }
-		if res == .Ok && err != .None {
-			// The session exists and is armed, but the upload cannot go on
-			// (its longest part target does not fit). Clean up through the
-			// controller instead of reporting a no-effect failure.
-			local_fail(m, err, .Create, 0, .Limit)
-			return false
-		}
-		if again {
-			sleep_retry(m)
-			// Cancellation during the backoff stops before the next attempt.
-			if poll_cancel(m, true) { return false }
-			continue
-		}
-		return armed && !failed_now(m)
-	}
-}
-
-// do_complete commits the upload from the ordered, acknowledged tags.
-@(private = "file")
-do_complete :: proc(m: ^Mp) {
-	cl := m.cl
-	m.stage = .Complete
-	if poll_cancel(m) { return }
-	xml, xe := build_complete_xml(cl, m.tags[:m.ctl.issued])
-	if xe != .None {
-		local_fail(m, xe, .Complete, 0, .Local)
-		return
-	}
-	defer delete(xml, cl.allocator)
-	hex := digest_of(xml)
-	if !ctl_do(m, Ctl_Event{op = .Begin_Complete}) {
-		local_fail(m, .Invalid_Input, .Complete, 0, .Local)
-		return
-	}
-	t := part_target(m, m.ev.abort_uri) // same ?uploadId= form
-	for {
-		g := Gate{op = .Put_Object, max_memory = min(cl.max_resp, u64(s3xml.MAX_BYTES))}
-		spec := Request_Spec{
-			op = .Put_Object, method = .POST, target = t, extra = commit_headers(m, false), source = xml,
-			digest = string(hex[:]), gate = &g,
-		}
-		info: Attempt_Info
-		resp, e := run_once(cl, &spec, &info)
-		res := Xfer_Result.Lost
-		err := e
-		status := info.status
-		if e == .None {
-			status = resp.head.status
-			ev: Commit_Evidence
-			ev, res, err = eval_complete(cl, &resp, m.bucket, m.key)
-			http.response_destroy(&resp)
-			if res == .Ok && err == .None { m.commit = ev }
-			if m.opts.create_only { m.refusal = ev.refusal }
-		} else {
-			res = classify(e, info, .Complete)
-			if m.opts.create_only { m.refusal = refusal_of_failure(&info) }
-		}
-		res, err = refused(m.refusal, res, err)
-		if res == .Ok && err != .None {
-			// The commit is proven but its tag could not be retained: no
-			// abort, no rollback claim.
-			commit_local(m, err, .Complete, status)
-			return
-		}
-		// A definitive rejection leaves nothing pending: observe cancellation
-		// before the retry is authorized.
-		if res == .Retryable { poll_cancel(m) }
-		ctl_do(m, Ctl_Event{op = .Complete_Result, res = res})
-		sync.mutex_lock(&m.mu)
-		again := res == .Retryable && m.ctl.phase == .Completing
-		sync.mutex_unlock(&m.mu)
-		if res != .Ok && !again { note_request_failure(m, err, .Complete, status) }
-		if again {
-			sleep_retry(m)
-			// Cancellation during the backoff stops before the next attempt.
-			if poll_cancel(m, true) { return }
-			continue
-		}
-		return
-	}
-}
-
-// do_abort makes the one best-effort signed DELETE of the session. It ignores
-// caller cancellation and is never retried.
-@(private = "file")
-do_abort :: proc(m: ^Mp) {
-	cl := m.cl
-	m.stage = .Abort
-	res := Xfer_Result.Local
-	// Cleanup is only for an armed, validated session, and only while the
-	// controller is in its abort phase. Anything else records a cleanup
-	// failure without sending a mutation.
-	sync.mutex_lock(&m.mu)
-	armed := m.have_ev && len(m.ev.abort_uri) > 0 && m.ctl.phase == .Aborting && m.ctl.session == .Armed
-	sync.mutex_unlock(&m.mu)
-	if !armed {
-		m.abort_err = .Invalid_Input
-		ctl_do(m, Ctl_Event{op = .Abort_Result, res = .Local})
-		return
-	}
-	t := part_target(m, m.ev.abort_uri)
-	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
-	spec := Request_Spec{
-		op = .Put_Object, method = .DELETE, target = t, digest = EMPTY_SHA256_HEX, gate = &g,
-	}
-	info: Attempt_Info
-	resp, e := run_once(cl, &spec, &info)
-	if e == .None {
-		st := resp.head.status
-		m.abort_status = st
-		if st == 204 || (st == 200 && len(resp.body) == 0) {
-			res = .Ok
-		} else {
-			res = .Lost
-			m.abort_err = .Invalid_Response
-		}
-		http.response_destroy(&resp)
-	} else {
-		res = classify(e, info, .Abort)
-		m.abort_err = e
-		m.abort_status = info.status
-	}
-	ctl_do(m, Ctl_Event{op = .Abort_Result, res = res})
-}
-
 // ---------------------------------------------------------------- flows
 
 // flow_single reads up to the threshold, probes one more byte and sends one
@@ -808,7 +465,7 @@ flow_probe :: proc(m: ^Mp) {
 		if eof { m.src_eof = true }
 		extra = k > 0
 	}
-	if m.is_file {
+	if m.from.source == .File {
 		if !close_src(m) {
 			local_fail(m, .File_Io, .Read, 0, .Source_Io)
 			return
@@ -821,7 +478,7 @@ flow_probe :: proc(m: ^Mp) {
 		do_single(m, buf[:n])
 		return
 	}
-	if m.is_file {
+	if m.from.source == .File {
 		// Growth beyond the threshold of a known file: the source changed.
 		rec_fail(m, .Invalid_Input, .Read, 0, 0, 0, 0)
 		ctl_do(m, Ctl_Event{op = .Probe, flag = false})
@@ -989,7 +646,8 @@ mp_destroy :: proc(m: ^Mp) {
 	cl := m.cl
 	stop_workers(m)
 	if m.fd_open { close_src(m) }
-	for s in m.slots { if s.buf != nil { delete(s.buf, cl.allocator) } }
+	// The pieces of Upload_Source.Bytes belong to the caller.
+	if m.from.source != .Bytes { for s in m.slots { if s.buf != nil { delete(s.buf, cl.allocator) } } }
 	if m.slots != nil { delete(m.slots, cl.allocator) }
 	for t in m.tags { if len(t) > 0 { delete(t, cl.allocator) } }
 	if m.tags != nil { delete(m.tags, cl.allocator) }
@@ -1000,22 +658,23 @@ mp_destroy :: proc(m: ^Mp) {
 	if m.have_ctl { ctl_destroy(&m.ctl, cl.allocator) }
 }
 
-// upload_impl is the shared body of both public entry points.
-@(private = "file")
+// upload_impl is the shared body of the public entry points.
+@(private)
 upload_impl :: proc(
 	cl: ^Client,
-	bucket, key, path: string,
-	reader: Upload_Reader,
-	is_file: bool,
-	opts: Upload_Options,
+	bucket, key: string,
+	from: Upload_Input,
+	options: Upload_Options,
 	lim: Plan_Limits,
 ) -> (res: Put_Result, fail: Upload_Failure) {
+	opts := options
+	if from.source == .Bytes { opts.max_buffer_bytes = max(u64) } // there are no buffers
 	// 1. Authorization and static validation precede any source access.
 	if cl == nil || cl.allocator.procedure == nil { return {}, pre_fail(.Invalid_Input) }
 	if cl.auth != .Signed || len(cl.access_key) == 0 || len(cl.secret) == 0 { return {}, pre_fail(.Invalid_Credentials) }
 	if capability_for(.Put_Object) not_in cl.caps { return {}, pre_fail(.Policy_Denied) }
-	if !is_file && reader.read == nil { return {}, pre_fail(.Invalid_Input) }
-	if e := validate_static(opts, lim, !is_file); e != .None { return {}, pre_fail(e) }
+	if from.source == .Reader && from.reader.read == nil { return {}, pre_fail(.Invalid_Input) }
+	if e := validate_static(opts, lim, from.source == .Reader); e != .None { return {}, pre_fail(e) }
 
 	m: Mp
 	m.cl = cl
@@ -1023,8 +682,7 @@ upload_impl :: proc(
 	m.bucket = bucket
 	m.key = key
 	m.lim = lim
-	m.reader = reader
-	m.is_file = is_file
+	m.from = from
 	m.fd = -1
 	m.stage = .Validate
 	m.meter = {call = opts.progress, user = opts.progress_user}
@@ -1049,8 +707,13 @@ upload_impl :: proc(
 
 	// 2. Open the source once and plan from that handle.
 	size: Maybe(u64)
-	if is_file {
-		cp, ce := path_cstr(path, cl.allocator)
+	switch from.source {
+	case .Reader:
+	case .Bytes:
+		m.size = u64(len(from.data))
+		size = m.size
+	case .File:
+		cp, ce := path_cstr(from.path, cl.allocator)
 		if ce != .None { return {}, pre_fail(ce) }
 		fd := sys_open(cp, O_RDONLY | O_CLOEXEC)
 		delete(cp, cl.allocator)
@@ -1072,9 +735,9 @@ upload_impl :: proc(
 	retries := cl.retries
 	if retries < 0 { retries = DEFAULT_RETRIES }
 	cfg := Ctl_Config{
-		mode = plan.mode, known = is_file, size = m.size, part_size = plan.part_size,
+		mode = plan.mode, known = from.source != .Reader, size = m.size, part_size = plan.part_size,
 		part_count = plan.part_count, max_parts = lim.max_parts, workers = plan.workers,
-		retries = retries, needs_check = is_file && plan.mode == .Multipart,
+		retries = retries, needs_check = from.source == .File && plan.mode == .Multipart,
 		create_only = opts.create_only,
 	}
 	if ie := ctl_init(&m.ctl, cfg, cl.allocator); ie != .None { return {}, Upload_Failure{err = ie, stage = .Validate} }
@@ -1087,6 +750,7 @@ upload_impl :: proc(
 	// 3. Buffers are allocated before the session exists.
 	slot_len := int(plan.part_size)
 	if plan.mode == .Single { slot_len = int(opts.multipart_threshold) }
+	if from.source == .Bytes { slot_len = 0 }
 	slots, se := make([]Slot, plan.workers, cl.allocator)
 	if se != nil {
 		local_fail(&m, .Allocation, .Validate, 0, .Local)
@@ -1116,11 +780,13 @@ upload_impl :: proc(
 	}
 
 	// 4. Run the selected flow, then settle: drain, join, abort, report.
-	switch plan.mode {
-	case .Single, .Probe:
-		flow_probe(&m)
-	case .Multipart:
+	switch {
+	case from.source == .Bytes:
+		flow_bytes(&m)
+	case plan.mode == .Multipart:
 		flow_file_multipart(&m)
+	case:
+		flow_probe(&m)
 	}
 	wait_idle(&m)
 	fail = finish(&m, &res)
@@ -1136,7 +802,7 @@ finish :: proc(m: ^Mp, out: ^Put_Result) -> Upload_Failure {
 	// Commit when every part is in and verified.
 	if m.have_ctl && m.ctl.phase == .Parts && !m.ctl.failed && m.ctl.eof_seen && m.ctl.verified {
 		wait_idle(m)
-		if m.is_file && !close_src(m) {
+		if m.from.source == .File && !close_src(m) {
 			local_fail(m, .File_Io, .Read, 0, .Source_Io)
 		} else {
 			do_complete(m)

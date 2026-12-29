@@ -67,11 +67,13 @@ module upload {
   pure val PROBE1: Cfg = { mode: "probe", known: false, size: 0, needs_check: false, workers: 1, create_only: false }
   pure val SINGLE: Cfg = { mode: "single", known: true, size: 1, needs_check: false, workers: 1, create_only: false }
   pure val FILE3: Cfg = { mode: "multi", known: true, size: 3, needs_check: true, workers: 2, create_only: false }
+  // The caller's memory cannot shrink or grow, so nothing is checked after the last part.
+  pure val BYTES3: Cfg = { ...FILE3, needs_check: false }
   pure val FILE4: Cfg = { mode: "multi", known: true, size: 4, needs_check: true, workers: 2, create_only: false }
   pure val FILE5: Cfg = { mode: "multi", known: true, size: 5, needs_check: true, workers: 2, create_only: false }
   pure val ONLY1: Cfg = { ...SINGLE, create_only: true }
   pure val ONLY3: Cfg = { ...FILE3, create_only: true }
-  pure val CONFIGS: Set[Cfg] = Set(PROBE, PROBE1, SINGLE, FILE3, FILE4, FILE5, ONLY1, ONLY3)
+  pure val CONFIGS: Set[Cfg] = Set(PROBE, PROBE1, SINGLE, FILE3, BYTES3, FILE4, FILE5, ONLY1, ONLY3)
 
   pure val OPS = Set(
     "authorize", "probe", "begin_create", "create_result", "dispatch", "end_input",
@@ -578,6 +580,15 @@ module upload {
       .then(disp(3, 1, true, false)).then(part("part_ack", 3))
       .then(check(true)).then(plain("begin_complete")).then(resu("complete_result", "ok"))
       .expect(safe and st.phase == "succeeded" and st.acked_set == Set(1, 2, 3))
+
+  // An upload of bytes completes without a check of its source, also after answers in reverse order.
+  run bytes_run =
+    start(BYTES3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(plain("begin_complete")).then(resu("complete_result", "ok"))
+      .expect(safe and st.phase == "succeeded" and st.verified and st.acked_set == Set(1, 2))
 
   // Exactly MAXP full parts with EOF evidence succeed; no part MAXP + 1.
   run cap_run =

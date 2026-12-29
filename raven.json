@@ -11,12 +11,16 @@
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
     ],
     "odin/s3/multipart/upload.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|bytes|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/batch.qnt": [
       {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(all|some|temporary|silent|both|stranger|lost|late|inside|garbled|denied|spent)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
+    ],
+    "odin/s3/specs/bytes.qnt": [
+      {"samples": 1000, "traces": 150, "steps": 14, "seed": 12345, "runs": "^(whole|backwards|alone|repeated|taken|lost|denied|untagged|unsent|alone_fails|cancel|cancel_last)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 14, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/cache.qnt": [
       {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(hit|changed|during|damaged|cut|alien|removed|other|other_fails|blank|odd|weak|deaf|denied|spent|write|jammed|killed_early|killed_late)_run$", "verify": ["--backend", "tlc"]},
@@ -80,6 +84,7 @@
     "odin/s3/multipart/replay": {"models": ["odin/s3/multipart/upload.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
     "odin/s3/replay_batch": {"models": ["odin/s3/specs/batch.qnt"]},
+    "odin/s3/replay_bytes": {"models": ["odin/s3/specs/bytes.qnt"]},
     "odin/s3/replay_cache": {"models": ["odin/s3/specs/cache.qnt"]},
     "odin/s3/replay_checksum": {"models": ["odin/s3/specs/checksum.qnt"]},
     "odin/s3/replay_create": {"models": ["odin/s3/specs/create.qnt"]},

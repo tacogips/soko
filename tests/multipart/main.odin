@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:strings"
 import "core:sync"
 import s3 "../../odin/s3"
 
@@ -43,7 +44,7 @@ check_only :: proc(mode: string, r: s3.Put_Result, f: s3.Upload_Failure, h: Hear
 	switch mode {
 	case "only":
 		assert(f == {} && r.has_etag && r.etag == "final" && r.size == SIZE)
-	case "exists":
+	case "exists", "bytes-exists":
 		want.err, want.refusal, want.status = .Precondition_Failed, .Exists, 412
 	case "own": // the first request made the object that refuses the second
 		want.err, want.refusal, want.status = .Precondition_Failed, .Exists, 412
@@ -88,7 +89,7 @@ main :: proc() {
 	mode := os.args[2]
 	heard := Heard{thread = sync.current_thread_id()}
 	opts.progress, opts.progress_user = hear, &heard
-	switch mode { case "only", "exists", "own", "quiet", "old-server": opts.create_only = true }
+	switch mode { case "only", "exists", "bytes-exists", "own", "quiet", "old-server": opts.create_only = true }
 	bucket, key := "example-bucket", "試験 +.bin"
 	result: s3.Put_Result
 	f: s3.Upload_Failure
@@ -100,6 +101,12 @@ main :: proc() {
 		r := Reader{data=data}
 		result, f = s3.upload_reader(&c, bucket, key, {&r, read_some}, opts)
 		assert(r.at == len(data))
+	} else if strings.has_prefix(mode, "bytes") {
+		opts.max_buffer_bytes = 0 // not read
+		data, err := os.read_entire_file(os.args[3], context.allocator)
+		assert(err == nil)
+		defer delete(data)
+		result, f = s3.upload_bytes(&c, bucket, key, data, opts)
 	} else {
 		result, f = s3.upload_file(&c, bucket, key, os.args[3], opts)
 	}
@@ -109,12 +116,12 @@ main :: proc() {
 		return
 	}
 	assert(!heard.wrong && f.refusal == .None)
-	if mode == "reject" || mode == "lost-abort" || mode == "bad-tag" {
+	if mode == "reject" || mode == "bytes-reject" || mode == "lost-abort" || mode == "bad-tag" {
 		assert(f.err != .None && !result.has_etag && result.size == 0)
 		if mode == "bad-tag" {
 			assert(f.stage == .Part && f.part_number == 3)
 		} else {
-			assert(f.stage == .Complete)
+			assert(f.stage == .Complete && heard.last == SIZE) // every part was stored before
 		}
 		if mode == "lost-abort" {
 			assert(f.abort == .Unknown && f.cleanup_failed)

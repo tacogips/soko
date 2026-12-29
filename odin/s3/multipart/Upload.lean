@@ -1,7 +1,10 @@
 /-!
-Standalone proofs for the pure arithmetic of bounded multipart uploads
-(`odin/s3/multipart_plan.odin`: `ceil_div`, the Multipart branch of `plan_core`,
-`part_extent`, and the W×D ≤ B budget check) and a list-level model of the reader fill.
+A list-level model of the reader fill of a bounded multipart upload, and the arithmetic that it needs.
+
+The statements about division, the plan, the extents and the W×D ≤ B check are about a second copy of
+that arithmetic in this file, not about the shipped code. The shipped code calls `odin/s3/layout` and
+`odin/s3/parts`; the theorems about them are `odin/s3/layout/proofs/Cut.lean` and
+`odin/s3/parts/proofs/Cover.lean`, on code extracted from the Odin source.
 
 * No `sorry`, no admits, no new axioms, no `native_decide`, no runtime or FFI bindings.
 * Definitions are over unbounded `Nat`. The u64 / int / u32 fit obligations are stated as

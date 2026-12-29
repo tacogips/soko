@@ -18,7 +18,7 @@ UPLOAD_ID = 'opaque/+&=?'
 QUERY = 'uploadId=' + quote(UPLOAD_ID, safe='')
 KEY = '試験 +.bin'
 OBJECT = BUCKET + '/' + quote(KEY, safe='')
-ONLY = ('only', 'exists', 'own', 'quiet', 'old-server')  # create-only uploads
+ONLY = ('only', 'exists', 'own', 'quiet', 'old-server', 'bytes-exists')  # create-only uploads
 OLD = b'made by somebody else'
 ETAGS = {i: f'"part&{i}"' for i in (1, 2, 3)}
 
@@ -129,12 +129,12 @@ class Multipart(Objects):
 def exercise(binary, mode, source):
     with ThreadingHTTPServer(('127.0.0.1', 0), Multipart) as server:
         server.guard = Lock()
-        # The unknown-length reader reuses one buffer. Files use two workers.
+        # The unknown-length reader reuses one buffer. Files and bytes use two workers.
         server.first_pair = None if mode == 'reader' else Barrier(2)
         server.events, server.failures = [], []
         server.mode = mode
-        server.reject = mode in ('reject', 'bad-tag', 'lost-abort') or mode in ONLY and mode != 'only'
-        server.object, server.open = OLD if mode == 'exists' else None, True
+        server.reject = mode in ('reject', 'bytes-reject', 'bad-tag', 'lost-abort') or mode in ONLY and mode != 'only'
+        server.object, server.open = OLD if mode in ('exists', 'bytes-exists') else None, True
         thread = Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         try:
@@ -151,7 +151,7 @@ def exercise(binary, mode, source):
         if server.reject:
             expected.append('no upload' if mode in ('own', 'quiet') else 'abort')
         if mode in ONLY:
-            assert server.object == {'exists': OLD, 'old-server': None}.get(mode, BODY)
+            assert server.object == {'exists': OLD, 'bytes-exists': OLD, 'old-server': None}.get(mode, BODY)
         assert server.events[4:] == expected
         if mode == 'reader':
             assert server.events[1:4] == [1, 2, 3]
@@ -163,5 +163,5 @@ if __name__ == '__main__':
     with TemporaryDirectory(dir='.raven') as tmp:
         source = Path(tmp) / 'sample.bin'
         source.write_bytes(BODY)
-        for mode in ('file', 'reader', 'reject', 'bad-tag', 'lost-abort') + ONLY:
+        for mode in ('file', 'reader', 'reject', 'bad-tag', 'lost-abort', 'bytes', 'bytes-reject') + ONLY:
             exercise(sys.argv[1], mode, source)

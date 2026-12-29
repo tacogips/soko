@@ -48,9 +48,9 @@ mise run test:storage
 mise exec -- bin/raven verify odin/s3/multipart
 ```
 
-`raven verify` proves `Upload.lean`, runs the 30 right and 39 wrong runs of the
+`raven verify` proves `Upload.lean`, runs the 31 right and 39 wrong runs of the
 model, samples 1,000 histories, searches all states with TLC and replays 300
-generated and 30 checked-in traces on the real controller.
+generated and 31 checked-in traces on the real controller.
 
 The Odin test directory is `.raven/s3/multipart-files` (created by the tests). The coordinator additionally runs `mise run test` and the independent loopback check.
 

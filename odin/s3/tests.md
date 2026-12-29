@@ -68,8 +68,8 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `progress/progress_test.odin`: `offer` at its borders, and every short list of counts.
 - `replay_create/replay_test.odin`: 14 checked-in traces of `specs/create.qnt`, each one a real call; every prefix of them; wrong executors that must be caught in a named field; wrong expected values; damaged traces.
 - `create_only_test.odin`: the header on every request of both shapes; each refusal and each lost, cut or temporary answer with its error, refusal and effect; the same answers with `create_only` off; a cancel and a failing clock before a repeat; `refusal_of` for statuses 0 to 999; an allocation sweep.
-- `transfer_progress_test.odin`: files with 1, 2 and 4 workers and reversed answers, a reader, a repeated part, a failure and a cancel, downloads whole, by range, resumed and restarted; the thread of the hook and that no lock is held.
-- `tests/multipart` with `tests/signing/multipart.py`: five create-only uploads over loopback HTTP: made, refused, refused by the call's own object, no answer, and a server that answers 501.
+- `transfer_progress_test.odin`: files and bytes with 1, 2 and 4 workers and reversed answers, a reader, a part that is acknowledged while the hook runs, a repeated part, a failure and a cancel, downloads whole, by range, resumed and restarted; the thread of the hook and that no lock is held.
+- `tests/multipart` with `tests/signing/multipart.py`: six create-only uploads over loopback HTTP: made, refused for a file and for bytes, refused by the call's own object, no answer, and a server that answers 501.
 - `tests/parallel` (in `test:parallel`): progress of a download with four workers.
 
 ## Suites
@@ -189,6 +189,19 @@ answers and allocation sweeps.
 - `checksum/checksum_test.odin`: all 64 letters and 256 bytes, groups with numbers written by hand, and the whole table of `hear` and `judge`.
 - `replay_checksum/replay_test.odin`: 18 checked-in traces of `specs/checksum.qnt`, each one a real call; every prefix of them; six wrong executors that must be caught in a named field; wrong expected values; damaged traces.
 - `tests/signing/checksum.py` with `tests/checksum`: an object of 20,000,003 bytes stored and read by all calls, one bit changed on the server, a value of parts, a broken one, none, and a PUT that the server refuses.
+
+## Upload of bytes
+
+- `upload_bytes_test.odin` (`test:storage`): eight lengths with 1, 2 and 4 workers, where every body must be the caller's own memory at its place; how many requests are alive; the memory that the client takes for 10 MiB; the buffer limit; longer parts; ten refusals compared with `upload_file`; refused and repeated parts; a cancel at every call of the hook, during a wait, during the hash and after the last part; create-only answers; an allocation sweep.
+- `upload_layout_test.odin` (`test:storage`): the plan and the parts equal the former arithmetic, for sizes 0 to 400 with small limits and at the edges of u64.
+- `tests/multipart` with `tests/signing/multipart.py` (`test:storage`): bytes in two parts at once, over an old object, and with an error inside the 200 of the completion.
+
+`mise run test:bytes` runs the parts outside this package:
+
+- `layout/layout_test.odin`: tables written by hand, and every small case against a search without division.
+- `replay_bytes/replay_test.odin`: 12 checked-in traces of `specs/bytes.qnt`, each one a real call with real threads; every prefix of them; seven wrong executors that must be caught in a named field; wrong expected values; damaged traces.
+
+Not covered: a machine on which no worker can be started, and memory that the caller changes during the call.
 
 ## Presigned URLs and buckets
 

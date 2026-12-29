@@ -141,6 +141,22 @@ join loop. `download_parallel_limits` owns the meter, so a restart goes on with 
 decides from the method, the target and the headers that it receives, and takes from the trace only
 the configuration and what happens to the answer.
 
+## Upload of bytes
+
+`upload_bytes.odin` holds the call and its flow. It gives `Upload_Input` with the source `Bytes`
+to `upload_impl`, which every upload shares. A slot then borrows its piece of the caller's memory,
+and `mp_destroy` frees slots only for the other sources. The flow sends a part first and hashes
+the same piece for `Put_Result.sha256` while it is on its way, 1 MiB at a time, with a look at
+`cancel` and `progress` between.
+
+`report_acked` keeps the count that it read in `Mp.heard_acked`. `wait_done` compares it under the
+mutex and does not sleep when a part was acknowledged meanwhile. Before, a part that ended during a
+call of the hook was told only when the next one ended, unless a `cancel` hook woke the thread.
+
+`replay_bytes` answers a request only when exactly those wait that the trace says and the hook
+has heard exactly what it says. After a failed part it waits until the worker frees the URI of
+that part, which happens after the client has recorded the failure.
+
 ## Round 3: remaining round-2 findings
 
 * **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
@@ -182,8 +198,12 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `partial/` | The proved numbers and rules of such a download and of the cache directory. |
 | `stated_sha256.odin`, `checksum/` | The SHA-256 that a server keeps with an object: its text, the headers of an answer; the proved rules. |
 | `upload_condition.odin` | Create-only uploads: the header, the refusals and the effect of a write. |
+| `multipart.odin`, `multipart_requests.odin` | Uploads in parts: the source, the slots and the workers; the requests and their answers. |
+| `multipart_plan.odin`, `multipart_wire.odin` | The options, the plan and the pure controller; the text of requests and answers. |
+| `upload_bytes.odin` | `upload_bytes`: an upload from the caller's memory. |
+| `layout/` | The proved size and number of the parts of an upload. |
 | `progress/`, `transfer_progress.odin` | The proved rule for reported counts, and the meter that calls the hook. |
-| `parts/` | The proved partition and scheduler of a parallel download. |
+| `parts/` | The proved partition and scheduler of a parallel download. An upload takes its parts from it too. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. A transport hook that wraps the network calls `client_transport` (`machine.odin`), which keeps the configured certificate bundle. |
 | `copy_object.odin` | `copy_object`: the encoded source, its condition and the result. |
 | `delete_objects.odin`, `batch/` | `delete_objects`: the request, the comparison of the names and the report; the proved rules for one key and for the call. |
@@ -195,7 +215,7 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry and restart policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload, the batch delete, the local cache and the checksum headers. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload, the batch delete, the local cache, the checksum headers and the upload of bytes. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 

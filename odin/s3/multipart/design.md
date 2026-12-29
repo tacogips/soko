@@ -163,6 +163,10 @@ See [the design](../../../docs/migration/soko-create-only-upload.md) for the tab
 | Cancellation and lifetime | Cancel before read, during fill, retry sleep, active sends and pending commit. Inject allocation, close, read, signing and abort failures, lost abort and late success. Assert join before DELETE, primary cause retention, no secret echoes, no leaked descriptors or allocations, and output lifetime after response destruction. |
 | Coordinator loopback | Independently verify signed Single, Create, Part, Complete and Abort against a foreground synthetic loopback fixture using actual HTTP. Exercise encoded IDs, exact payloads, split/truncated responses and 200 Error. Explicit loopback permission only. |
 
+## Bytes in memory
+
+`upload_bytes` is a third source beside the file and the reader. Its size is known, nothing is read and nothing can change, so the controller has `needs_check = false` and the last dispatch verifies. The slots borrow the caller's memory. See [the design](../../../docs/migration/soko-upload-bytes.md).
+
 ## Gaps and deliberate differences
 
 Rust clamps small parts and file concurrency and exposes reduced reader limits. Production rejects invalid settings and keeps reduced limits private. File auto-sizing remains subject to client and memory caps. The new synchronous procedures combine Rust output variants and also report reader digests. Signed-only calls, identity checks, strict quoted tags and conservative retries tighten Rust behavior. In particular the bare `complete` tag in the Rust reader mock must be quoted for positive Odin fixtures. Existing XML decoding collapses absent and empty optional completion echoes. No general schema validation, credential refresh, resume, crash cleanup, atomic file snapshot, immediate interruption of blocking callbacks or exactly-once guarantee. A lost Create can leave a session without a usable ID.

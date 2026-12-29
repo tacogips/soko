@@ -1,10 +1,12 @@
 package s3
 
 import "core:mem"
+import "layout"
+import "parts"
 
 // Bounded multipart upload: frozen public declarations and the pure upload
 // plan (odin/s3/multipart/design.md invariants 2 and 3). Nothing here performs
-// I/O. The arithmetic mirrors odin/s3/multipart/Upload.lean.
+// I/O. The arithmetic is that of the proved packages ./layout and ./parts.
 
 MIN_MULTIPART_PART_SIZE :: u64(5 << 20)
 MAX_MULTIPART_PART_SIZE :: u64(5 << 30)
@@ -118,7 +120,7 @@ PROD_LIMITS :: Plan_Limits{
 	max_workers = MAX_UPLOAD_CONCURRENCY,
 }
 
-// ceil_div is ceil(n/d) for d > 0 without forming n+d-1.
+// ceil_div is ceil(n/d) for d > 0 without forming n+d-1. The plan uses layout.pieces.
 ceil_div :: proc "contextless" (n, d: u64) -> u64 {
 	q := n / d
 	if n % d != 0 { q += 1 }
@@ -159,27 +161,23 @@ plan_core :: proc(size: Maybe(u64), opts: Upload_Options, max_upload: u64, lim: 
 		return Upload_Plan{mode = .Single, part_size = p, part_count = 0, workers = 1, buffer_bytes = t}, .None
 	}
 	// Multipart. D = max(P, ceil(S/M)), N = ceil(S/D).
-	m := u64(lim.max_parts)
-	d := max(p, ceil_div(s, m))
-	if d > lim.max_part || d > max_upload { return {}, .Limit }
-	if d > u64(max(int)) { return {}, .Limit }
-	n := ceil_div(s, d)
-	if n < 1 || n > m { return {}, .Limit }
+	cut := layout.choose(s, p, u64(lim.max_parts), min(lim.max_part, max_upload))
+	d, n := cut.size, cut.count
+	if !cut.ok || d > u64(max(int)) { return {}, .Limit }
 	w := min(u64(opts.concurrency), n)
-	if d > opts.max_buffer_bytes / w { return {}, .Limit }
+	if !layout.fits(d, w, opts.max_buffer_bytes) { return {}, .Limit }
 	return Upload_Plan{mode = .Multipart, part_size = d, part_count = u32(n), workers = int(w), buffer_bytes = w * d}, .None
 }
 
 // part_extent returns the half-open extent of part i (1-based) of a size-byte
 // source split into parts of d bytes. The extents partition [0, size).
 @(private = "package")
-part_extent :: proc "contextless" (size, d: u64, i: u64) -> (offset, length: u64, ok: bool) {
-	if d == 0 || i == 0 { return 0, 0, false }
-	if i - 1 > max(u64) / d { return 0, 0, false }
-	offset = (i - 1) * d
-	if offset >= size { return 0, 0, false }
-	length = min(d, size - offset)
-	return offset, length, true
+part_extent :: proc(size, d: u64, i: u64) -> (offset, length: u64, ok: bool) {
+	if d == 0 || i == 0 || size == 0 { return 0, 0, false }
+	whole := parts.Span{first = 0, length = size, size = d}
+	if i > parts.count(whole) { return 0, 0, false }
+	p := parts.part(whole, i - 1)
+	return p.offset, p.length, true
 }
 
 // ---------------------------------------------------------------- controller
@@ -280,7 +278,7 @@ Ctl_Config :: struct {
 	max_parts:   u32,
 	workers:     int,
 	retries:     int,
-	needs_check: bool, // file multipart: a handle probe must verify the source
+	needs_check: bool, // file multipart: a handle probe must verify the source; false for a reader and for bytes
 	create_only: bool,
 }
 

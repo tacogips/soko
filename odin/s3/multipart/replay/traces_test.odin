@@ -16,7 +16,7 @@ RUNS := [?]string {
 	"commit_local_run", "commit_local_single_run", "idle_cancel_create_run", "idle_cancel_single_run",
 	"idle_cancel_complete_run", "cancel_retryable_complete_run", "cancel_commit_wins_run", "serial_probe_run",
 	"end_input_run", "read_failed_run", "bad_reader_run", "only_exists_run", "only_own_run", "only_spent_run",
-	"only_cancel_run", "only_single_run", "only_made_run",
+	"only_cancel_run", "only_single_run", "only_made_run", "bytes_run",
 }
 
 load :: proc(t: ^testing.T, name: string) -> string {

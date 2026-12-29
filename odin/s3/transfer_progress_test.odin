@@ -30,6 +30,7 @@ Heard :: struct {
 	stop_after:  int, // cancel after so many calls; 0: never
 	wait_for:    ^int, // atomic: the first call waits until this reaches wait_until
 	wait_until:  int,
+	wait_more:   time.Duration, // and then this long, for the client to read that answer
 	waited_long: bool,
 }
 
@@ -41,7 +42,10 @@ hear :: proc(user: rawptr, done: u64, total: Maybe(u64)) {
 	if n < len(h.calls) { h.calls[n] = {done, total} }
 	sync.atomic_store(&h.last, done)
 	sync.atomic_store(&h.n, n + 1)
-	if n == 0 && h.wait_for != nil { h.waited_long = !reaches(h.wait_for, h.wait_until) }
+	if n == 0 && h.wait_for != nil {
+		h.waited_long = !reaches(h.wait_for, h.wait_until)
+		time.sleep(h.wait_more)
+	}
 }
 
 @(private = "file")
@@ -89,6 +93,7 @@ Store :: struct {
 	put:       int, // status of a single PUT, 0: 200
 	heard:     ^Heard, // set: an answer waits until the hook has heard all answers before it
 	lose_after: ^int, // atomic: that answer is lost once this is 1; then no order is kept
+	late:      ^Heard, // set: part 1 is answered when all are here, part 2 in the first call, part 3 after the second
 	answered:  [8]int, // atomic
 	tries:     [8]int, // atomic
 }
@@ -122,6 +127,7 @@ store_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocato
 	case strings.contains(req.uri, "?partNumber="):
 		at := strings.index(req.uri, "partNumber=") + len("partNumber=")
 		part := int(req.uri[at] - '0') // below 8 here
+		if part < 1 || part >= len(s.tries) { return {}, {err = .Invalid_Input} }
 		tries := sync.atomic_add(&s.tries[part], 1) + 1
 		// With two workers parts go in pairs, with four all are on their way at once.
 		if s.lose_after == nil && part < s.last_part && (s.workers == 4 || s.workers == 2 && part % 2 == 1) {
@@ -133,6 +139,10 @@ store_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocato
 		if part == s.lose_once && tries == 1 {
 			if s.lose_after != nil && !reaches(s.lose_after, 1) { return {}, {err = .Invalid_Input} }
 			return {}, {err = .Socket_Io, phase = .Head}
+		}
+		if s.late != nil {
+			before := reaches(&s.tries[s.last_part], 1) if part == 1 else reaches(&s.late.n, part - 1)
+			if !before { return {}, {err = .Invalid_Input} }
 		}
 		if part == s.refuse { status = 403 }
 		sync.atomic_store(&s.answered[part], 1)
@@ -170,9 +180,9 @@ bytes_read :: proc(user: rawptr, dst: []u8) -> (n: int, eof: bool, err: Error) {
 @(private = "file")
 UPLOAD_LIMITS :: Plan_Limits{min_part = 16, max_part = 1 << 20, max_parts = 7, max_workers = 64}
 
-// upload sends size bytes from a file, or from a reader if reader is true.
+// upload sends size bytes from the given source.
 @(private = "file")
-upload :: proc(t: ^testing.T, s: ^Store, h: ^Heard, size, workers: int, reader: bool) -> Upload_Failure {
+upload :: proc(t: ^testing.T, s: ^Store, h: ^Heard, size, workers: int, source: Upload_Source) -> Upload_Failure {
 	c: Client
 	cfg := test_config()
 	cfg.retries = 1
@@ -181,16 +191,20 @@ upload :: proc(t: ^testing.T, s: ^Store, h: ^Heard, size, workers: int, reader: 
 	defer client_destroy(&c)
 	o := default_upload_options()
 	o.part_size, o.multipart_threshold, o.max_buffer_bytes, o.concurrency = 64, 32, 64 * u64(workers), workers
-	o.progress, o.progress_user, o.cancel, o.cancel_user = hear, h, stop_after, h
+	o.progress, o.progress_user = hear, h
+	if s.late == nil { o.cancel, o.cancel_user = stop_after, h } // the hook would wake the calling thread
 	h.thread = sync.current_thread_id()
 	s.workers, s.size, s.last_part = workers, size, (size + 63) / 64
 	data := make([]u8, size, context.temp_allocator)
 	r: Put_Result
 	f: Upload_Failure
-	if reader {
+	switch source {
+	case .Bytes:
+		r, f = upload_bytes_limits(&c, "example-bucket", "k", data, o, UPLOAD_LIMITS)
+	case .Reader:
 		b := Bytes{data}
 		r, f = upload_reader_limits(&c, "example-bucket", "k", {&b, bytes_read}, o, UPLOAD_LIMITS)
-	} else {
+	case .File:
 		dir := fresh_dir(fmt.tprintf("progress-up-%d-%d-%d", size, workers, h.thread))
 		defer os.remove_all(dir)
 		path := strings.concatenate({dir, "/source"}, context.temp_allocator)
@@ -202,7 +216,7 @@ upload :: proc(t: ^testing.T, s: ^Store, h: ^Heard, size, workers: int, reader: 
 }
 
 @(test)
-test_upload_progress_of_a_file :: proc(t: ^testing.T) {
+test_upload_progress_of_a_known_size :: proc(t: ^testing.T) {
 	all := u64(3 * 64 + 5)
 	cases := [?]struct {
 		workers: int,
@@ -212,11 +226,13 @@ test_upload_progress_of_a_file :: proc(t: ^testing.T) {
 		{2, {{64, all}, {128, all}, {133, all}, {197, all}}}, // parts 2, 1, 4, 3
 		{4, {{5, all}, {69, all}, {133, all}, {197, all}}}, // parts 4, 3, 2, 1
 	}
-	for cs in cases {
-		h: Heard
-		s := Store{heard = &h}
-		testing.expect_value(t, upload(t, &s, &h, int(all), cs.workers, false), Upload_Failure{})
-		expect_heard(t, fmt.tprintf("%d workers", cs.workers), &h, cs.want)
+	for source in ([?]Upload_Source{.File, .Bytes}) {
+		for cs in cases {
+			h: Heard
+			s := Store{heard = &h}
+			testing.expect_value(t, upload(t, &s, &h, int(all), cs.workers, source), Upload_Failure{})
+			expect_heard(t, fmt.tprintf("%v, %d workers", source, cs.workers), &h, cs.want)
+		}
 	}
 }
 
@@ -224,26 +240,26 @@ test_upload_progress_of_a_file :: proc(t: ^testing.T) {
 test_upload_progress_of_a_reader :: proc(t: ^testing.T) {
 	s: Store
 	h: Heard
-	testing.expect_value(t, upload(t, &s, &h, 130, 1, true), Upload_Failure{})
+	testing.expect_value(t, upload(t, &s, &h, 130, 1, .Reader), Upload_Failure{})
 	expect_heard(t, "130 bytes", &h, {{64, nil}, {128, nil}, {130, u64(130)}})
 	// The end is seen after the last full part, and then nothing is new.
 	s, h = {}, {}
-	testing.expect_value(t, upload(t, &s, &h, 128, 1, true), Upload_Failure{})
+	testing.expect_value(t, upload(t, &s, &h, 128, 1, .Reader), Upload_Failure{})
 	expect_heard(t, "128 bytes", &h, {{64, nil}, {128, nil}})
 }
 
 @(test)
 test_upload_progress_of_one_put :: proc(t: ^testing.T) {
-	for reader in ([?]bool{false, true}) {
+	for source in Upload_Source {
 		s: Store
 		h: Heard
-		testing.expect_value(t, upload(t, &s, &h, 20, 1, reader), Upload_Failure{})
+		testing.expect_value(t, upload(t, &s, &h, 20, 1, source), Upload_Failure{})
 		expect_heard(t, "one PUT", &h, {{20, u64(20)}})
 		s, h = {}, {}
-		testing.expect_value(t, upload(t, &s, &h, 0, 1, reader), Upload_Failure{})
+		testing.expect_value(t, upload(t, &s, &h, 0, 1, source), Upload_Failure{})
 		expect_heard(t, "empty", &h, {})
 		s, h = {put = 403}, {}
-		testing.expect_value(t, upload(t, &s, &h, 20, 1, reader).err, Error.Access_Denied)
+		testing.expect_value(t, upload(t, &s, &h, 20, 1, source).err, Error.Access_Denied)
 		expect_heard(t, "refused", &h, {})
 	}
 }
@@ -252,7 +268,7 @@ test_upload_progress_of_one_put :: proc(t: ^testing.T) {
 test_upload_progress_counts_a_repeated_part_once :: proc(t: ^testing.T) {
 	s := Store{lose_once = 2}
 	h: Heard
-	testing.expect_value(t, upload(t, &s, &h, 197, 1, false), Upload_Failure{})
+	testing.expect_value(t, upload(t, &s, &h, 197, 1, .File), Upload_Failure{})
 	testing.expect_value(t, s.tries[2], 2)
 	all := u64(197)
 	expect_heard(t, "part 2 twice", &h, {{64, all}, {128, all}, {192, all}, {197, all}})
@@ -261,38 +277,56 @@ test_upload_progress_counts_a_repeated_part_once :: proc(t: ^testing.T) {
 // The first call of the hook waits for a repeat of part 2, which needs the lock of the upload.
 @(test)
 test_upload_progress_holds_no_lock :: proc(t: ^testing.T) {
-	s := Store{lose_once = 2}
-	h := Heard{wait_for = &s.tries[2], wait_until = 2}
-	s.lose_after = &h.n
-	testing.expect_value(t, upload(t, &s, &h, 128, 2, false), Upload_Failure{})
-	testing.expect(t, !h.waited_long)
-	expect_heard(t, "a waiting hook", &h, {{64, u64(128)}, {128, u64(128)}})
+	for source in ([?]Upload_Source{.File, .Bytes}) {
+		s := Store{lose_once = 2}
+		h := Heard{wait_for = &s.tries[2], wait_until = 2}
+		s.lose_after = &h.n
+		testing.expect_value(t, upload(t, &s, &h, 128, 2, source), Upload_Failure{})
+		testing.expect(t, !h.waited_long)
+		expect_heard(t, "a waiting hook", &h, {{64, u64(128)}, {128, u64(128)}})
+	}
+}
+
+// Part 2 is acknowledged while the hook hears of part 1. Nothing else wakes the calling thread, and
+// part 3 is answered only after part 2 was told: the upload may not sleep on news.
+@(test)
+test_upload_progress_is_never_late :: proc(t: ^testing.T) {
+	for source in ([?]Upload_Source{.File, .Bytes}) {
+		h: Heard
+		s := Store{late = &h}
+		h.wait_for, h.wait_until, h.wait_more = &s.answered[2], 1, 50 * time.Millisecond
+		testing.expect_value(t, upload(t, &s, &h, 133, 3, source), Upload_Failure{})
+		testing.expect(t, !h.waited_long)
+		expect_heard(t, fmt.tprint(source), &h, {{64, u64(133)}, {128, u64(133)}, {133, u64(133)}})
+	}
 }
 
 @(test)
 test_upload_progress_ends_with_the_upload :: proc(t: ^testing.T) {
 	all := u64(197)
-	for reader in ([?]bool{false, true}) {
-		first := Call{64, nil if reader else all}
+	for source in Upload_Source {
+		first := Call{64, nil if source == .Reader else all}
 		s := Store{refuse = 2}
 		h: Heard
-		f := upload(t, &s, &h, 197, 1, reader)
+		f := upload(t, &s, &h, 197, 1, source)
 		testing.expect(t, f.err == .Access_Denied && f.part_number == 2)
 		expect_heard(t, "part 2 refused", &h, {first})
 		s, h = {}, {stop_after = 1}
-		f = upload(t, &s, &h, 197, 1, reader)
+		f = upload(t, &s, &h, 197, 1, source)
 		testing.expect(t, f.cancelled && f.abort == .Succeeded)
 		expect_heard(t, "cancelled", &h, {first})
 	}
-	for workers in ([?]int{2, 4}) {
-		s := Store{refuse = 2}
-		h: Heard
-		testing.expect_value(t, upload(t, &s, &h, 197, workers, false).err, Error.Access_Denied)
-		expect_rises(t, "refused with threads", &h, 3)
-		for c in h.calls[:h.n] { testing.expect(t, c.done < 197) }
-		s, h = {}, {stop_after = 1}
-		testing.expect(t, upload(t, &s, &h, 197, workers, false).cancelled)
-		testing.expect_value(t, h.n, 1)
+	for source in ([?]Upload_Source{.File, .Bytes}) {
+		for workers in ([?]int{2, 4}) {
+			s := Store{refuse = 2}
+			h: Heard
+			testing.expect_value(t, upload(t, &s, &h, 197, workers, source).err, Error.Access_Denied)
+			expect_rises(t, "refused with threads", &h, 3)
+			for c in h.calls[:h.n] { testing.expect(t, c.done < 197) }
+			s, h = {}, {stop_after = 1}
+			testing.expect(t, upload(t, &s, &h, 197, workers, source).cancelled)
+			testing.expect_value(t, h.n, 1)
+		}
 	}
 }
 
