@@ -24,7 +24,7 @@ including allocation failures.
 | `parser.odin` | Bounded non-recursive scanner → flat node arena (`Document`) |
 | `decode.odin` | `parse_list_objects_v2`, `parse_list_buckets`, `parse_delete_objects`, `parse_copy_object`, `parse_create_multipart`, `parse_complete_multipart`, `parse_error` |
 | `encode.odin` | `encode_delete_objects_request`, `encode_complete_multipart_request` |
-| `codec_test.odin`, `machine_test.odin`, `regress_test.odin`, `itf_replay_test.odin`, `limits_test.odin`, `pagination_test.odin` | Offline tests (no network, no sockets) |
+| `codec_test.odin`, `machine_test.odin`, `regress_test.odin`, `itf_replay_test.odin`, `limits_test.odin`, `pagination_test.odin`, `proof_model_test.odin` | Offline tests (no network, no sockets) |
 | `proofs/Verified.lean` | Standalone Lean proofs of pure algorithms |
 | `parser.qnt` | Quint model of the phase machine |
 | `replay/` | Replays traces of the model on the machine and on `parse_document` |
@@ -127,5 +127,7 @@ representability of the guarded digit fold, inversion of escaping by a
 single-pass reference decoder relation, functionality of that relation
 (`xmlDec_unique`), prefix-freeness of the six spellings and non-growth of URL decoding. These are models of the pure
 functions over `Nat`, with no sorry, admit, axioms or FFI. They do not prove
-the Odin source. Odin correspondence is checked only by tests (u16/u32/u64
-boundary vectors, escape round trip, URL cases).
+the Odin source. The digit step itself is proved on the shipped code, in
+`odin/decimal/proofs/Reading.lean`. The loops, escaping and URL decoding are
+compared with the Lean definitions on every input of a small set in
+`proof_model_test.odin`.

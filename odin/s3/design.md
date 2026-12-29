@@ -72,6 +72,8 @@ Stop on false IsTruncated even with a stray token. On true require a nonempty un
 
 **Standalone Lean** in `proofs/Verified.lean` will prove that successful range resolution gives exactly the requested intersection or suffix with 0 ≤ first ≤ last < S and length in 1..S for u64-sized S. Prove the remaining-budget guard `cost ≤ cap-used` equivalent to `used+cost ≤ cap` under used ≤ cap, and induct over page and retry transitions for the exchange bound. Use natural arithmetic with explicit machine bounds, no admits, new axioms or runtime linkage. Mirror boundary vectors in Odin. These proofs exclude signing, parsing and OS behavior.
 
+**Lean on extracted code** in `../decimal/proofs` and `../calendar/proofs` proves the digit step of `parse_u64_dec`, `resolve_range`, the text of a `Content-Range` and the date conversions of `meta.odin` for the shipped packages `decimal` and `calendar`. The sections of `proofs/Verified.lean` about ranges and digits remain as models.
+
 **Lean on extracted code** in `retry/proofs` proves the retry policy, the waits, the budget and the bound on new rounds of a download for the shipped `retry` package.
 
 The same in `pages/proofs` proves the page, entry, byte and token budgets and the decision after each page of the shipped `pages` package.

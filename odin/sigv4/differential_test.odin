@@ -1513,3 +1513,36 @@ test_rejections_leave_no_live_allocations :: proc(t: ^testing.T) {
 	testing.expect_value(t, e5, Error.Invalid_Endpoint)
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
+
+// The conversion as it stood here before odin/calendar.
+@(private = "file")
+former_civil :: proc(days: i64) -> (year, month, day: i64) {
+	z := days + 719_468
+	era := z / 146_097
+	if z < 0 { era = (z - 146_096) / 146_097 }
+	doe := z - era * 146_097
+	yoe := (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+	year = yoe + era * 400
+	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+	mp := (5 * doy + 2) / 153
+	day = doy - (153 * mp + 2) / 5 + 1
+	month = mp + 3 if mp < 10 else mp - 9
+	if month <= 2 { year += 1 }
+	return
+}
+
+@(test)
+test_diff_civil_from_days_as_before :: proc(t: ^testing.T) {
+	r := Rng{s = 12345}
+	for i in 0 ..< 10_000 {
+		days := (i64(rng_n(&r, 1 << 30)) << 30 | i64(rng_n(&r, 1 << 30))) >> uint(i % 60)
+		if i % 2 == 1 { days = -days }
+		y, m, d := civil_from_days(days)
+		wy, wm, wd := former_civil(days)
+		if !testing.expectf(t, y == wy && m == wm && d == wd, "day %d: %d-%d-%d", days, y, m, d) { return }
+	}
+	y, m, d := civil_from_days(-719_528)
+	testing.expect(t, y == 0 && m == 1 && d == 1)
+	y, m, d = civil_from_days(2_932_896)
+	testing.expect(t, y == 9999 && m == 12 && d == 31)
+}

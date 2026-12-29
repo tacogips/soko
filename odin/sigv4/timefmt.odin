@@ -1,32 +1,17 @@
 package sigv4
 
+import "../calendar"
+
 // Representable instants: 0000-01-01T00:00:00Z through 9999-12-31T23:59:59Z,
 // the four-digit years the Rust formatter emits.
 MIN_UNIX_SECONDS :: i64(-62_167_219_200)
 MAX_UNIX_SECONDS :: i64(253_402_300_799)
 
 // civil_from_days converts days since 1970-01-01 to a proleptic Gregorian date.
+// The conversion is the proved one of odin/calendar.
 civil_from_days :: proc(days: i64) -> (year: i64, month: i64, day: i64) {
-	z := days + 719_468
-	era := z / 146_097
-	if z < 0 {
-		era = (z - 146_096) / 146_097
-	}
-	doe := z - era * 146_097
-	yoe := (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
-	year = yoe + era * 400
-	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-	mp := (5 * doy + 2) / 153
-	day = doy - (153 * mp + 2) / 5 + 1
-	if mp < 10 {
-		month = mp + 3
-	} else {
-		month = mp - 9
-	}
-	if month <= 2 {
-		year += 1
-	}
-	return
+	d := calendar.date_from_days(days)
+	return d.year, d.month, d.day
 }
 
 put_digits :: proc(dst: []byte, v: i64, width: int) {

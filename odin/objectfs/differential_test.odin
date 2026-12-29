@@ -154,6 +154,17 @@ test_diff_range_select_against_byte_scan :: proc(t: ^testing.T) {
 	testing.expect(t, ok && off == 0 && n == max(u64))
 	_, _, ok = range_select(max(u64), Range{max(u64), max(u64)})
 	testing.expect(t, !ok)
+	for size in ([]u64{0, 1, 6, max(u64) - 2, max(u64) - 1, max(u64)}) {
+		for a in ([]u64{0, 1, 5, 6, max(u64) - 2, max(u64) - 1, max(u64)}) {
+			for b in ([]u64{0, 1, 5, 6, max(u64) - 2, max(u64) - 1, max(u64)}) {
+				want := a <= b && a < size
+				last := min(u128(b), u128(size) - 1) if want else 0
+				off, n, ok = range_select(size, Range{a, b})
+				same := ok == want && (!want || (off == a && u128(n) == last - u128(a) + 1)) && (want || (off == 0 && n == 0))
+				testing.expectf(t, same, "size %d [%d,%d]: %d %d %v", size, a, b, off, n, ok)
+			}
+		}
+	}
 }
 
 @(test)

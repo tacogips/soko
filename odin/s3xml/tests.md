@@ -77,8 +77,9 @@ decoders and encoders end to end on whole bodies.
   the traces of Quint.
 - The allocation sweep covers allocator failure only, not other resource
   failures.
-- The Lean proofs cover `Nat` models of the pure functions, not the Odin
-  source. The Quint model covers phases, depth and counts, declaration
+- The Lean proofs in this package cover `Nat` models of the pure functions, not
+  the Odin source. The digit step is proved on the shipped code in `odin/decimal`,
+  and `proof_model_test.odin` compares the rest with the models on small sets. The Quint model covers phases, depth and counts, declaration
   eligibility, absorbing failure and Error-root exclusion. It does not cover
   lexing or memory safety.
 - No fuzzing was run. The tests use no random inputs.

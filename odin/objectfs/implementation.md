@@ -267,7 +267,8 @@ acceptance, exact bounded length, u64 non-overflow (`rangeSelect_fits_u64`); `sp
 (`page_continues`: keys after the token are exactly the remainder; `page_progress`;
 `page_lossless`; `drain_eq`: concatenated pages equal the list). Scope is arithmetic and list
 structure only and concerns a model. `paging/proofs/Page.lean` proves the extracted page
-arithmetic: the search equals a linear filter and a truncated page moves the cursor forward. Odin boundary vectors in the tests are the bridge; OS behaviour, digests and
+arithmetic: the search equals a linear filter and a truncated page moves the cursor forward.
+`odin/decimal/proofs/Reading.lean` proves the arithmetic of `range_select` on the extracted code. Odin boundary vectors in the tests are the bridge; OS behaviour, digests and
 allocation are not proved. Written without a Lean checker, so tactic steps (`simp`/`omega`
 closures, lemma names such as `List.pairwise_append`, `List.filter_cons`) may need adjusting.
 

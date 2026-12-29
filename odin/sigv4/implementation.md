@@ -76,7 +76,7 @@ also passed for 768 synthetic cases in debug and speed builds.
 | `buffer.odin` | `Buf`: growable bytes with a sticky error and `MAX_BUFFER` (1 GiB) checked growth; optional zero-on-free. |
 | `crypto.odin` | `sha256`, `hmac_sha256` (core `crypto/hmac`), lowercase hex, `derive_signing_key` (wipes intermediates). |
 | `encoding.odin` | Percent encode/decode, `encoded_len`, `canonical_path_into`, `canonical_query_into`, bottom-up `merge_sort`. |
-| `timefmt.odin` | Own civil-date conversion (no `core:time`), `format_timestamp`, `u64_decimal`. |
+| `timefmt.odin` | `civil_from_days` over `odin/calendar` (no `core:time`), `format_timestamp`, `u64_decimal`. |
 | `validate.odin` | Token/value/scope validation, authority (DNS, IPv4, bracketed IPv6, u16 port), URI split, bucket and object-key rules. |
 | `sign.odin` | `sign_request` / `sign_impl`, `canonical_request_into`, `signed_head_destroy`. |
 | `presign.odin` | `presign_url` / `presign_impl`, `presigned_url_destroy`. |
@@ -169,8 +169,9 @@ The Lean model proves byte-lexicographic order, uniqueness of sorted
 permutations, signature removal, preservation of dot and parent segments
 and conversion of the empty request path to root. The Odin merge sort
 is tested against the reference on small inputs. Its implementation,
-memory management, SHA-256, HMAC and date conversion remain outside
-the proof. Both Lean files passed Raven's standard axiom audit.
+memory management, SHA-256 and HMAC remain outside the proof. The date
+conversion is proved on the shipped code in `odin/calendar/proofs/Dates.lean`;
+the text of a timestamp is tested. Both Lean files passed Raven's standard axiom audit.
 
 ## Quint
 

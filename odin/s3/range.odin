@@ -1,6 +1,7 @@
 package s3
 
 import "core:strings"
+import "../decimal"
 import "../sigv4"
 
 // Range_Kind selects one inclusive byte range form.
@@ -36,23 +37,18 @@ validate_range_spec :: proc "contextless" (r: Range_Spec) -> Error {
 // ranges). A satisfiable result satisfies 0 <= first <= last < size and
 // 1 <= length <= size. Known-unsatisfiable requests give Invalid_Range.
 resolve_range :: proc "contextless" (r: Range_Spec, size: u64) -> (out: Resolved_Range, err: Error) {
+	context = {}
 	if e := validate_range_spec(r); e != .None { return {}, e }
-	if size == 0 { return {}, .Invalid_Range }
+	form: decimal.Form
 	switch r.kind {
-	case .Closed:
-		if r.first >= size { return {}, .Invalid_Range }
-		out.first = r.first
-		out.last = min(r.last, size - 1)
-	case .Open:
-		if r.first >= size { return {}, .Invalid_Range }
-		out.first = r.first
-		out.last = size - 1
-	case .Suffix:
-		out.first = size - min(r.count, size)
-		out.last = size - 1
+	case .Closed: form = .Closed
+	case .Open:   form = .Open
+	case .Suffix: form = .Suffix
 	}
-	out.length = out.last - out.first + 1 // first <= last < size: cannot overflow
-	return out, .None
+	s := decimal.resolve(form, r.first, r.last, r.count, size)
+	if !s.ok { return {}, .Invalid_Range }
+	// first <= last < size: the length cannot overflow
+	return Resolved_Range{first = s.first, last = s.last, length = s.last - s.first + 1}, .None
 }
 
 // format_range_header appends `bytes=...`.
@@ -84,15 +80,10 @@ Content_Range :: struct {
 parse_content_range :: proc(value: string) -> (c: Content_Range, ok: bool) {
 	v := trim_ows(value)
 	if len(v) < 6 || !strings.equal_fold(v[:5], "bytes") || v[5] != ' ' { return {}, false }
-	rest := v[6:]
-	dash := strings.index_byte(rest, '-')
-	slash := strings.index_byte(rest, '/')
-	if dash <= 0 || slash <= dash + 1 || slash + 1 >= len(rest) { return {}, false }
-	f, ok1 := parse_u64_dec(rest[:dash])
-	l, ok2 := parse_u64_dec(rest[dash + 1:slash])
-	t, ok3 := parse_u64_dec(rest[slash + 1:])
-	if !ok1 || !ok2 || !ok3 || l < f || l >= t { return {}, false }
-	return Content_Range{f, l, t}, true
+	b: decimal.Bounds
+	for c in transmute([]u8)v[6:] { b = decimal.bounds_byte(b, c) }
+	if !decimal.bounds_ok(b) { return {}, false }
+	return Content_Range{b.first, b.last, b.total}, true
 }
 
 // Chunk_Expectation describes what the caller asked for.

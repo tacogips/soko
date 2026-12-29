@@ -1,5 +1,7 @@
 package s3xml
 
+import "../decimal"
+
 // Pure character, number and escaping helpers. Mirrored by the Lean model in
 // proofs/Verified.lean.
 
@@ -110,7 +112,7 @@ Number_Error :: enum u8 {
 }
 
 // parse_unsigned: optional leading '+' then one or more ASCII digits. Each
-// digit d is admitted only when acc <= (max - d) / 10, i.e. 10*acc + d <= max.
+// digit d is admitted only when 10*acc + d <= max: the proved step of odin/decimal.
 parse_unsigned :: proc(text: string, max: u64) -> (value: u64, err: Number_Error) {
 	i := 0
 	if len(text) > 0 && text[0] == '+' {i = 1}
@@ -118,8 +120,8 @@ parse_unsigned :: proc(text: string, max: u64) -> (value: u64, err: Number_Error
 	for ; i < len(text); i += 1 {
 		c := text[i]
 		if c < '0' || c > '9' {return 0, .Syntax}
-		d := u64(c - '0')
-		if d > max || value > (max - d) / 10 {
+		n := decimal.append_digit(value, u64(c - '0'), 10, max)
+		if !n.ok {
 			// Digits keep coming: remaining characters must still be digits to
 			// report overflow rather than syntax.
 			for j := i + 1; j < len(text); j += 1 {
@@ -127,7 +129,7 @@ parse_unsigned :: proc(text: string, max: u64) -> (value: u64, err: Number_Error
 			}
 			return 0, .Overflow
 		}
-		value = value * 10 + d
+		value = n.value
 	}
 	return value, .None
 }

@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
+import "../decimal"
 import "paging"
 
 MAX_KEY_BYTES :: 1024
@@ -262,12 +263,11 @@ Range :: struct {
 
 // Accepts exactly `start <= end && start < size`; the length is
 // `min(end, size - 1) - start + 1`. Never computes `end + 1`.
+// The arithmetic is the proved one of odin/decimal.
 range_select :: proc(size: u64, r: Range) -> (offset: u64, length: u64, ok: bool) {
-	if r.start > r.end || r.start >= size {
-		return 0, 0, false
-	}
-	last := min(r.end, size - 1)
-	return r.start, last - r.start + 1, true
+	s := decimal.resolve(.Closed, r.start, r.end, 0, size)
+	if !s.ok { return 0, 0, false }
+	return s.first, s.last - s.first + 1, true
 }
 
 // ---------------------------------------------------------------------------------------

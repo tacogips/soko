@@ -89,7 +89,7 @@ calls, and compares results, failures, the destination and the files after each 
 | 7 | Missing tests | See `tests.md`. Added: capability defaults, config validation, timeout plumbing, conditional PUT, injection before I/O in both modes, anonymous unsigned requests, 403/304 codes, failure bookkeeping, request id on 200 `<Error>`, local range/destination validation, stage lifecycle with failed rename and failed unlink, empty upload/download, retry cleanup keeping the cause, and allocation-fault sweeps for `stage_create`, `client_init` and `list_all`. |
 | 8 | Hygiene | Stack buffer for the virtual-host name check, leading-zero ports rejected (also in the smoke parser), `validate_received` guards `last == max(u64)`, layout `#assert`s for `Header_Pair` vs `http.Field`. `error_details` now uses `s3xml.parse_error` (the sibling added it). |
 
-Still open from the review, deliberately: the extra Lean theorems (`foldDigits_none`, nonempty wrapper, `resolve_open_exact`), a streaming SHA-256 in `sigv4` (still `core:crypto/sha2` in `files.odin`). The mixed-case duplicate header and list fixture tests exist now; see `tests.md`. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
+Still open from the review, deliberately: a streaming SHA-256 in `sigv4` (still `core:crypto/sha2` in `files.odin`). The mixed-case duplicate header and list fixture tests exist now; see `tests.md`. The extra Lean theorems are done on the shipped code: `number_exact` and `resolve_open` in `odin/decimal/proofs/Reading.lean`; the empty text is tested. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
 
 ## Files
 
@@ -171,7 +171,7 @@ python3 -B tests/signing/loopback.py .raven/s3/smoke
 
 Scope of what was verified in round 2 (Lean 75 theorems with standard axioms only; Quint typecheck, check and safety run; Odin 52/52; smoke loopback) and what is not:
 
-* **Lean.** Scope: range resolution, budget guard, decimal digit step and fold, and the `P * (R+1)` exchange bound. Signing, parsing and OS behavior are out of scope.
+* **Lean** (`proofs/Verified.lean`, models; since then ranges, digits and dates are proved on the shipped code in `odin/decimal` and `odin/calendar`). Scope: range resolution, budget guard, decimal digit step and fold, and the `P * (R+1)` exchange bound. Signing, parsing and OS behavior are out of scope.
 * **Quint.** The model of that round described a separate transition function. See the request machine above for the present one.
 * **Tests that touch the filesystem** write under `.raven/s3/test-files/`.
 * **Not covered by tests:** allocation-failure injection at each ownership transfer, failed `close`/`rename`/`unlink` injection (the model covers them, the Odin code paths do not have injection tests), real TLS, and real HTTP timeouts.

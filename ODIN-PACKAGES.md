@@ -63,6 +63,14 @@ owns the files and their lock. The runner `odin/s3/replay_resume` drives
 `download_file_parallel` several times for one destination with the traces of
 one model. It imports s3, http and sigv4 and has no production callers.
 
+The pure packages `odin/decimal` and `odin/calendar` are leaves that several
+packages share, as `odin/publish` is. `decimal` holds the digit step of the
+number readers, the reader of `first-last/total` and the resolution of a byte
+range. `s3`, `s3xml` and `objectfs` import it. `calendar` converts between days
+and dates for `s3` and `sigv4`. They are packages because Raven extracts whole
+packages; they see neither strings nor clocks. The callers own the loops over
+the text and their error values. `test:numbers` runs their tests.
+
 Three models of older packages have a runner too. `odin/s3xml/replay` drives
 the phase machine and `parse_document` of s3xml. `odin/s3/multipart/replay`
 drives the upload controller of s3 and also offers it the events that the model
@@ -78,6 +86,8 @@ separately with the repository TLS tests.
 mise run builds:prepare
 mise run build:tls
 deps=.agents/skills/odin-package-design/scripts/deps.py
+mise exec -- python "$deps" odin/decimal --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/calendar --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3

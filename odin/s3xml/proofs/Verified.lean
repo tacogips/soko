@@ -11,7 +11,9 @@ Scope (pure functions only):
   4. successful URL decoding never increases length (chars.odin url_decode_in_place).
 
 These are relational/functional models over `Nat` code units. They do NOT prove the
-Odin source itself; correspondence is checked by the Odin boundary-vector tests.
+Odin source itself. For 1 and 2 the shipped step is proved in ../../decimal/proofs/Reading.lean
+on the extracted code. For 3 and 4 `proof_model_test.odin` compares `put_escaped` and
+`url_decode_in_place` with `escChar` and `UrlDec` on every input of a small set.
 -/
 
 namespace S3Xml

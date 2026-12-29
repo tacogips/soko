@@ -2,6 +2,8 @@ package s3
 
 import "core:mem"
 import "core:strings"
+import "../calendar"
+import "../decimal"
 
 // Header_Pair is one ordered response field. Callers adapt the HTTP package's
 // fields to this shape. Values are borrowed.
@@ -13,14 +15,15 @@ Header_Pair :: struct {
 // ---------------------------------------------------------------- numbers
 
 // parse_u64_dec accepts nonempty ASCII digits only and rejects overflow.
-// The guard `acc <= (MAX - d) / 10` is the one proved in proofs/Verified.lean.
+// The digit step is the proved one of odin/decimal; the loop is tested.
 parse_u64_dec :: proc "contextless" (s: string) -> (v: u64, ok: bool) {
+	context = {}
 	if len(s) == 0 { return 0, false }
 	for c in transmute([]u8)s {
 		if c < '0' || c > '9' { return 0, false }
-		d := u64(c - '0')
-		if v > (max(u64) - d) / 10 { return 0, false }
-		v = v * 10 + d
+		n := decimal.append_digit(v, u64(c - '0'), 10, max(u64))
+		if !n.ok { return 0, false }
+		v = n.value
 	}
 	return v, true
 }
@@ -84,35 +87,28 @@ SHORT_DAYS := [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
 @(private = "file")
 LONG_DAYS := [7]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
 
+// The arithmetic of dates is the proved package odin/calendar.
+
 is_leap :: proc "contextless" (y: i64) -> bool {
-	return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+	context = {}
+	return calendar.is_leap(y)
 }
 
 days_in_month :: proc "contextless" (y: i64, m: int) -> int {
-	switch m {
-	case 2:                  return is_leap(y) ? 29 : 28
-	case 4, 6, 9, 11:        return 30
-	}
-	return 31
+	context = {}
+	return int(calendar.days_in_month(y, i64(m)))
 }
 
 // days_from_civil returns days since 1970-01-01 (proleptic Gregorian).
 days_from_civil :: proc "contextless" (y_in: i64, m: int, d: int) -> i64 {
-	y := y_in
-	if m <= 2 { y -= 1 }
-	era := (y >= 0 ? y : y - 399) / 400
-	yoe := y - era * 400
-	mp := i64((m + 9) % 12)
-	doy := (153 * mp + 2) / 5 + i64(d) - 1
-	doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
-	return era * 146097 + doe - 719468
+	context = {}
+	return calendar.days_from_date(calendar.Date{year = y_in, month = i64(m), day = i64(d)})
 }
 
 // weekday_of returns 0 = Sunday.
 weekday_of :: proc "contextless" (days: i64) -> int {
-	w := (days + 4) % 7
-	if w < 0 { w += 7 }
-	return int(w)
+	context = {}
+	return int(calendar.weekday(days))
 }
 
 @(private = "file")
@@ -227,17 +223,10 @@ parse_http_date :: proc(v: string, current_year: i64) -> (t: i64, ok: bool) {
 
 // year_of_unix returns the UTC calendar year of a Unix time.
 year_of_unix :: proc "contextless" (t: i64) -> i64 {
+	context = {}
 	days := t / 86400
 	if t % 86400 < 0 { days -= 1 }
-	z := days + 719468
-	era := (z >= 0 ? z : z - 146096) / 146097
-	doe := z - era * 146097
-	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-	y := yoe + era * 400
-	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-	mp := (5 * doy + 2) / 153
-	m := mp < 10 ? mp + 3 : mp - 9
-	return m <= 2 ? y + 1 : y
+	return calendar.date_from_days(days).year
 }
 
 // ---------------------------------------------------------------- metadata

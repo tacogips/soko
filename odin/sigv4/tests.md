@@ -2,7 +2,7 @@
 
 ## Verification
 
-Run `mise run test:signing` for the 49 native tests and the controls of the
+Run `mise run test:signing` for the 50 native tests and the controls of the
 replay, and `mise exec -- bin/raven verify odin/sigv4` for the Lean audit (77
 encoding and 37 sorting theorems), the Quint model and its replays. The model
 has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
@@ -19,6 +19,8 @@ Added in Round 3:
   replays the checked-in traces and each beginning of them, and has 7 wrong
   executors, 7 changed values and 8 damaged traces as controls.
 - `proofs/Sort.lean`: uniqueness, comparator and `omit_signature` theorems.
+- `test_diff_civil_from_days_as_before` (added later): the wrapper around
+  `odin/calendar` against the former formulas on 10,000 seeded days.
 
 ## Commands to run
 

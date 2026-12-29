@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:writes", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:writes", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -218,6 +218,14 @@ run = [
   "odin test odin/s3/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-replay-tests",
 ]
 
+[tasks."test:numbers"]
+description = "Check the arithmetic of decimal numbers, byte ranges and calendar dates"
+depends = ["builds:prepare"]
+run = [
+  "odin test odin/decimal -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/decimal-native",
+  "odin test odin/calendar -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/calendar-native",
+]
+
 [tasks."test:pages"]
 description = "Check the budgets of a paged listing and replay the page walk on Walk and list_all"
 depends = ["build:port-raven", "build:tls"]
@@ -271,6 +279,8 @@ depends = ["builds:prepare", "build:tls"]
 run = '''
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
+python "$deps" odin/decimal --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/calendar --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3

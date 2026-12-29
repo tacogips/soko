@@ -3,10 +3,12 @@ Standalone proofs for the pure algorithms of odin/s3 (design.md, "Verification
 obligations"). No runtime linkage, no `sorry`, no `admit`, no new axioms.
 
 Scope: natural-number models of
-  1. range resolution (range.odin: resolve_range),
+  1. range resolution (range.odin: resolve_range). This covers only the model below. The
+     shipped arithmetic is proved in ../../decimal/proofs/Reading.lean,
   2. the remaining-budget guard (page.odin: budget_ok). This covers only the model below. The
      shipped guard and the whole page decision are proved in ../pages/proofs,
-  3. the checked decimal digit step (meta.odin: parse_u64_dec),
+  3. the checked decimal digit step (meta.odin: parse_u64_dec). This too covers only the
+     model; the shipped step is proved in the same file,
   4. the page/retry exchange bound (page.odin and machine.odin: run). This covers only the
      model below. The retry policy is proved on the shipped code in ../retry/proofs, and
      ../replay counts the exchanges of the real client.

@@ -113,7 +113,7 @@ Every fixture name is unique, because the runner is parallel.
 
 | Test | Oracle |
 | --- | --- |
-| `test_diff_range_select_against_byte_scan` | Visits every index and keeps those inside `[a,b]`. Sizes 0 to 8 against bounds including `u64` max and max-1, plus closed-form checks at size `u64` max. |
+| `test_diff_range_select_against_byte_scan` | Visits every index and keeps those inside `[a,b]`. Sizes 0 to 8 against bounds including `u64` max and max-1, plus closed-form checks for sizes and bounds up to `u64` max. The arithmetic is proved in `odin/decimal`. |
 | `test_diff_sort_and_pagination_against_naive_model` | Hand-written unsigned byte comparison, insertion sort with dedupe, and filter-then-take paging. 300 seeded rounds with cursors that exist, are random or are absent, limits 0 to 5, and a drain with limits 1 to 4. Keys include `/`, `.`, `é`, byte `0xff`, and capital `A`. |
 | `test_diff_rust_invalid_key_table_on_every_operation` | The 11 invalid keys from the Rust adapter's `path_traversal_and_invalid_keys_rejected`, against head, get, delete, put, put_file, stream and export. Nothing may be created in the bucket, import or outside directories. |
 | `test_diff_store_against_in_memory_model` | 300 seeded random put, delete, get, head and list operations against a plain map, with a pool of 11 keys that never prefix one another. Checkpoints cover head size and MD5 ETag, bytes, and listings for 9 prefixes at limits 1 to 4 and 1000. It then reopens writable and read-only and re-verifies. Each object must be a raw file at `<root>/<bucket>/<key>`. No stage may remain. |

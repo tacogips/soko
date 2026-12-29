@@ -1,6 +1,7 @@
 package s3xml
 
 import "core:mem"
+import "../decimal"
 
 // Bounded, non-recursive XML scanner producing a flat node arena.
 //
@@ -136,19 +137,19 @@ decode_reference :: proc(in_: []u8, pos: int) -> (r: rune, next: int, ok: bool) 
 	if i >= len(in_) {return 0, 0, false}
 	if in_[i] == '#' {
 		i += 1
-		base: u32 = 10
+		base: u64 = 10
 		if i < len(in_) && in_[i] == 'x' {
 			base = 16
 			i += 1
 		}
 		digits_start := i
-		v: u32 = 0
+		v: u64 = 0
 		for i < len(in_) && in_[i] != ';' {
 			d := hex_value(in_[i])
-			if d < 0 || u32(d) >= base {return 0, 0, false}
-			// Guard: base*v + d <= 0x10FFFF.
-			if v > (0x10FFFF - u32(d)) / base {return 0, 0, false}
-			v = v * base + u32(d)
+			if d < 0 || u64(d) >= base {return 0, 0, false}
+			n := decimal.append_digit(v, u64(d), base, 0x10FFFF)
+			if !n.ok {return 0, 0, false}
+			v = n.value
 			i += 1
 		}
 		if i == digits_start || i >= len(in_) {return 0, 0, false}

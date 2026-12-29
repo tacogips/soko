@@ -8,7 +8,8 @@ Standalone proofs for the pure algorithms of `odin/objectfs` (see `names.odin`).
   keys, the acceptance predicate of `split_slash`, `effective_limit` / `pick_cursor`, and
   pagination progress/losslessness over strictly ascending distinct keys, including the
   feed-back of the emitted continuation token (`token_feed`). These definitions are a model:
-  no theorem here is about extracted Odin code. The binary search inside `page_bounds` is
+  no theorem here is about extracted Odin code. The arithmetic of `range_select` is proved in
+  `../../decimal/proofs/Reading.lean` (`resolve_closed`) on the shipped code. The binary search inside `page_bounds` is
   proved in `../paging/proofs/Page.lean` on code extracted from the shipped package. The OS
   behaviour, digest implementations and allocation are NOT proved; native and differential
   tests cover them.
