@@ -9,6 +9,7 @@ import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 import "../s3xml"
 import "../sigv4"
+import "effect"
 
 // ---------------------------------------------------------------- request
 
@@ -27,13 +28,63 @@ Request_Spec :: struct {
 	on_attempt: proc(user: rawptr, attempt: int) -> Error,
 	sink:       rawptr,
 	max_response: u64, // zero: client cap
+	// Reads the answer of an operation that a server may answer with 200 before it has done the
+	// work. nil: a 2xx status is the success. It gets every whole 2xx answer, borrows it for the
+	// call, and is not called for any other.
+	read_body: proc(user: rawptr, r: ^http.Response) -> Body_Answer,
+	body_user: rawptr,
+}
+
+// Body_Answer is what a 2xx answer means. Only `Done` is a success; `err` is the error of the
+// other two. An `Error` whose code is temporary is repeated, `Nothing` never.
+@(private)
+Body_Answer :: struct {
+	said:   effect.Said,
+	err:    Error,
+	code:   [128]u8, // safe_token of the error document
+	code_n: int,
+	rid:    [128]u8, // safe_token, when the answer has no such header
+	rid_n:  int,
+}
+
+// body_answer translates the outcome of a decoder, and releases it.
+@(private)
+body_answer :: proc(out: ^s3xml.Outcome, allocator: mem.Allocator) -> (a: Body_Answer) {
+	switch out.kind {
+	case .Success:
+		a.said = .Done
+	case .Service_Error:
+		a.said = .Error
+		code := out.error.code if safe_token(out.error.code) else ""
+		a.err = code_error(code)
+		a.code_n = copy(a.code[:], code)
+		if rid, ok := out.error.request_id.?; ok && safe_token(rid) { a.rid_n = copy(a.rid[:], rid) }
+		s3xml.destroy_outcome(out, allocator)
+	case .Local_Failure:
+		a.err = .Invalid_Response
+		#partial switch out.failure {
+		case .Limit, .Overflow:
+			a.err = .Limit
+		case .Allocation:
+			a.err = .Allocation
+		}
+	}
+	return a
+}
+
+// header_request_id is the validated request id of an answer, borrowed from it, or "".
+@(private)
+header_request_id :: proc(r: ^http.Response) -> string {
+	rid, ok := header_first(as_pairs(r.head.fields), "x-amz-request-id")
+	rid = trim_ows(rid)
+	return rid if ok && safe_token(rid) else ""
 }
 
 EMPTY_SHA256_HEX :: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 @(private)
 authorize :: proc(c: ^Client, op: Operation, fail: ^Failure) -> Error {
-	if capability_for(op) not_in c.caps { return set_fail(c, fail, op, .Policy_Denied, 0, "", "", 0) }
+	if !(required_capabilities(op) <= c.caps) { return set_fail(c, fail, op, .Policy_Denied, 0, "", "", 0) }
 	return .None
 }
 
@@ -197,14 +248,14 @@ build_fields :: proc(
 }
 
 // send_once makes every exchange of this package: one attempt with a fresh clock reading and
-// signature. It checks the capability first, so a client that lost it in the middle of a call
+// signature. It checks the capabilities first, so a client that lost one in the middle of a call
 // sends nothing more. `sent` is false when the attempt ended before the transport; `err` says
 // why, and `hf` and `resp` are empty. Otherwise the caller examines `hf` and owns `resp`, which
 // it releases with http.response_destroy. The signed head is released on every path. `now`
 // receives the clock reading.
 @(private)
 send_once :: proc(c: ^Client, s: ^Request_Spec, now: ^i64) -> (resp: http.Response, hf: http.Failure, sent: bool, err: Error) {
-	if capability_for(s.op) not_in c.caps { return {}, {}, false, .Policy_Denied }
+	if !(required_capabilities(s.op) <= c.caps) { return {}, {}, false, .Policy_Denied }
 	reading, clock_ok := now_unix(c)
 	if !clock_ok { return {}, {}, false, .Clock }
 	now^ = reading
@@ -243,7 +294,8 @@ Run_Info :: struct {
 	attempts: int,
 	retries:  int,
 	now:      i64,
-	effect:   Write_Effect, // PUT and DELETE only
+	effect:   Write_Effect, // operations that write only
+	before:   Write_Effect, // the effect of the attempts before the last one
 }
 
 // Prev remembers the retryable failure of the previous attempt so a failing
@@ -298,7 +350,7 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 		if !sent { return {}, set_fail(c, fail, s.op, se, 0, "", "", attempts, budget.used) }
 
 		if hf.err != .None {
-			add_reply(info, s.op, reply_of_failure(hf))
+			add_reply(info, s.op, reply_of_failure(hf, s.read_body != nil))
 			e, kind := classify_http(hf, s.gate)
 			if wait, repeat := retry_next(&budget, kind, hf.status, "", s.replayable); repeat {
 				prev_set(&prev, e, hf.status, "", "")
@@ -309,10 +361,34 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 		}
 
 		status := r.head.status
-		if is_success_status(status) {
+		if is_success_status(status) && s.read_body == nil {
 			add_reply(info, s.op, reply_of_status(status, ""))
 			info.retries = budget.used
 			return r, .None
+		}
+		if is_success_status(status) {
+			a := s.read_body(s.body_user, &r)
+			code := string(a.code[:a.code_n])
+			add_reply(info, s.op, effect.judge_body(true, status_u32(status), true, retryable_code(code), a.said))
+			if a.said == .Done {
+				info.retries = budget.used
+				return r, .None
+			}
+			// A reader that gives no reason still does not make a success.
+			e := a.err if a.err != .None else Error.Invalid_Response
+			rid := header_request_id(&r)
+			if rid == "" { rid = string(a.rid[:a.rid_n]) }
+			if a.said == .Error {
+				if wait, repeat := retry_next(&budget, .Status, status, code, s.replayable); repeat {
+					prev_set(&prev, e, status, code, rid)
+					http.response_destroy(&r)
+					do_sleep(c, wait)
+					continue
+				}
+			}
+			set_fail(c, fail, s.op, e, status, code, rid, attempts, budget.used)
+			http.response_destroy(&r)
+			return {}, e
 		}
 
 		d := error_details(c, s.op, s.method, &r)

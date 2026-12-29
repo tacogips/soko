@@ -101,7 +101,7 @@ not success: the completion, the digest check and the rename follow.
 
 ## Failed writes
 
-A PUT or DELETE can fail after the server has done the work, for example
+A PUT, a DELETE, a copy or a batch delete can fail after the server has done the work, for example
 when only the answer is lost. `s3.Failure.effect` says what the call may
 have done to the object: `None` (nothing), `Unknown` (perhaps) or
 `Committed` (the server accepted the write, although the call failed).
@@ -111,6 +111,21 @@ may be the result of an earlier attempt of the same call.
 `put_object_file` refuses a file that changes while it is copied, with
 `File_Io` and `Failure.source_changed`, and sends nothing. See the
 [design and its limits](docs/migration/soko-write-effect.md).
+
+## Copy and batch delete
+
+`s3.copy_object` copies an object on the server, also between buckets of one
+endpoint. It needs the capabilities `Read` and `Write`. Set `source_if_match` to
+copy only a known version of the source. The server may answer 200 before the
+copy has ended, so only a whole `CopyObjectResult` counts as success. A copy
+must end within `request_timeout`, and S3 copies at most 5 GB in one request.
+
+`s3.delete_objects` deletes up to 1000 keys with one request. Its report has one
+line for each key, in the order of the call: `Deleted`, `Failed` with a code, or
+`Unclear`. The error is `None` only when the server confirmed every key. The
+report is there **also when the call returns an error**, whenever the server sent
+a list, so always call `s3.delete_report_destroy`. The codes in it are borrowed.
+See the [design and its limits](docs/migration/soko-copy-and-batch-delete.md).
 
 ## Durable file publication
 

@@ -3,14 +3,19 @@ package s3
 import "../../vendor/odin-http-client/odin/http"
 import "effect"
 
-// What a failed PUT or DELETE may have done. The rule itself is the proved package ./effect;
+// What a failed write may have done. The rule itself is the proved package ./effect;
 // this file translates transport failures and HTTP answers into its evidence.
 
 Write_Effect :: effect.Effect // None, Unknown, Committed
 
 @(private)
 is_write :: proc "contextless" (op: Operation) -> bool {
-	return op == .Put_Object || op == .Delete_Object
+	switch op {
+	case .Put_Object, .Delete_Object, .Copy_Object, .Delete_Objects:
+		return true
+	case .Head_Bucket, .Head_Object, .Get_Object, .List_Objects:
+	}
+	return false
 }
 
 // request_sent is false only when no byte of the request can have reached the server. A
@@ -37,8 +42,10 @@ status_u32 :: proc "contextless" (status: int) -> u32 {
 	return u32(status) if status >= 0 && status <= 999 else 0
 }
 
+// body_decides: a 2xx status alone does not say that the work was done, so a cut 200 proves nothing.
 @(private)
-reply_of_failure :: proc(hf: http.Failure) -> effect.Reply {
+reply_of_failure :: proc(hf: http.Failure, body_decides := false) -> effect.Reply {
+	if body_decides { return effect.judge_body(request_sent(hf), status_u32(hf.status), false, false, .Nothing) }
 	return effect.judge(request_sent(hf), status_u32(hf.status), false, false)
 }
 
@@ -51,7 +58,9 @@ reply_of_status :: proc(status: int, code: string) -> effect.Reply {
 
 @(private)
 add_reply :: proc(info: ^Run_Info, op: Operation, reply: effect.Reply) {
-	if is_write(op) { info.effect = effect.add(info.effect, reply) }
+	if !is_write(op) { return }
+	info.before = info.effect
+	info.effect = effect.add(info.effect, reply)
 }
 
 // fail_after_write reports a local failure that follows an accepted write.

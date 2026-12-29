@@ -113,6 +113,8 @@ Operation :: enum {
 	Put_Object,
 	Delete_Object,
 	List_Objects,
+	Copy_Object,
+	Delete_Objects,
 }
 
 Capability :: enum {
@@ -124,16 +126,23 @@ Capability :: enum {
 
 Capabilities :: bit_set[Capability]
 
-// capability_for returns the capability checked before opening files or
-// sending (invariant 5).
+// capability_for returns the main capability of an operation. A copy needs another one:
+// the client checks required_capabilities.
 capability_for :: proc "contextless" (op: Operation) -> Capability {
 	switch op {
 	case .Head_Bucket, .Head_Object, .Get_Object: return .Read
-	case .Put_Object:                             return .Write
-	case .Delete_Object:                          return .Delete
+	case .Put_Object, .Copy_Object:               return .Write
+	case .Delete_Object, .Delete_Objects:         return .Delete
 	case .List_Objects:                           return .List
 	}
 	return .Read
+}
+
+// required_capabilities returns every capability checked before opening files
+// or sending (invariant 5). A copy reads its source and writes its destination.
+required_capabilities :: proc "contextless" (op: Operation) -> Capabilities {
+	if op == .Copy_Object { return {.Read, .Write} }
+	return {capability_for(op)}
 }
 
 // Credentials are borrowed from the caller and copied on client init.
@@ -223,7 +232,7 @@ Failure :: struct {
 	digest_mismatch: bool,
 	part_number: u64, // one-based, zero when no part failed
 	published: bool, // the destination changed before a durability error
-	// PUT and DELETE: what this call may have done to the object. Unknown means that a request
+	// Operations that write: what this call may have done, for delete_objects to any of its keys. Unknown means that a request
 	// may have been carried out although its answer was lost or temporary; Committed that the
 	// server accepted one although the call failed. Always None for operations that only read.
 	effect: Write_Effect,

@@ -30,3 +30,27 @@ add :: proc(e: Effect, r: Reply) -> Effect {
 	if r == .Unclear { return .Unknown }
 	return e
 }
+
+// Said is what the body of a 2xx answer says, for a request that a server may answer with 200
+// before it has done the work.
+Said :: enum u8 {
+	Nothing, // no document that could be understood
+	Done,
+	Error,
+}
+
+// judge_body is judge for such a request: a 2xx status alone proves nothing.
+judge_body :: proc(sent: bool, status: u32, complete: bool, transient: bool, said: Said) -> Reply {
+	if !sent || status < 200 || status > 299 { return judge(sent, status, complete, transient) }
+	if !complete { return .Unclear }
+	switch said {
+	case .Done:
+		return .Accepted
+	case .Error:
+		if transient { return .Unclear }
+		return .Refused
+	case .Nothing:
+		return .Unclear
+	}
+	return .Unclear
+}

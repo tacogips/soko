@@ -12,7 +12,7 @@ is_success_status :: proc "contextless" (status: int) -> bool {
 }
 
 is_bucket_level :: proc "contextless" (op: Operation) -> bool {
-	return op == .Head_Bucket || op == .List_Objects
+	return op == .Head_Bucket || op == .List_Objects || op == .Delete_Objects
 }
 
 // map_status converts a failed final status into a typed error. `code` is the
@@ -38,6 +38,22 @@ map_status :: proc "contextless" (op: Operation, status: int, code: string) -> E
 		return .Unavailable
 	}
 	return .Http_Error
+}
+
+// code_error is the error of an S3 code that came inside a 200, where no status
+// tells: an error document, or one key of a batch. "" is a code that is not usable.
+code_error :: proc "contextless" (code: string) -> Error {
+	switch code {
+	case "AccessDenied":
+		return .Access_Denied
+	case "NoSuchKey":
+		return .Not_Found_Object
+	case "NoSuchBucket":
+		return .Not_Found_Bucket
+	case "PreconditionFailed":
+		return .Precondition_Failed
+	}
+	return .Unavailable if retryable_code(code) else .Http_Error
 }
 
 // fallback_code is the Rust fallback code when no error document is usable.

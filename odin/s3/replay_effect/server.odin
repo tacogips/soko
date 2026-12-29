@@ -8,6 +8,12 @@ OUR_BYTES :: "written by this call"
 OLD_BYTES :: "here before the call"
 THEIR_BYTES :: "written by another client"
 
+// The answers to a copy. S3 sends them all with status 200.
+COPIED :: "<CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;ours&quot;</ETag></CopyObjectResult>"
+FAILED_LATE :: "<Error><Code>InternalError</Code></Error>"
+FAILED_INSIDE :: "<Error><Code>AccessDenied</Code></Error>"
+GARBLED :: "<Other/>"
+
 Mutation :: enum {
 	None,
 	Lost_As_Dial, // the transport reports a lost reply as a refused connection
@@ -15,11 +21,14 @@ Mutation :: enum {
 	One_Retry_Less, // the client gives up early
 	Condition_Dropped, // the condition header never reaches the server
 	Busy_Does_Work, // the server does what the trace says was not done
+	Late_Without_Document, // a copy that failed late is answered with an empty 200
+	Inside_Is_Temporary, // the error inside the 200 has a temporary code
 }
 
 // Server keeps its own object and decides from the request alone. A trace says only what
 // happens to the exchange (`how`, `does`) and what the rival does before it.
 Server :: struct {
+	copying:  bool, // the call is a copy
 	rows:     []Row, // borrowed from the replay
 	at:       int, // state of the last exchange
 	mutation: Mutation,
@@ -57,6 +66,11 @@ decide :: proc(s: ^Server, req: http.Request) -> int {
 	if req.uri != "http://127.0.0.1:9/example-bucket/object" { return 400 }
 	if req.method == .DELETE { return 204 if s.present else 404 }
 	if req.method != .PUT { return 400 }
+	if s.copying {
+		sent, _ := req.source.([]u8)
+		if header(req, "x-amz-copy-source") != "/source-bucket/a%20source%3Fversion" || len(sent) != 0 { return 400 }
+		return 200
+	}
 	if s.mutation != .Condition_Dropped {
 		if header(req, "if-none-match") == "*" && s.present { return 412 }
 		if want := header(req, "if-match"); want != "" {
@@ -73,18 +87,29 @@ perform :: proc(s: ^Server, req: http.Request) {
 		s.present = false
 		return
 	}
+	if s.copying {
+		s.present, s.object = true, OUR_BYTES // the server has the source
+		return
+	}
 	sent, _ := req.source.([]u8)
 	n := copy(s.body[:], sent)
 	s.object = string(s.body[:n]) if n == len(sent) else "too long"
 	s.present = true
 }
 
-answer :: proc(status: int, allocator: mem.Allocator) -> (http.Response, http.Failure) {
+answer :: proc(status: int, text: string, allocator: mem.Allocator) -> (http.Response, http.Failure) {
 	head := http.Head{status = status}
 	raw, err := make([]u8, 1, allocator)
 	if err != nil { return {}, {err = .Allocation, phase = .Head} }
 	head.raw = raw
-	return {head = head, allocator = allocator}, {}
+	if text == "" { return {head = head, allocator = allocator}, {} }
+	body, be := make([]u8, len(text), allocator)
+	if be != nil {
+		delete(raw, allocator)
+		return {}, {err = .Allocation, phase = .Body}
+	}
+	copy(body, text)
+	return {head = head, body = body, count = u64(len(body)), allocator = allocator}, {}
 }
 
 // stop ends the call with a failure that the client neither repeats nor counts.
@@ -112,6 +137,7 @@ transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> 
 	}
 	status := 0
 	failure: http.Failure
+	text := ""
 	switch row.how {
 	case "dial":
 		failure = {err = .Connect, phase = .Dial}
@@ -125,9 +151,23 @@ transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> 
 		}
 	case "deny":
 		status = 403
+	case "late", "garbled", "inside":
+		status = decide(s, req)
+		if status < 300 && row.does { perform(s, req) }
+		switch row.how {
+		case "late":
+			text = "" if s.mutation == .Late_Without_Document else FAILED_LATE
+		case "garbled":
+			text = GARBLED
+		case "inside":
+			text = FAILED_LATE if s.mutation == .Inside_Is_Temporary else FAILED_INSIDE
+		}
 	case "cut", "answer":
 		status = decide(s, req)
-		if status < 300 { perform(s, req) }
+		// A cut answer to a copy says nothing; only the trace knows whether it was made.
+		works := row.how == "answer" || !s.copying || row.does
+		if status < 300 && works { perform(s, req) }
+		if status == 200 && s.copying { text = COPIED }
 		if row.how == "cut" {
 			failure = {err = .Truncated, phase = .Body, status = 0 if s.mutation == .Cut_Without_Status else status}
 		}
@@ -144,5 +184,5 @@ transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> 
 	}
 	if s.field != "" { return stop() }
 	if failure.err != .None { return {}, failure }
-	return answer(status, allocator)
+	return answer(status, text, allocator)
 }

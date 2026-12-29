@@ -14,13 +14,17 @@
       {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
+    "odin/s3/specs/batch.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(all|some|temporary|silent|both|stranger|lost|late|inside|garbled|denied|spent)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
+    ],
     "odin/s3/specs/create.qnt": [
       {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(made|small|exists|small_exists|rival|own|small_own|lost|gone|conflict|unknown|spent|cancel|denied)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/effect.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied)_run$", "verify": ["--backend", "tlc"]},
-      {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_(lost_is_none|busy_is_refused|sent_is_committed)_run$"}
+      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied|copy|copy_inside|copy_late|copy_garbled)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_(lost_is_none|busy_is_refused|sent_is_committed|status_is_enough|late_is_refused)_run$"}
     ],
     "odin/s3/specs/parallel.qnt": [
       {"samples": 1000, "traces": 300, "steps": 9, "seed": 12345, "runs": "^(whole|backwards|range|range_alone|digest|exhausted|changed|other|ignored|cancel|cancel_repeat|cancel_last)_run$", "verify": ["--backend", "tlc"]},
@@ -59,6 +63,7 @@
     "odin/publish/replay": {"models": ["odin/publish/model/publish.qnt"]},
     "odin/s3/multipart/replay": {"models": ["odin/s3/multipart/upload.qnt"]},
     "odin/s3/replay": {"models": ["odin/s3/specs/s3.qnt"]},
+    "odin/s3/replay_batch": {"models": ["odin/s3/specs/batch.qnt"]},
     "odin/s3/replay_create": {"models": ["odin/s3/specs/create.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
     "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},

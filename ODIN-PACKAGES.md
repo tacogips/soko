@@ -24,11 +24,17 @@ its core fragment has no strings. `objectfs` keeps the key comparison. The
 runners `odin/objectfs/replay` and `odin/objectfs/replay_listing` import
 objectfs and have no production callers.
 
-The pure `odin/s3/effect` package decides what a failed PUT or DELETE may have
+The pure `odin/s3/effect` package decides what a failed write may have
 done, from the evidence of each attempt. It is separate because Raven extracts
 whole packages. `odin/s3` translates HTTP failures and answers into that
 evidence. The runner `odin/s3/replay_effect` imports s3 and has no production
 callers.
+
+The pure `odin/s3/batch` package decides what the answer to a batch delete says
+about one key and about the whole request. It never sees a name:
+`odin/s3/delete_objects.odin` compares the names. It is separate for the same
+reason. The runner `odin/s3/replay_batch` drives `delete_objects` with the traces
+of one model. It imports s3 and http and has no production callers.
 
 The pure `odin/s3/retry` package decides whether a failed attempt is repeated,
 how long to wait and what is left of the budget. It is separate for the same
@@ -112,6 +118,7 @@ mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay -
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/sigv4/fold --forbid odin/s3 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+mise exec -- python "$deps" odin/s3/batch --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

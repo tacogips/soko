@@ -1,5 +1,5 @@
 // Replays traces of ../specs/effect.qnt on the real client. One trace is one call of
-// put_object_bytes or delete_object with a scripted clock, sleep and transport. The trace
+// put_object_bytes, delete_object or copy_object with a scripted clock, sleep and transport. The trace
 // supplies the configuration and the fate of each exchange; the runner's own server decides
 // every answer from the request that the client sent.
 //
@@ -18,7 +18,7 @@ sleep :: proc(_: rawptr, _: u64) {}
 // replay_rows makes the call and returns the first field that differs, and where.
 replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int) {
 	start := rows[0]
-	s := Server{rows = rows, mutation = mutation, present = start.cfg.old, object = OLD_BYTES}
+	s := Server{rows = rows, mutation = mutation, present = start.cfg.old, object = OLD_BYTES, copying = start.cfg.kind == "copy"}
 	if object_name(&s) != start.store { return "object", 0 }
 
 	cfg := s3.default_config()
@@ -38,9 +38,13 @@ replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int)
 	defer s3.failure_destroy(&f)
 	put: s3.Put_Result
 	defer s3.put_result_destroy(&put, c.allocator)
+	copied: s3.Copy_Result
+	defer s3.copy_result_destroy(&copied, c.allocator)
 	err: s3.Error
 	if start.cfg.kind == "delete" {
 		err = s3.delete_object(&c, "example-bucket", "object", &f)
+	} else if start.cfg.kind == "copy" {
+		copied, err = s3.copy_object(&c, "source-bucket", "a source?version", "example-bucket", "object", {}, &f)
 	} else {
 		cond: s3.Put_Conditions
 		switch start.cfg.kind {
@@ -66,6 +70,10 @@ replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int)
 	if s.requests != want_attempts { return "attempts", s.at }
 	if err == .None {
 		if end.effect != "Committed" { return "effect", s.at }
+		if start.cfg.kind == "copy" {
+			if !copied.has_etag || copied.etag != "ours" || copied.weak || copied.last_modified != "2026-01-01T00:00:00.000Z" { return "result", s.at }
+			return "", 0
+		}
 		digest := sigv4.digest_hex(sigv4.sha256(transmute([]u8)string(OUR_BYTES)))
 		if start.cfg.kind != "delete" && (put.size != u64(len(OUR_BYTES)) || put.sha256 != digest) { return "result", s.at }
 		return "", 0

@@ -62,23 +62,24 @@ decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 	last := record(&d, q.field_value(r, "last"), "act", "how", "does", "rival")
 	row = Row{
 		cfg = {
-			kind = choice(&d, cfg, "kind", "put", "create", "replace", "delete"),
+			kind = choice(&d, cfg, "kind", "put", "create", "replace", "delete", "copy"),
 			retries = number(&d, cfg, "retries", 0, 2),
 			old = flag(&d, cfg, "old"),
 		},
 		act = choice(&d, last, "act", "init", "exchange", "rest"),
-		how = choice(&d, last, "how", "", "dial", "lost", "cut", "busy", "deny", "answer"),
+		how = choice(&d, last, "how", "", "dial", "lost", "cut", "busy", "deny", "answer", "late", "inside", "garbled"),
 		does = flag(&d, last, "does"),
 		rival = choice(&d, last, "rival", "", "write", "remove"),
 		store = choice(&d, r, "store", "absent", "old", "ours", "theirs"),
 		applied = flag(&d, r, "applied"),
 		attempts = number(&d, r, "attempts", 0, 3),
 		phase = choice(&d, r, "phase", "running", "done"),
-		err = choice(&d, r, "err", "", "Unavailable", "Access_Denied", "Precondition_Failed", "Not_Found_Object"),
+		err = choice(&d, r, "err", "", "Unavailable", "Access_Denied", "Precondition_Failed", "Not_Found_Object", "Invalid_Response"),
 		status = number(&d, r, "status", 0, 599),
 		effect = choice(&d, r, "effect", "None", "Unknown", "Committed"),
 	}
 	d.bad ||= (row.act == "exchange") != (row.how != "")
+	d.bad ||= row.cfg.kind != "copy" && (row.how == "late" || row.how == "inside" || row.how == "garbled")
 	d.bad ||= row.act != "exchange" && (row.does || row.rival != "")
 	return row, !d.bad
 }

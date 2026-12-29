@@ -134,9 +134,20 @@ advances the real stage executor through one operation at a time.
 
 `mise run test:writes` runs the parts outside this package:
 
-- `effect/effect_test.odin`: `judge` for statuses 0 to 999 with all flags, and all 12 cells of `add`.
-- `replay_effect`: seven checked-in Quint traces, each one real call of `put_object_bytes` or `delete_object`, and five wrong executors that must be caught in a named field.
+- `effect/effect_test.odin`: `judge` for statuses 0 to 999 with all flags, and all 12 cells of `add`; `judge_body` for the same with each `Said`.
+- `replay_effect`: eleven checked-in Quint traces, each one real call of `put_object_bytes`, `delete_object` or `copy_object`, and seven wrong executors that must be caught in a named field.
 - `tests/signing/writes.py` with `tests/writes`: real files over real HTTP, with lost and cut answers, a closed port and interrupted downloads.
+
+`mise run test:batch` runs the parts of the copy and the batch delete outside this package:
+
+- `batch/batch_test.odin`: every cell of `hear` and `join`.
+- `replay_batch/replay_test.odin`: twelve checked-in traces of `specs/batch.qnt`, each one a real call; every prefix of them; five wrong executors that must be caught in a named field; wrong expected values.
+- `tests/signing/batch.py` with `tests/batch`: copies and batches over real HTTP, with lost answers, an error inside a 200, 1000 keys, a denied key and a key left out. Every signature and MD5 is checked.
+
+`copy_object_test.odin` and `delete_objects_test.odin` in this package (`test:storage`) cover
+the requests, all 16 capability sets, a right that is taken away before a repeat, every way in
+which a 200 is not a success, the codes, every answer of up to four entries over three keys, lost
+answers and allocation sweeps.
 
 `write_effect_test.odin` in this package covers the error, the attempts and the effect of
 each kind of failure, operations that only read, requests that were never sent, local

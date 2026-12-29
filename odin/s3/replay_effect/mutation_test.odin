@@ -7,13 +7,14 @@ DIR :: "odin/s3/replay_effect/traces/"
 TRACES := [?]string {
 	DIR + "own_write_run.itf.json", DIR + "rival_run.itf.json", DIR + "cut_run.itf.json",
 	DIR + "delete_run.itf.json", DIR + "exhausted_run.itf.json", DIR + "recovered_run.itf.json",
-	DIR + "denied_run.itf.json",
+	DIR + "denied_run.itf.json", DIR + "copy_run.itf.json", DIR + "copy_inside_run.itf.json",
+	DIR + "copy_late_run.itf.json", DIR + "copy_garbled_run.itf.json",
 }
 
 @(test)
 effect_traces :: proc(t: ^testing.T) {
-	hows := [?]string{"dial", "lost", "cut", "busy", "deny", "answer"}
-	kinds := [?]string{"put", "create", "replace", "delete"}
+	hows := [?]string{"dial", "lost", "cut", "busy", "deny", "answer", "late", "inside", "garbled"}
+	kinds := [?]string{"put", "create", "replace", "delete", "copy"}
 	how_seen: [len(hows)]bool
 	kind_seen: [len(kinds)]bool
 	for path in TRACES {
@@ -43,6 +44,8 @@ effect_trace_controls :: proc(t: ^testing.T) {
 		{DIR + "recovered_run.itf.json", .One_Retry_Less, "attempts"},
 		{DIR + "own_write_run.itf.json", .Condition_Dropped, "status"},
 		{DIR + "recovered_run.itf.json", .Busy_Does_Work, "object"},
+		{DIR + "copy_run.itf.json", .Late_Without_Document, "attempts"},
+		{DIR + "copy_inside_run.itf.json", .Inside_Is_Temporary, "attempts"},
 	}
 	for item in cases {
 		code, field, _, _ := replay_trace(item.path, item.mutation)

@@ -127,25 +127,27 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `progress/`, `transfer_progress.odin` | The proved rule for reported counts, and the meter that calls the hook. |
 | `parts/` | The proved partition and scheduler of a parallel download. |
 | `client.odin` | `Client`, `client_init/destroy`, injectable `Hooks` (clock, sleep, transport), and the operations below. A transport hook that wraps the network calls `client_transport` (`machine.odin`), which keeps the configured certificate bundle. |
+| `copy_object.odin` | `copy_object`: the encoded source, its condition and the result. |
+| `delete_objects.odin`, `batch/` | `delete_objects`: the request, the comparison of the names and the report; the proved rules for one key and for the call. |
 | `effect/`, `write_effect.odin` | The proved evidence rule for failed writes, and its translation from HTTP failures and answers. |
 | `files.odin`, `sys_darwin.odin` | Upload snapshot with change detection, stage verification reads and Darwin file bindings. |
 | `stage.odin` | Stage ownership and execution of the shared publication machine. |
 | `machine.odin` | The request machine: `send_once`, `run`, `attempt_once`, classification and error details. |
 | `gate.odin` | `Gate` and `gate_decide`: what may happen to a body, decided on the final head. |
 | `retry/` | The proved retry and restart policy. |
-| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download and the create-only upload. |
+| `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload and the batch delete. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
 | `smoke/main.odin` | Coordinator smoke executable. |
 
 ## Operations
 
-`head_bucket`, `head_object` (optional If-None-Match, 304 gives `Not_Modified`), `put_object_bytes`, `put_object_file`, `get_object_bytes` (optional range, If-Match, If-None-Match, pinned total, byte cap), `download_file` (HEAD, resolve range, stage, GET with If-Match and a closed range, validated flush/close/rename), `delete_object`, `list_page` (one decoded page, unchanged) and `list_all` (bounded walk). Every operation takes an optional `^Failure` carrying status, validated S3 code, first `x-amz-request-id`, attempt count and `cleanup_failed`.
+`head_bucket`, `head_object` (optional If-None-Match, 304 gives `Not_Modified`), `put_object_bytes`, `put_object_file`, `get_object_bytes` (optional range, If-Match, If-None-Match, pinned total, byte cap), `download_file` (HEAD, resolve range, stage, GET with If-Match and a closed range, validated flush/close/rename), `delete_object`, `copy_object` (optional ETag of the source), `delete_objects` (one line for each key), `list_page` (one decoded page, unchanged) and `list_all` (bounded walk). Every operation takes an optional `^Failure` carrying status, validated S3 code, first `x-amz-request-id`, attempt count and `cleanup_failed`.
 
 Opt-in `download_file_parallel` and per-client supplemental CA trust pass
 `verify:soko-s3`. See [the slice design](../../docs/migration/port-soko-s3.md)
 for their invariants and remaining integration gaps. Multipart scheduling has
 a separate implementation record in [multipart/implementation.md](multipart/implementation.md).
-Resume, caching, copy, batch delete and presign remain open.
+Caching and presign remain open.
 
 ## Decisions worth reviewing
 
@@ -209,13 +211,22 @@ workers join. The transfer reports the shared machine's outcome through
 ## Effect of a failed write
 
 `run` adds one reply to `Run_Info.effect` after every return of the transport
-for `Put_Object` and `Delete_Object`, before it decides about a retry. One
+for each operation that writes, before it decides about a retry. One
 `defer` copies the effect into `Failure` on every error return, including
 clock, signing and allocation failures before a later attempt.
 `fail_after_write` does the same when the result of an accepted PUT cannot be
 built. An answer that the retry policy would repeat counts as unknown, also
 when no retry is left. `run_once` and multipart uploads are not changed:
 `Upload_Failure` keeps its own report.
+
+`copy_object` and `delete_objects` set `Request_Spec.read_body`. `run` calls it for
+every whole 2xx answer, and all replies of such a request go through
+`effect.judge_body`, so a cut 200 is `Unclear`. The reader parses the document into
+a struct of the caller and says `Done`, `Error` or `Nothing`; only `Error` with a
+temporary code is repeated. For a batch `Done` means that the list was read.
+`delete_objects` then judges each key from `Run_Info.before`, the effect of the
+earlier attempts, and replaces what `run` said about the whole call. The lines of
+the report are allocated before the request is sent.
 
 `snapshot_file` probes for one byte past the first size and compares size and
 modification time with a second `fstat`. A rewrite that keeps both is not
