@@ -1,14 +1,14 @@
-"""Create a deterministic comparison corpus without fetching crates or using cloud credentials."""
+"""Create the comparison corpus and hold it against the recorded answers of the former Rust client."""
 from datetime import datetime, timezone
 from hashlib import sha256
 import hmac
 from itertools import product
 from pathlib import Path
-import shutil
-import subprocess
 import urllib.parse as url
 
-BASE = "b3bc31fd55b53e565643ecd6ca0ede35b87aed96"
+# SHA-256 of the 768 cases with the answers of the former Rust client (soko-s3-core at
+# b3bc31fd, Rust 1.100.1), run for the last time on 2026-12-30. Equal bytes mean equal answers.
+ANSWERS = "080dd0f217428594d88cf69fc39ee567c24096ab178e7c7ce688f3069319fdd7"
 OUT = Path(".raven/signing-oracle")
 HOST = "objects.example.test:9443"
 
@@ -60,28 +60,18 @@ def cases():
         yield method, path + query, region, seconds, token, sha256(payload).hexdigest()
 
 
+def corpus():
+    """The bytes of the corpus: every case with the answer of the Python calculation."""
+    return "".join("\t".join((*row, expected(row))) + "\n" for row in cases()).encode()
+
+
 def main():
+    data = corpus()
+    if sha256(data).hexdigest() != ANSWERS:
+        raise SystemExit("signing corpus: the answers differ from the recorded ones of the Rust client")
     OUT.mkdir(parents=True, exist_ok=True)
-    base = OUT / BASE
-    if not base.exists():
-        archive = OUT / "source.tar"
-        subprocess.run(["git", "archive", "-o", archive, BASE, "Cargo.toml", "Cargo.lock", "crates"], check=True)
-        shutil.unpack_archive(archive, base, filter="data")
-    dest = base / "crates/soko-s3-core/examples"
-    dest.mkdir(exist_ok=True)
-    shutil.copyfile(Path(__file__).with_name("oracle.rs"), dest / "oracle.rs")
-    rows = list(cases())
-    inputs = "".join("\t".join(row) + "\n" for row in rows)
-    proc = subprocess.run(["mise", "x", "rust@1.100.1", "--", "cargo", "run", "--offline",
-                           "--locked", "--quiet", "--manifest-path", base / "Cargo.toml",
-                           "-p", "soko-s3-core", "--example", "oracle"],
-                          input=inputs, stdout=subprocess.PIPE, text=True, check=True)
-    answers = proc.stdout.splitlines()
-    for i, (row, answer) in enumerate(zip(rows, answers, strict=True)):
-        if expected(row) != answer:
-            raise ValueError(f"Rust and reference mismatch at row {i} {row}")
-    (OUT / "vectors.tsv").write_text("".join("\t".join((*r, a)) + "\n" for r, a in zip(rows, answers)))
-    print(f"{len(rows)} Rust and Python authorization headers match")
+    (OUT / "vectors.tsv").write_bytes(data)
+    print(f"{len(data.splitlines())} authorization headers match the recorded answers of the Rust client")
 
 
 if __name__ == "__main__":

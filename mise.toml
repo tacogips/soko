@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:bytes", "test:writes", "test:batch", "test:buckets", "test:stream", "test:reader", "test:cache", "test:checksum", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "parity:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:bytes", "test:writes", "test:batch", "test:buckets", "test:stream", "test:reader", "test:cache", "test:checksum", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -121,7 +121,7 @@ depends = ["builds:prepare"]
 description = "Prepare the pinned Raven verifier for Soko packages"
 
 [tasks."oracle:signing"]
-description = "Compare historical Rust S3 authorization headers with an independent Python implementation"
+description = "Compare an independent Python calculation of S3 authorization headers with the recorded answers of the Rust client"
 run = "python tests/signing/check.py"
 
 [tasks."test:fixture"]

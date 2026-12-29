@@ -40,8 +40,9 @@ Prepare .raven/soko-baseline using git archive of the Rust reference
 (crates, Cargo.toml and Cargo.lock). Prepare .raven/bukko-storage using
 git archive in the sibling Bukko checkout (src/storage, src/domain/object.rs,
 src/config_toml.rs and src/config_toml). Keep generated data in .raven.
-The optional mise run oracle:signing task uses cached Rust build dependencies
-and Python to produce a checked TSV corpus under .raven/signing-oracle.
+The mise run oracle:signing task calculates a TSV corpus with Python under
+.raven/signing-oracle and holds it against the recorded digest of the answers
+of the Rust client. No Rust toolchain is used.
 
 ## S3 transfer parity
 

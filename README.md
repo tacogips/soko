@@ -342,8 +342,8 @@ mise run test
 `mise run test:storage` runs both native packages and signed loopback
 transfers without cloud access. `mise run test:tls` generates ephemeral
 certificates with the macOS openssl tool. No test CA is installed.
-`mise run parity:signing` additionally uses a cached Rust toolchain and
-crates to compare 768 historical signatures against Python and Odin.
+`mise run parity:signing` compares 768 signatures of Odin and Python with
+the recorded answers of the former Rust client. No Rust toolchain is used.
 See [the migration plan](ODIN-MIGRATION.md) for coverage and remaining work.
 
 ## Raven development tools
