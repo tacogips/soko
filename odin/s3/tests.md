@@ -159,6 +159,17 @@ answers and allocation sweeps.
 - `replay_stream/replay_test.odin`: 21 checked-in traces of `specs/stream.qnt`, each one a real call; every prefix of them; six wrong executors that must be caught in a named field; wrong expected values; damaged traces.
 - `tests/signing/stream.py` with `tests/stream`: an object of 20 MiB in less than 1 MiB of memory, the same one chunked, cuts and going on, an object that is replaced in between, a close after the head, `Stop`, and a hook that is slower than the idle timeout.
 
+## Pinned reader
+
+- `reader_plan_test.odin` (`test:storage`): the plan of every list of up to three ranges in an object of 6 bytes, on 64 mixes of limits, against a plan on sets of bytes.
+- `reader_test.odin` (`test:storage`): the examples of the Rust planner, one to eight workers, the byte limit, fourteen bad answers with the number of the request, the first of two failures, cancel at four places, heads and options that are refused, the kept tail while the object is replaced, three threads on one reader, threads that cannot be started, and an allocation sweep.
+
+`mise run test:reader` runs the parts outside this package:
+
+- `spans/spans_test.odin`: each step of a span with numbers written by hand, and the end of `u64`.
+- `replay_reader/replay_test.odin`: 16 checked-in traces of `specs/reader.qnt`, each one the life of a real reader; every prefix of them; six wrong worlds that must be caught in a named field; wrong expected values; damaged traces.
+- `tests/signing/reader.py` with `tests/reader`: eight ranges in three requests, two of them open at once, the exact limit, cuts, an object that is replaced, the tail, and cancel.
+
 ## Presigned URLs and buckets
 
 - `presign_test.odin`: path and object equal to the client's own request for every addressing, the spelling of the host, the exact query, the limits of the lifetime, all 32 capability sets with all methods, the order of the checks, and an allocation sweep.

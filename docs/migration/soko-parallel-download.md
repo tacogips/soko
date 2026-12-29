@@ -43,6 +43,8 @@ complete :: proc(s: State, span: Span) -> bool
 
 ### `parallel.odin` on top of it
 
+Since the pinned reader ([its design](soko-pinned-reader.md)) the claim, the requests with their repeats, `part_decide` and the join are in `part_group.odin`, as `Part_Group` and `Part_Sink`. `Download_Group` holds a `Part_Group`, and `download_part_chunk` became `part_chunk` and `download_put`. The rules below are unchanged.
+
 - `Download_Group` holds a `parts.State` (guarded by the mutex), the `parts.Span` and the object length `total`. These replace `next`, `completed`, `received`, `length`, `part_size`. The atomic `stop` stays, because chunks read it without the lock; it is set under the lock, only where `advance` returned true for `Fail` or `Stop`, together with `failure`.
 - Every change of the state is one `advance` under the lock: claim, finished part, failed part (`Fail`), cancel and "no thread could be started" (both `Stop`; no part is held then).
 - `Part_Sink` holds a `parts.Part`. `part_decide` checks `first`, `last` and `total` as today. `download_part_chunk` writes at `part.offset + written`. For a whole object this is the same place as today.

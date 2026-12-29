@@ -44,7 +44,7 @@ depends = ["builds:prepare"]
 run = "bin/raven-lean run"
 
 [tasks.test]
-depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:writes", "test:batch", "test:buckets", "test:stream", "test:storage-proofs", "verify:soko-s3"]
+depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:writes", "test:batch", "test:buckets", "test:stream", "test:reader", "test:storage-proofs", "verify:soko-s3"]
 run = [
   "bin/raven lean run",
   "python tests/negative.py",
@@ -311,6 +311,16 @@ run = [
   "python -B tests/signing/stream.py .raven/stream-check",
 ]
 
+[tasks."test:reader"]
+description = "Check the pinned reader: joined ranges, replay and loopback HTTP"
+depends = ["build:port-raven", "build:tls"]
+run = [
+  "odin test odin/s3/spans -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/spans-native",
+  "odin test odin/s3/replay_reader -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/reader-replay-tests",
+  "odin build tests/reader -o:none -vet -out:.raven/reader-check",
+  "python -B tests/signing/reader.py .raven/reader-check",
+]
+
 [tasks."verify:packages"]
 depends = ["builds:prepare", "build:tls"]
 run = '''
@@ -331,6 +341,7 @@ python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid 
 python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/progress --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/s3/spans --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3xml --forbid odin/s3 --forbid odin/sigv4 --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

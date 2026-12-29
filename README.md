@@ -8,7 +8,8 @@ a library that operates on a trusted directory. It does not bind a port.
 ## Packages
 
 - [s3](odin/s3) implements bucket health checks, object HEAD, GET, PUT,
-  DELETE, streamed and file transfers, byte ranges and paged ListObjectsV2. It also makes,
+  DELETE, streamed and file transfers, byte ranges, a reader that joins nearby ranges, and
+  paged ListObjectsV2. It also makes,
   removes and lists buckets, and makes presigned URLs.
 - [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
   bucket, stages replacements next to their destination and lists by prefix.
@@ -169,6 +170,36 @@ Time spent in your procedures counts against `idle_timeout`: a slow one ends the
 call with `Unavailable`. A silent connection is not interrupted by `Stop`, which is
 seen when bytes arrive. `max_response_bytes` does not apply; set `max_bytes` for a
 limit. See the [design and its limits](docs/migration/soko-stream-get.md).
+
+## Reading pieces of an object
+
+`s3.reader_open` sends one HEAD and pins the object that it finds. After that
+`read_ranges` gets many small ranges with few requests: ranges that lie close
+together share one, and up to `workers` requests run at the same time.
+
+```odin
+r: s3.Reader
+if s3.reader_open(&r, &c, bucket, key, {}, &f) != .None { return }
+defer s3.reader_close(&r)
+
+footer, e := s3.prefetch_tail(&r, 64 << 10, &f) // a view, valid until reader_close
+got, re := s3.read_ranges(&r, {{offset = 0, length = 512}, {offset = 4096, length = 100}}, &f)
+defer s3.ranges_destroy(&got) // ends every slice of got.data
+if e == .None && re == .None { use(footer, got.data[0], got.data[1]) }
+```
+
+You get every range whole or an error with nothing in it. If the object was
+replaced, a call that needs a request gives `Precondition_Failed`; open a new
+reader. A range that does not end inside the object is `Invalid_Range`. The slices
+may share bytes, so do not write to them. `read_range` gives one range that you own;
+it looks in the kept tail first.
+
+Joining also fetches bytes that you did not ask for. `gap` (64 KiB), `max_span`
+(8 MiB) and `max_extra` (256 KiB) limit this. `max_bytes` (64 MiB) limits what one
+call fetches; above it the call gives `Limit` and sends nothing. The client must
+outlive the reader and stay where it is. With more than one worker its allocator and
+hooks must allow concurrent use. `cancel` does not interrupt a silent connection. See
+the [design and its limits](docs/migration/soko-pinned-reader.md).
 
 ## Presigned URLs
 

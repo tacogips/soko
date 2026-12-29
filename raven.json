@@ -30,6 +30,10 @@
       {"samples": 1000, "traces": 300, "steps": 9, "seed": 12345, "runs": "^(whole|backwards|range|range_alone|digest|exhausted|changed|other|ignored|cancel|cancel_repeat|cancel_last)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 9, "seed": 12345, "runs": "^wrong_(early|again|same|absolute)_run$"}
     ],
+    "odin/s3/specs/reader.qnt": [
+      {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(joined|long|empty|spent|changed|ignored|lost|tail|tail_again|tail_more|tail_failed|tail_early|tail_batch|weak|unsized|gone)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1, "steps": 14, "seed": 12345, "runs": "^wrong_(follow|partial|loose|absolute|drops|endless)_run$"}
+    ],
     "odin/s3/specs/restart.qnt": [
       {"samples": 1000, "traces": 300, "steps": 16, "seed": 12345, "runs": "^(calm|off|file|shapes|range|no_range|back|spent|missing|lost|jammed|jammed_cut)_run$", "verify": ["--backend", "tlc"]},
       {"samples": 1, "steps": 16, "seed": 12345, "runs": "^wrong_(kept|free|every|blind)_run$"}
@@ -71,6 +75,7 @@
     "odin/s3/replay_create": {"models": ["odin/s3/specs/create.qnt"]},
     "odin/s3/replay_effect": {"models": ["odin/s3/specs/effect.qnt"]},
     "odin/s3/replay_parallel": {"models": ["odin/s3/specs/parallel.qnt"]},
+    "odin/s3/replay_reader": {"models": ["odin/s3/specs/reader.qnt"]},
     "odin/s3/replay_restart": {"models": ["odin/s3/specs/restart.qnt"]},
     "odin/s3/replay_resume": {"models": ["odin/s3/specs/resume.qnt"]},
     "odin/s3/replay_stream": {"models": ["odin/s3/specs/stream.qnt"]},

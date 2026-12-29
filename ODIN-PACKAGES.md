@@ -56,7 +56,7 @@ one model. It imports s3, http and s3xml and has no production callers.
 
 The pure `odin/s3/parts` package cuts a download into parts and decides which
 part a worker gets next and when the file is complete. It is separate for the
-same reason. `odin/s3/parallel.odin` holds the lock, the threads, the requests
+same reason. `odin/s3/part_group.odin` and `parallel.odin` hold the lock, the threads, the requests
 and the writes. The runner `odin/s3/replay_parallel` drives `parts` and
 `download_file_parallel` with the traces of one model. It imports s3, parts,
 http and sigv4 and has no production callers.
@@ -79,6 +79,14 @@ was given and says when it is told about the object. It is separate for the same
 reason. `odin/s3/stream.odin` checks the answers and calls the hooks. The runner
 `odin/s3/replay_stream` drives `get_object_stream` with the traces of one model. It
 imports s3 and http and has no production callers.
+
+The pure `odin/s3/spans` package says which byte ranges one request of the pinned
+reader fetches, where each lies in the answer, and how much memory a call may take.
+It is separate for the same reason. `odin/s3/reader_plan.odin` sorts and loops, and
+`odin/s3/reader.odin` owns the memory. The reader and the parallel download share the
+workers in `odin/s3/part_group.odin`, and with them the package `parts`. The runner
+`odin/s3/replay_reader` drives the calls of one reader with the traces of one model.
+It imports s3 and http and has no production callers.
 
 A create-only upload has no package of its own. `odin/s3/upload_condition.odin`
 reads the refusal, and the upload controller asks `effect` what the attempts may
@@ -132,6 +140,7 @@ mise exec -- python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3
 mise exec -- python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/progress --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/spans --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3xml --forbid odin/s3 --forbid odin/sigv4 --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

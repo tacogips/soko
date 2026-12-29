@@ -32,11 +32,13 @@ request, the whole URI, the error, and the objects and prefixes in their order.
 
 ## Parallel download
 
-`Download_Group` in `parallel.odin` holds a `parts.State`. Every change of it is one call of
+`Part_Group` in `part_group.odin` holds a `parts.State`, the workers and the repeats of a piece; the
+pinned reader uses it too. `Download_Group` in `parallel.odin` has one as its first field and adds the
+stage and the files of `resume`. Every change of the state is one call of
 `parts.advance` under the group's lock: `claim_part`, `finish_part` and `give_up`. `give_up`
 records its cause and sets the atomic `stop` only when `advance` says that this event stopped
-the download. A chunk is checked against the place of the part in the object and written at
-its place in the file; the two differ when a range is wanted.
+the download. `part_chunk` checks a chunk against the place of the part in the object, and
+`download_put` writes it at its place in the file; the two differ when a range is wanted.
 
 `replay_parallel` runs each trace of `specs/parallel.qnt` twice: event by event on `parts`,
 and as one call of `download_file_parallel`. The scripted transport holds every GET until the
@@ -81,6 +83,19 @@ answer leads to a repeat. A set `Gate.reason` ends all further pieces of that at
 `stream_attempt` empties the sink before the next one. An empty object is told in `stream_end`.
 `max_response` of the request is the limit of the stream, so the cap for answers in memory does not
 count. The hooks see the `context.allocator` of the caller; the HTTP client puts its own there.
+
+## Pinned reader
+
+`read_plan` (`reader_plan.odin`) sorts the ranges that are not empty and gives them to `spans.add` one by
+one. The place of a range is computed when it is added; it stays right because the first byte of a span
+never changes. `reader_fetch` (`reader.odin`) takes one buffer for each span on the calling thread and runs
+a `Part_Group` whose pieces are the spans. They differ in length, so `Finish` counts 1 for each, and
+`parts.complete` is asked about a span of as many bytes as there are requests. A repeat begins at byte 0 of
+the buffer. The buffers move into `Ranges`, to the caller or into the reader only after every join.
+If one worker is enough and there is no `cancel`, the calling thread does the work itself.
+
+`replay_reader` runs each trace of `specs/reader.qnt` as the life of one reader. It has its own table of the
+calls and refuses a trace that states other ranges or requests.
 
 ## Create-only upload and progress
 
@@ -131,6 +146,8 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `range.odin` | `resolve_range` (closed, open, suffix), `Range:` formatting, `parse_content_range`, `validate_range_head` (gate before any write), `validate_received`. |
 | `page.odin` | `Walk`: keeps and compares the tokens, asks `pages` about each page; `budget_ok`. |
 | `pages/` | The proved counters and decision of the page walk: page, entry, decoded-byte and token-byte budgets, missing token, cycle. |
+| `part_group.odin` | The workers of the parallel download and of the pinned reader: claim, request, repeats, stop, join. |
+| `reader.odin`, `reader_plan.odin` | The pinned reader: open, joined ranges, one range, kept tail; the plan of the requests. |
 | `parallel.odin`, `parallel_plan.odin` | `download_file_parallel`: options, workers, part requests and writes, verification and publication. |
 | `restart.odin` | `download_file` and the loop of both downloads over rounds. |
 | `resume.odin`, `partial_id.odin` | The files, the lock and the hashes of a download that a later call goes on with; `download_discard`. |
