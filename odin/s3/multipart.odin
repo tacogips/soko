@@ -2,7 +2,6 @@
 package s3
 
 import "core:c"
-import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
 import "core:sync"
@@ -70,7 +69,7 @@ Mp :: struct {
 	have_ev:      bool,
 	rec:          Fail_Rec,
 	stage:        Upload_Stage,
-	sha:          sha2.Context_256,
+	sha:          sigv4.Sha256,
 	total:        u64,
 	fd:           c.int,
 	fd_open:      bool,
@@ -303,7 +302,7 @@ fill :: proc(m: ^Mp, dst: []u8) -> (n: int, err: Error) {
 		k, eof, e := read_chunk(m, dst[n:])
 		if e != .None { return n, e }
 		if k > 0 {
-			sha2.update(&m.sha, dst[n:n + k])
+			sigv4.sha256_update(&m.sha, dst[n:n + k])
 			m.total += u64(k)
 			n += k
 		}
@@ -845,7 +844,7 @@ flow_probe :: proc(m: ^Mp) {
 		if carry_pending {
 			if fill_n < d {
 				buf[fill_n] = carry[0]
-				sha2.update(&m.sha, carry[:])
+				sigv4.sha256_update(&m.sha, carry[:])
 				m.total += 1
 				fill_n += 1
 				carry_pending = false
@@ -1068,7 +1067,7 @@ upload_impl :: proc(
 	plan, pe := plan_core(size, opts, cl.max_upload, lim)
 	if pe != .None { return {}, pre_fail(pe) }
 	m.plan = plan
-	sha2.init_256(&m.sha)
+	sigv4.sha256_init(&m.sha)
 
 	retries := cl.retries
 	if retries < 0 { retries = DEFAULT_RETRIES }
@@ -1160,9 +1159,7 @@ finish :: proc(m: ^Mp, out: ^Put_Result) -> Upload_Failure {
 	if ct.phase == .Succeeded {
 		if ct.completes > 0 {
 			out.size = m.total
-			sum: [32]u8
-			sha2.final(&m.sha, sum[:])
-			sigv4.hex_lower(sum[:], out.sha256[:])
+			out.sha256 = sigv4.digest_hex(sigv4.sha256_final(&m.sha))
 			out.has_etag = true
 			out.etag = m.commit.tag
 			m.commit.tag = ""

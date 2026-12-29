@@ -82,6 +82,14 @@ and dates for `s3` and `sigv4`. They are packages because Raven extracts whole
 packages; they see neither strings nor clocks. The callers own the loops over
 the text and their error values. `test:numbers` runs their tests.
 
+The pure `odin/sigv4/fold` package holds the two byte rules by which a signed
+request writes a header: names in lower case, and the blanks in a value. It is
+separate for the same reason. `odin/sigv4/sign.odin` owns the loops over the
+text, the grouping by name and the sort. `odin/sigv4/hash.odin` owns SHA-256
+over pieces, and `odin/s3` hashes through it; `verify:packages` refuses the core
+hash there outside tests. `objectfs` uses the core hash itself, because it must
+not depend on the S3 side. A test in `tests/storage` compares the two.
+
 Three models of older packages have a runner too. `odin/s3xml/replay` drives
 the phase machine and `parse_document` of s3xml. `odin/s3/multipart/replay`
 drives the upload controller of s3 and also offers it the events that the model
@@ -102,11 +110,13 @@ mise exec -- python "$deps" odin/calendar --forbid odin/s3 --forbid odin/s3xml -
 mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
+mise exec -- python "$deps" odin/sigv4/fold --forbid odin/s3 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 mise exec -- python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/partial --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/parts --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/s3/progress --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3xml --forbid odin/s3 --forbid odin/sigv4 --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

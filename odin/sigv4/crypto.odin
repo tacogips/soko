@@ -1,22 +1,10 @@
 package sigv4
 
-import "core:crypto/sha2"
 import "core:crypto/hmac"
 import "core:mem"
 
-Digest :: [32]byte
-
 HEX_LOWER :: "0123456789abcdef"
 HEX_UPPER :: "0123456789ABCDEF"
-
-sha256 :: proc(data: []byte) -> Digest {
-	ctx: sha2.Context_256
-	sha2.init_256(&ctx)
-	sha2.update(&ctx, data)
-	out: Digest
-	sha2.final(&ctx, out[:])
-	return out
-}
 
 hmac_sha256 :: proc(key: []byte, msg: []byte) -> Digest {
 	ctx: hmac.Context

@@ -34,6 +34,7 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `tests/s3_tls` checks that only the peer with the configured CA and matching host receives an HTTP request.
 - `test_parallel_download_transfer` covers out-of-order writes, the worker cap, the wire precondition, signed and anonymous requests, digest verification, small objects and a conditional 304.
 - `test_parallel_download_retry_and_rollback` covers per-part retries, rollback of a full-length but incomplete stage, changed tags, ignored or invalid ranges, missing objects, digest mismatch and cancellation during streaming or backoff.
+- `test_stage_digest_of_a_long_file` reads a stage of more than 2 MiB back: every block counts, cancel is asked for each 1 MiB, and a short file is an error.
 - `test_parallel_download_validation` checks invalid options and immediate cancellation before the HEAD, and the byte limit before the GET.
 
 `mise run test:parallel` runs the next three:

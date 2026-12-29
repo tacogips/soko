@@ -2,20 +2,14 @@ package sigv4
 
 import "core:mem"
 import "core:strings"
+import "fold"
 
 eq_fold :: proc(a, b: string) -> bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i in 0 ..< len(a) {
-		x, y := a[i], b[i]
-		if x >= 'A' && x <= 'Z' {
-			x += 32
-		}
-		if y >= 'A' && y <= 'Z' {
-			y += 32
-		}
-		if x != y {
+		if fold.lower(a[i]) != fold.lower(b[i]) {
 			return false
 		}
 	}
@@ -50,24 +44,19 @@ set_header :: proc(headers: ^[dynamic]Header, name, value: string) -> bool {
 }
 
 // put_collapsed appends v with leading and trailing SP/HTAB removed and each
-// interior run of SP/HTAB replaced by one space.
+// interior run of SP/HTAB replaced by one space. fold/proofs/Words.lean proves
+// this loop for the shipped blank_byte; header_text_test.odin compares the two.
 put_collapsed :: proc(b: ^Buf, v: string) {
-	pending := false
-	started := false
+	seen: fold.Blanks
 	for i in 0 ..< len(v) {
-		c := v[i]
-		if c == ' ' || c == '\t' {
-			if started {
-				pending = true
-			}
-			continue
-		}
-		if pending {
+		step := fold.blank_byte(seen, v[i])
+		if step.space {
 			buf_put_byte(b, ' ')
-			pending = false
 		}
-		buf_put_byte(b, c)
-		started = true
+		if step.keep {
+			buf_put_byte(b, v[i])
+		}
+		seen = step.next
 	}
 }
 

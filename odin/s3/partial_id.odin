@@ -3,11 +3,11 @@ package s3
 // What a part on the disk belongs to. The text that is hashed is framed with `length_byte` of the
 // proved package ./partial, so two downloads that differ in any field have different texts.
 
-import "core:crypto/sha2"
+import "../sigv4"
 import "partial"
 
 @(private)
-Digest :: [32]u8
+Digest :: sigv4.Digest
 
 #assert(size_of(Digest) == partial.ENTRY)
 
@@ -18,10 +18,10 @@ eight_bytes :: proc(n: u64) -> (out: [8]u8) {
 }
 
 @(private = "file")
-hash_field :: proc(h: ^sha2.Context_256, data: []u8) {
+hash_field :: proc(h: ^sigv4.Sha256, data: []u8) {
 	size := eight_bytes(u64(len(data)))
-	sha2.update(h, size[:])
-	sha2.update(h, data)
+	sigv4.sha256_update(h, size[:])
+	sigv4.sha256_update(h, data)
 }
 
 // Download_Name is everything that decides which bytes a part has. The credentials are not in it.
@@ -39,8 +39,8 @@ Download_Name :: struct {
 
 @(private)
 download_identity :: proc(d: Download_Name) -> Digest {
-	h: sha2.Context_256
-	sha2.init_256(&h)
+	h: sigv4.Sha256
+	sigv4.sha256_init(&h)
 	style := "path" if d.addressing == .Path_Style else "host"
 	for text in ([?]string{"soko-download-1", d.endpoint, style, d.bucket, d.key, d.etag}) {
 		hash_field(&h, transmute([]u8)text)
@@ -49,31 +49,25 @@ download_identity :: proc(d: Download_Name) -> Digest {
 		bytes := eight_bytes(n)
 		hash_field(&h, bytes[:])
 	}
-	out: Digest
-	sha2.final(&h, out[:])
-	return out
+	return sigv4.sha256_final(&h)
 }
 
 // Entry_Hash collects the entry of one part: the download, the part number and the bytes.
 @(private)
 Entry_Hash :: struct {
-	state: sha2.Context_256,
+	state: sigv4.Sha256,
 }
 
 @(private)
 entry_init :: proc(h: ^Entry_Hash, identity: Digest, index: u64) {
 	id, number := identity, eight_bytes(index)
-	sha2.init_256(&h.state)
-	sha2.update(&h.state, id[:])
-	sha2.update(&h.state, number[:])
+	sigv4.sha256_init(&h.state)
+	sigv4.sha256_update(&h.state, id[:])
+	sigv4.sha256_update(&h.state, number[:])
 }
 
 @(private)
-entry_update :: proc(h: ^Entry_Hash, data: []u8) { sha2.update(&h.state, data) }
+entry_update :: proc(h: ^Entry_Hash, data: []u8) { sigv4.sha256_update(&h.state, data) }
 
 @(private)
-entry_final :: proc(h: ^Entry_Hash) -> Digest {
-	out: Digest
-	sha2.final(&h.state, out[:])
-	return out
-}
+entry_final :: proc(h: ^Entry_Hash) -> Digest { return sigv4.sha256_final(&h.state) }

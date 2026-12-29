@@ -7,9 +7,10 @@ no network, clock, credential discovery, curl, Rust runtime or server verifier.
 
 ## Verification and replay
 
-Run `mise run test:signing` for the 49 native tests and the controls of the
-replay, and `mise exec -- bin/raven verify odin/sigv4` for the Lean audit (77
-encoding and 37 sorting theorems), the Quint model and its replays. The model
+Run `mise run test:signing` for the 62 native tests, the 2 of `fold` and the
+controls of the replay, and `mise exec -- bin/raven verify odin/sigv4` for the
+Lean audit (77 encoding, 37 sorting and 59 header text theorems), the Quint
+model and its replays. The model
 has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
 complete TLC search; generated traces and 4 checked-in ones are replayed on the
 real calls. `mise run parity:signing`
@@ -74,13 +75,16 @@ also passed for 768 synthetic cases in debug and speed builds.
 | `differential_test.odin`, `oom_sweep_test.odin` | Differential checks and allocation fault injection. |
 | `types.odin` | Public types (`Header`, `Credentials`, `Payload`, `Request`, `Signed_Head`, `Endpoint`, `Trace`), constants, typed `Error`, `error_string`. |
 | `buffer.odin` | `Buf`: growable bytes with a sticky error and `MAX_BUFFER` (1 GiB) checked growth; optional zero-on-free. |
-| `crypto.odin` | `sha256`, `hmac_sha256` (core `crypto/hmac`), lowercase hex, `derive_signing_key` (wipes intermediates). |
+| `hash.odin` | `Sha256` with `sha256_init`, `sha256_update` and `sha256_final` for a text in pieces, and `sha256` for a whole one. |
+| `fold/` | Pure byte rules `lower` and `blank_byte`, their extraction and proofs. |
+| `crypto.odin` | `hmac_sha256` (core `crypto/hmac`), lowercase hex, `derive_signing_key` (wipes intermediates). |
 | `encoding.odin` | Percent encode/decode, `encoded_len`, `canonical_path_into`, `canonical_query_into`, bottom-up `merge_sort`. |
 | `timefmt.odin` | `civil_from_days` over `odin/calendar` (no `core:time`), `format_timestamp`, `u64_decimal`. |
 | `validate.odin` | Token/value/scope validation, authority (DNS, IPv4, bracketed IPv6, u16 port), URI split, bucket and object-key rules. |
 | `sign.odin` | `sign_request` / `sign_impl`, `canonical_request_into`, `signed_head_destroy`. |
 | `presign.odin` | `presign_url` / `presign_impl`, `presigned_url_destroy`. |
 | `sigv4_test.odin`, `sort_test.odin` | Tests (below). |
+| `header_text_test.odin`, `hash_test.odin` | The header text on every short value and list; the hash in pieces. |
 | `proofs/Encoding.lean`, `proofs/Sort.lean` | Standalone Lean 4 proofs. |
 | `model/sigv4.qnt` | Quint call-lifecycle model. |
 
@@ -99,7 +103,14 @@ presign_url :: proc(endpoint: Endpoint, creds: Credentials, method, bucket, key:
     expires_secs: u64, unix_seconds: i64, allocator := context.allocator)
     -> (url: string, err: Error)
 presigned_url_destroy :: proc(url: string, allocator := context.allocator)
+
+sha256_init   :: proc(h: ^Sha256)
+sha256_update :: proc(h: ^Sha256, data: []byte)
+sha256_final  :: proc(h: ^Sha256) -> Digest
 ```
+
+A `Sha256` allocates nothing, cannot fail and may be copied. `update` or `final`
+without `init`, or after `final`, is a mistake of the program and stops it.
 
 Payload constructors: `payload_body`, `payload_exact_digest`, `payload_unsigned`,
 `payload_streaming`. Inputs are borrowed for the call only; results are owned
@@ -172,6 +183,15 @@ is tested against the reference on small inputs. Its implementation,
 memory management, SHA-256 and HMAC remain outside the proof. The date
 conversion is proved on the shipped code in `odin/calendar/proofs/Dates.lean`;
 the text of a timestamp is tested. Both Lean files passed Raven's standard axiom audit.
+
+`fold/proofs` is about the shipped `lower` and `blank_byte`. `Words.lean`:
+`collapse_exact` (the result is the words of the value with one space between
+them), `collapse_twice`, and no blank at the ends, no two side by side, no tab.
+`Block.lean`: `order_free` and `swap` (headers with different names may change
+places) and `text_fixes` (equal header texts have equal names and equal joined
+values). The loop of `put_collapsed`, the grouping by name, the commas and the
+sorted names are written in Lean from `sign.odin`; `header_text_test.odin`
+compares them with the code.
 
 ## Quint
 

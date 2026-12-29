@@ -17,6 +17,8 @@
   and filtering commutes with sorting (`omitSig_isort`). The Odin merge sort
   itself is not translated; sort_test.odin checks exhaustively on small inputs
   that it returns a sorted permutation, which by uniqueness is `isort`.
+  The names of signed headers are sorted by the same procedure. What their order
+  means for the signed text is in ../fold/proofs/Block.lean.
 
   No `sorry`, no `admit`, no new axioms, no imports.
   Check with:  mise exec -- lean odin/sigv4/proofs/Sort.lean

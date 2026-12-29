@@ -135,10 +135,11 @@ run = [
 ]
 
 [tasks."test:signing"]
-description = "Test S3 signing and the controls of its replay"
+description = "Test S3 signing, its byte rules and the controls of its replay"
 depends = ["builds:prepare"]
 run = [
   "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native",
+  "odin test odin/sigv4/fold -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/signing-fold",
   "odin test odin/sigv4/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/signing-replay-tests",
 ]
 
@@ -292,6 +293,7 @@ python "$deps" odin/calendar --forbid odin/s3 --forbid odin/s3xml --forbid odin/
 python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
+python "$deps" odin/sigv4/fold --forbid odin/s3 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
 python "$deps" odin/s3/effect --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/pages --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
@@ -302,6 +304,12 @@ python "$deps" odin/s3/retry --forbid odin/sigv4 --forbid odin/s3xml --forbid od
 python "$deps" odin/s3xml --forbid odin/s3 --forbid odin/sigv4 --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/publish --forbid odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/publish/disk --forbid odin/s3 --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
+# The S3 client hashes through odin/sigv4/hash.odin. Only tests may use the core hash.
+direct=$(find odin/s3 -name '*.odin' ! -name '*_test.odin' -exec grep -l '"core:crypto/sha2"' {} + || true)
+if [ -n "$direct" ]; then
+  printf 'use sigv4.Sha256 instead of core:crypto/sha2 in:\n%s\n' "$direct" >&2
+  exit 1
+fi
 '''
 
 [tasks."test:release"]

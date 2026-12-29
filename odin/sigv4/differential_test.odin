@@ -232,7 +232,7 @@ Ref_Result :: struct {
 
 // ascii_fields splits on runs of ASCII SP and HTAB only, like Rust
 // split_ascii_whitespace. Unicode spaces such as U+00A0 stay inside a field.
-@(private = "file")
+@(private)
 ascii_fields :: proc(s: string) -> []string {
 	out := make([dynamic]string, 0, 4, context.temp_allocator)
 	start := -1

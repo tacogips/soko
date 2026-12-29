@@ -2,9 +2,10 @@
 
 ## Verification
 
-Run `mise run test:signing` for the 50 native tests and the controls of the
-replay, and `mise exec -- bin/raven verify odin/sigv4` for the Lean audit (77
-encoding and 37 sorting theorems), the Quint model and its replays. The model
+Run `mise run test:signing` for the 62 native tests, the 2 of `fold` and the
+controls of the replay, and `mise exec -- bin/raven verify odin/sigv4` for the
+Lean audit (77 encoding, 37 sorting and 59 header text theorems), the Quint
+model and its replays. The model
 has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
 complete TLC search; generated traces and 4 checked-in ones are replayed on the
 real calls. `mise run parity:signing`
@@ -21,6 +22,17 @@ Added in Round 3:
 - `proofs/Sort.lean`: uniqueness, comparator and `omit_signature` theorems.
 - `test_diff_civil_from_days_as_before` (added later): the wrapper around
   `odin/calendar` against the former formulas on 10,000 seeded days.
+
+Added with `fold` and the streaming hash (`docs/migration/soko-signed-headers.md`):
+
+- `header_text_test.odin`: `put_collapsed` on all 55,987 texts of up to 6 bytes
+  of space, tab, `a`, `,`, 0xC2 and 0xA0, once and twice, and with room for
+  every number of bytes; one rule for the case of names on all pairs of bytes;
+  all 781 lists of up to 4 headers against a writer made from the Lean
+  definitions, and with each pair of neighbours exchanged.
+- `hash_test.odin`: published digests in pieces, every cut in two up to 200
+  bytes and in three up to 70, copies, second use, and the stop without `init`.
+- `fold/fold_test.odin`: `lower` on all bytes and the 16 steps of `blank_byte`.
 
 ## Commands to run
 

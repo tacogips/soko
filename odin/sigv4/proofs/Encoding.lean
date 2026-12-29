@@ -6,6 +6,7 @@
   Odin procedures byte for byte. Correspondence with the Odin code is checked
   by the vectors and the exhaustive single-byte tests in sigv4_test.odin.
   SHA-256, HMAC, allocation and the date conversion are outside the proofs.
+  The header text is proved in ../fold/proofs, on the extracted byte rules.
 
   Conventions. A byte is a `Nat`; theorems that need it carry an explicit
   `< 256` hypothesis. No `sorry`, no `admit`, no new axioms, no imports.

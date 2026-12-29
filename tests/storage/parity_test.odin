@@ -7,6 +7,7 @@ import "core:strings"
 import "../../vendor/odin-http-client/odin/http"
 import "../../odin/s3"
 import s3xml "../../odin/s3xml"
+import "../../odin/sigv4"
 import "core:slice"
 import "core:testing"
 import fs "../../odin/objectfs"
@@ -428,4 +429,32 @@ test_ordered_list_parity :: proc(t: ^testing.T) {
 		}
 		fs.object_ids_destroy(ids, context.allocator)
 	}
+}
+
+// objectfs hashes on its own, because it must not depend on the S3 side. Both give one digest for the
+// same bytes, however each side cuts them.
+@(test)
+test_both_sides_hash_alike :: proc(t: ^testing.T) {
+	data, e := make([]u8, 1 << 20 + 1)
+	if !testing.expect(t, e == nil) { return }
+	defer delete(data)
+	for &b, i in data { b = u8(i ~ i >> 8 ~ i >> 16) }
+	same :: proc(t: ^testing.T, text: []u8, fs_piece, s3_piece: int) {
+		d: fs.Digests
+		h: sigv4.Sha256
+		fs.digests_init(&d)
+		sigv4.sha256_init(&h)
+		for at := 0; at < len(text); at += fs_piece {
+			if !testing.expect(t, fs.digests_update(&d, text[at:min(at + fs_piece, len(text))])) { return }
+		}
+		for at := 0; at < len(text); at += s3_piece { sigv4.sha256_update(&h, text[at:min(at + s3_piece, len(text))]) }
+		sums := fs.digests_final(&d)
+		testing.expectf(t, sums.sha == sigv4.sha256_final(&h), "%d bytes in pieces of %d and %d", len(text), fs_piece, s3_piece)
+	}
+	for n in 0 ..= 260 {
+		same(t, data[:n], 7, 64)
+		same(t, data[:n], 65, 1)
+	}
+	same(t, data, 64 * 1024, 1000)
+	same(t, data, 4095, len(data))
 }

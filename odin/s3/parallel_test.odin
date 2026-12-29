@@ -9,6 +9,7 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import "../../vendor/odin-http-client/odin/http"
+import "../sigv4"
 
 @(private)
 Range_Scenario :: enum {
@@ -375,4 +376,39 @@ test_parallel_download_validation :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.heads, 1)
 	testing.expect_value(t, server.gets, 0)
 	testing.expect_value(t, dir_count(dir), 0)
+}
+
+// The stage is read in many pieces: all of them count, and cancel is asked once for each 1 MiB.
+@(test)
+test_stage_digest_of_a_long_file :: proc(t: ^testing.T) {
+	dir := fresh_dir("stage-digest")
+	stage, se := stage_create(fmt.tprintf("%s/book", dir), context.allocator)
+	if !testing.expect_value(t, se, Error.None) { return }
+	defer stage_discard(&stage)
+	data, ae := make([]u8, 2 << 20 + 17)
+	if !testing.expect(t, ae == nil) { return }
+	defer delete(data)
+	for &b, i in data { b = u8(i ~ i >> 8 ~ i >> 16) }
+	if !testing.expect(t, pwrite_all(stage.fd, 0, data)) { return }
+
+	Asked :: struct { count, stop_at: int }
+	asked: Asked
+	opts := Parallel_Options{cancel_user = &asked, cancel = proc(user: rawptr) -> bool {
+		a := (^Asked)(user)
+		a.count += 1
+		return a.count == a.stop_at
+	}}
+	for length in ([?]int{0, 1, SCRATCH_BYTES, SCRATCH_BYTES + 1, 1 << 20, len(data)}) {
+		got, e := stage_sha256(&stage, u64(length), &opts)
+		testing.expectf(t, e == .None && got == sigv4.digest_hex(sigv4.sha256(data[:length])), "%d bytes: %v", length, e)
+	}
+	asked = {}
+	_, e := stage_sha256(&stage, u64(len(data)), &opts)
+	testing.expect(t, e == .None && asked.count == 3)
+	asked = {stop_at = 2}
+	got, cancelled := stage_sha256(&stage, u64(len(data)), &opts)
+	testing.expect(t, cancelled == .Invalid_Input && got == {} && asked.count == 2)
+	asked = {}
+	_, e = stage_sha256(&stage, u64(len(data)) + 1, &opts) // the file is too short
+	testing.expect_value(t, e, Error.File_Io)
 }

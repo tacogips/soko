@@ -2,7 +2,6 @@
 package s3
 
 import "core:c"
-import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
 import "../sigv4"
@@ -163,8 +162,8 @@ snapshot_file :: proc(
 		mem.zero_explicit(raw_data(scratch), len(scratch))
 		delete(scratch, allocator)
 	}
-	ctx: sha2.Context_256
-	sha2.init_256(&ctx)
+	hash: sigv4.Sha256
+	sigv4.sha256_init(&hash)
 	copied: u64
 	for copied < size {
 		want := min(u64(len(scratch)), size - copied)
@@ -179,7 +178,7 @@ snapshot_file :: proc(
 		}
 		chunk := scratch[:n]
 		if !write_all_fd(fd, chunk) { return snap, .File_Io }
-		sha2.update(&ctx, chunk)
+		sigv4.sha256_update(&hash, chunk)
 		copied += u64(n)
 		if !snapshot_step(fault, .Block, copied) { return snap, .File_Io }
 	}
@@ -189,9 +188,7 @@ snapshot_file :: proc(
 		snap.source_changed = true
 		return snap, .File_Io
 	}
-	sum: [32]u8
-	sha2.final(&ctx, sum[:])
-	sigv4.hex_lower(sum[:], snap.digest[:])
+	snap.digest = sigv4.digest_hex(sigv4.sha256_final(&hash))
 	snap.fd = fd
 	snap.length = size
 	return snap, .None
@@ -255,8 +252,8 @@ stage_length :: proc(stage: ^Stage) -> (u64, Error) {
 @(private)
 stage_sha256 :: proc(stage: ^Stage, length: u64, opts: ^Parallel_Options) -> ([64]u8, Error) {
 	buffer: [SCRATCH_BYTES]u8
-	hash: sha2.Context_256
-	sha2.init_256(&hash)
+	hash: sigv4.Sha256
+	sigv4.sha256_init(&hash)
 	next_poll: u64
 	for offset := u64(0); offset < length; {
 		if offset >= next_poll {
@@ -267,14 +264,10 @@ stage_sha256 :: proc(stage: ^Stage, length: u64, opts: ^Parallel_Options) -> ([6
 		n := sys_pread(stage.fd, &buffer, uint(count), i64(offset))
 		if n < 0 && last_errno() == EINTR { continue }
 		if n <= 0 { return {}, .File_Io }
-		sha2.update(&hash, buffer[:n])
+		sigv4.sha256_update(&hash, buffer[:n])
 		offset += u64(n)
 	}
-	digest: [32]u8
-	sha2.final(&hash, digest[:])
-	out: [64]u8
-	sigv4.hex_lower(digest[:], out[:])
-	return out, .None
+	return sigv4.digest_hex(sigv4.sha256_final(&hash)), .None
 }
 
 // The caller owns the descriptor and has bounded offset + len(data) by max(i64).

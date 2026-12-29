@@ -11,7 +11,6 @@ package s3
 // ./replay_resume runs traces of specs/resume.qnt through this code.
 
 import "core:c"
-import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
 import "core:sync"
@@ -47,11 +46,7 @@ Resume :: struct {
 @(private = "file")
 resume_name :: proc(dest: string) -> [RESUME_NAME]u8 {
 	leaf := dest[strings.last_index_byte(dest, '/') + 1:]
-	h: sha2.Context_256
-	sha2.init_256(&h)
-	sha2.update(&h, transmute([]u8)leaf)
-	digest: Digest
-	sha2.final(&h, digest[:])
+	digest := sigv4.sha256(transmute([]u8)leaf)
 	out: [RESUME_NAME]u8
 	copy(out[:], RESUME_PREFIX)
 	sigv4.hex_lower(digest[:16], out[len(RESUME_PREFIX):])

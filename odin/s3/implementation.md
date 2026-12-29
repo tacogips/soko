@@ -106,7 +106,7 @@ the configuration and what happens to the answer.
 | 7 | Missing tests | See `tests.md`. Added: capability defaults, config validation, timeout plumbing, conditional PUT, injection before I/O in both modes, anonymous unsigned requests, 403/304 codes, failure bookkeeping, request id on 200 `<Error>`, local range/destination validation, stage lifecycle with failed rename and failed unlink, empty upload/download, retry cleanup keeping the cause, and allocation-fault sweeps for `stage_create`, `client_init` and `list_all`. |
 | 8 | Hygiene | Stack buffer for the virtual-host name check, leading-zero ports rejected (also in the smoke parser), `validate_received` guards `last == max(u64)`, layout `#assert`s for `Header_Pair` vs `http.Field`. `error_details` now uses `s3xml.parse_error` (the sibling added it). |
 
-Still open from the review, deliberately: a streaming SHA-256 in `sigv4` (still `core:crypto/sha2` in `files.odin`). The mixed-case duplicate header and list fixture tests exist now; see `tests.md`. The extra Lean theorems are done on the shipped code: `number_exact` and `resolve_open` in `odin/decimal/proofs/Reading.lean`; the empty text is tested. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
+The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here hashes through it. The mixed-case duplicate header and list fixture tests exist now; see `tests.md`. The extra Lean theorems are done on the shipped code: `number_exact` and `resolve_open` in `odin/decimal/proofs/Reading.lean`; the empty text is tested. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
 
 ## Files
 
@@ -162,13 +162,13 @@ Resume, caching, copy, batch delete and presign remain open.
 Re-read of sibling APIs happened at about 23:40. Used as found:
 
 * `http.perform(Request, allocator) -> (Response, Failure)`, `http.Decision`/`Decide_Proc`, `File_Region`, `Head.fields`, `response_destroy`, `method_name`, `default_limits`.
-* `sigv4.sign_request`, `payload_exact_digest`, `signed_head_destroy`, `sha256`, `digest_hex`, `encode_into`, `Buf`.
+* `sigv4.sign_request`, `payload_exact_digest`, `signed_head_destroy`, `sha256`, `Sha256`, `digest_hex`, `encode_into`, `Buf`.
 * `s3xml.parse_list_objects_v2`, `destroy_list_objects_v2`, `destroy_outcome`.
 
 Gaps (nothing duplicated locally except where stated):
 
 1. ~~No error-document decoder in `s3xml`.~~ Resolved in round 2: `error_details` calls `s3xml.parse_error`.
-2. **No incremental SHA-256 in `sigv4`.** `files.odin` hashes the upload snapshot with `core:crypto/sha2` directly and passes the hex via `payload_exact_digest`. A shared streaming digest would remove that.
+2. ~~No incremental SHA-256 in `sigv4`.~~ Resolved: `sigv4.Sha256` hashes the snapshots, the uploads, the stages and the entries of a resumed download.
 3. **`http` must invoke `Decide_Proc` for non-2xx heads too.** The gate returns a bounded memory decision for them. This matches `http/exchange.odin` as read.
 4. **`sys_darwin.odin` re-declares a few libSystem bindings** that `objectfs` also declares privately. Move to a shared package if one appears.
 5. **Dotted-bucket virtual-host over TLS** relies on `http` hostname verification against the final host.
