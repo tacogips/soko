@@ -1,22 +1,12 @@
 # Bounded S3 uploads: tests
 
-## Verified second revision
+## Regressions for the findings of the review
 
-Neon approved all ten review findings. The coordinator ran `mise run test`
-on macOS with the Odin dev-2026-12 toolchain. The suite passed in 114.86 s.
-The focused tasks covered 99 S3 tests, 68 filesystem tests, 12 replay
-tests, 87 Lean theorems, 21 fixed Quint traces and 100 sampled traces.
-The signed loopback exercised file and reader uploads, embedded completion
-errors, malformed ETags and a lost abort response. No live S3 service was used.
-See the independent [review](review.md) and local `.raven/co-fullmp-r2.log`.
-
-## Round 2 additions (one regression block per review finding)
-
-All in `multipart_test.odin` unless noted. Mock additions: `single_mode`, `abort_err`, `client`, `sleep_hold_ms`; `import "core:thread"` and `core:c`.
+All in `multipart_test.odin` unless noted. The first column is the number in [review.md](review.md).
 
 | Finding | Test | What it pins |
 | --- | --- | --- |
-| H1 | `test_upload_allocation_fault_sweep` (strengthened) | Every allocation of a Single and a two-part reader upload is failed in turn. A failure after a Complete or Single request reached the wire is never `effect = None`; `Committed` requires `err = Allocation`, zero DELETE, `abort = Unneeded`, no `cleanup_failed`; a fault must have landed after a proven commit for both shapes (`committed_seen`). |
+| H1 | `test_upload_allocation_fault_sweep` | Every allocation of a Single and a two-part reader upload is failed in turn. A failure after a Complete or Single request reached the wire is never `effect = None`; `Committed` requires `err = Allocation`, zero DELETE, `abort = Unneeded`, no `cleanup_failed`; a fault must have landed after a proven commit for both shapes (`committed_seen`). |
 | H1 | `test_ctl_commit_local_keeps_the_commit_and_never_aborts` | `Commit_Local` from `Completing` (session disarmed) and `Single_Put`; rejected from every other phase; terminal afterwards; `ctl_safe`. |
 | H2 | `test_eval_create_arms_session_when_part_target_does_not_fit` | Abort URI exactly at the limit: `Ok` + `Limit` with evidence kept; one byte more: `Lost`; normal base: `Ok`. |
 | H2 | `test_create_with_oversized_part_target_cleans_up_the_session` | End to end with an endpoint path sized to the 8000-byte boundary: one Create, one DELETE of exactly 8000 bytes, `abort = Succeeded`, `effect = None`, no part, no Complete. |
@@ -35,7 +25,7 @@ All in `multipart_test.odin` unless noted. Mock additions: `single_mode`, `abort
 | L1 | `test_plan_core_rejects_degenerate_limits` | Zero or inverted private limits are `Invalid_Input`, never a division by zero. |
 | descriptors | `test_file_uploads_do_not_leak_descriptors` | Six file scenarios (success multipart/single, change, part failure, cancel after open, rejected plan) repeated 30 times; open descriptors do not grow. |
 | scopes | `test_concurrent_clients_keep_their_own_scopes` | Two clients with different region/key/secret upload concurrently on two threads; each captured request verifies against its own secret by the independent verifier. |
-| M5, L2 | `upload.qnt` | New runs `commit_local_run`, `commit_local_single_run`, `idle_cancel_create_run`, `idle_cancel_single_run`, `idle_cancel_complete_run`, `cancel_retryable_complete_run`, `cancel_commit_wins_run`, `serial_probe_run`; the thirteen original runs are textually unchanged. `step` is now an `any` of per-operation draws and a repeated no-change `cancel` is not a transition. Model configurations carry `workers`; `PROBE1` has the one slot production uses. |
+| M5, L2 | `upload.qnt` | Runs `commit_local_run`, `commit_local_single_run`, `idle_cancel_create_run`, `idle_cancel_single_run`, `idle_cancel_complete_run`, `cancel_retryable_complete_run`, `cancel_commit_wins_run`, `serial_probe_run`. `step` is an `any` of per-operation draws and a repeated no-change `cancel` is not a transition. Model configurations carry `workers`; `PROBE1` has the one slot production uses. |
 | L2 | `replay/` | `commit_local` op, `workers` input, independent checks of retry budgets, `eof_seen`/`verified`, `session == Unknown <-> effect == Session_Unknown`, cleanup/commit exclusion, duplicate set elements and map keys rejected; tests `test_commit_local_trace_replays`, `test_idle_cancel_trace_replays`, `test_duplicate_set_and_map_entries_are_malformed`, `test_worker_count_is_validated`, `test_independent_safety_checks_budgets_and_effects`. |
 | later | `replay/traces_test.odin` | The checked-in traces reach every operation, cause, effect and abort value. 8 wrong executors, 8 changed values and 11 damaged traces are caught. |
 | L2 | `Upload.lean` | `size_fits_int`, `counts_fit_int`, `probe_split`, `probe_single_iff`, `probe_consumed`. |
@@ -48,11 +38,11 @@ mise run test:storage
 mise exec -- bin/raven verify odin/s3/multipart
 ```
 
-`raven verify` proves `Upload.lean`, runs the 31 right and 39 wrong runs of the
-model, samples 1,000 histories, searches all states with TLC and replays 300
-generated and 31 checked-in traces on the real controller.
+`raven verify` proves `Upload.lean`, runs the right and wrong runs of the model,
+samples histories, searches all states with TLC and replays generated and
+checked-in traces on the real controller.
 
-The Odin test directory is `.raven/s3/multipart-files` (created by the tests). The coordinator additionally runs `mise run test` and the independent loopback check.
+The Odin test directory is `.raven/s3/multipart-files` (created by the tests).
 
 ## What each artifact covers
 
@@ -87,10 +77,19 @@ The Odin test directory is `.raven/s3/multipart-files` (created by the tests). T
 * `test_bukko_epub_like_upload`: P+4097 bytes (two slots) and 2P+77 bytes (four slots), T=1024, P=5 MiB, content type `application/epub+zip`, bytes `i mod 253`, reversed replies; two or three parts, tag ending in the part count. Bytes are synthetic; `documents/cc/source.epub` is not read.
 * `test_independent_signing_of_every_stage`: every captured Create, Part, Complete, Abort and Single request (including an empty body) is checked by rebuilding the canonical request and HMAC chain with `core:crypto` only: method, host with port, path, sorted query, signed headers, exact body SHA-256, token, scope; the clock crosses midnight; a second client with a different region, key and secret is verified against its own secret.
 
+## Loopback
+
+`test:storage` runs `tests/multipart` against `tests/signing/multipart.py`. The server checks each signature, body and condition. Objects have 10 MiB and 5 bytes in three parts: a file, a reader and bytes; an error inside the 200 of the completion; a part tag that XML cannot hold; an answer to the abort that is cut; and the create-only cases.
+
 ## Create-only uploads and progress
 
 The tests are `../create_only_test.odin` and `../transfer_progress_test.odin`, the runner is `../replay_create`; see [the list](../tests.md). Not covered: a server that ignores the condition. It answers 200 and replaces the object, and nothing in the answer shows it.
 
-## Not covered by the written tests
+## Not covered
 
-These rows of the design's acceptance matrix have no test yet and must not be reported as passing: a file shrinking or growing within T before a Single PUT (needs a hook between the size check and the read, which the production path does not expose); the real `documents/cc/source.epub`; stalled workers and memory measurement (only transport peak concurrency is measured); injected close, signing, clock and `fstat` failures (an `fstat` failure now takes the same `local_fail(File_Io, Source_Io)` path as a failed probe read, but it is not forced by a test because the production path calls libc directly); allocation faults on the threaded file path (only the single-threaded reader path is swept; the sleeping-worker and concurrency tests cover threads, not their allocation failures); a cancellation hook that fires while a part is in flight on a worker thread (workers observe cancellation only through the controller, because only the coordinator calls the hook; the sleeping-worker test covers the sibling-failure wakeup); virtual-host addressing and the per-request cap end to end (the long-endpoint-path test uses path style); and the independent loopback fixture with split and truncated responses (assigned to the coordinator). A minimized regression trace under `odin/s3/multipart/replay` exists only once a divergence has been found, shrunk and fixed.
+- A file that shrinks or grows within T before a single PUT. A test needs a hook between the size check and the read, which the code does not have.
+- A failed `close` or `fstat` of the source, and a signer that fails between two requests. The code calls libc directly. A clock that fails before a repeat is in `test_create_only_clock_fails_before_a_repeat`.
+- Failing allocations while several workers run. The sweeps use a reader or bytes in memory with one worker.
+- The memory of a file upload with several workers. `test_upload_bytes_uses_no_part_buffers` measures an upload of bytes only.
+- An upload with virtual-host addressing. The target comes from `build_target`, whose tests cover it.
+- Real books: `test_bukko_epub_like_upload` sends synthetic bytes.

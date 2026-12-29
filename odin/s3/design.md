@@ -6,7 +6,7 @@ The invariants below were reviewed against the local contracts and are implement
 
 Under `.raven/soko-baseline/crates`, `soko-client/src/client.rs` defines operation options, guardrails, request assembly and retries. `soko-s3-core/src/protocol.rs` defines object heads, metadata and range checks. Supporting contracts are core `types.rs`, `auth.rs`, `xml.rs`, `range.rs`, `range_plan.rs` and client `download.rs`. Under `.raven/bukko-storage/src/storage`, `s3_soko.rs` and `mod.rs` define the consumer's error, metadata, listing and file semantics.
 
-Implement pure validation, addressing, metadata, status and pagination decisions first. Then connect synchronous HEAD bucket, HEAD object, PUT, GET, DELETE object and ListObjectsV2. Support bounded bytes, single-transfer files and opt-in parallel file downloads. Multipart uploads are described in [multipart/design.md](multipart/design.md). Buckets can be made, removed and listed, and requests for one object can be presigned. Caching, and access rules, versions or other settings of buckets, are outside this package.
+Validation, addressing, metadata, status and pagination are pure decisions. The synchronous operations HEAD bucket, HEAD object, PUT, GET, DELETE object and ListObjectsV2 use them. Bounded bytes, single-transfer files and opt-in parallel file downloads are supported. Multipart uploads are described in [multipart/design.md](multipart/design.md). Buckets can be made, removed and listed, and requests for one object can be presigned. `get_object_cached` keeps answers in a directory; see [the local cache](../../docs/migration/soko-local-cache.md). Access rules, versions and other settings of buckets are outside this package.
 
 | Owner | Boundary |
 | --- | --- |
@@ -16,7 +16,7 @@ Implement pure validation, addressing, metadata, status and pagination decisions
 | `../s3xml` | Decode a complete bounded list or service error document, including namespace, entity and EncodingType handling. |
 | Bukko adapter | Own storage IDs, StorageKey filtering, content defaults, object-specific missing behavior and redacted storage errors. |
 
-Only sibling designs were available at review. Re-read their actual exported APIs before integration. Verify escaping modes, digest support for file regions, ordered duplicate headers, head rejection before writes, ownership on failure and XML error tags. Resolve gaps with the coordinator. Never substitute a second signer, XML parser or HTTP stack.
+The package has no second signer, XML parser or HTTP stack.
 
 Client initialization copies retained endpoint, region and credential fields into its allocator. Destroy once after all calls. Borrow immutable request values, clock and transport context through synchronous use. Each attempt owns scratch and signed head through exchange. Copy retained fields before releasing borrowed views, HTTP replies or XML pages. Transfer one owned result to the caller with matching destruction, including any retained error details. Defer cleanup on all exits. Never expose partial results on error. Check additions against remaining capacity and conversions from u64 to int and signed file offsets before allocation or I/O.
 
@@ -81,7 +81,7 @@ Stop on false IsTruncated even with a stray token. On true require a nonempty un
 
 ## Verification obligations
 
-**Standalone Lean** in `proofs/Verified.lean` will prove that successful range resolution gives exactly the requested intersection or suffix with 0 ≤ first ≤ last < S and length in 1..S for u64-sized S. Prove the remaining-budget guard `cost ≤ cap-used` equivalent to `used+cost ≤ cap` under used ≤ cap, and induct over page and retry transitions for the exchange bound. Use natural arithmetic with explicit machine bounds, no admits, new axioms or runtime linkage. Mirror boundary vectors in Odin. These proofs exclude signing, parsing and OS behavior.
+**Standalone Lean** in `proofs/Verified.lean` proves for a model that successful range resolution gives exactly the requested intersection or suffix with 0 ≤ first ≤ last < S and length in 1..S for u64-sized S, that the remaining-budget guard `cost ≤ cap-used` is `used+cost ≤ cap` under used ≤ cap, and the bound on the exchanges by induction over pages and retries. It uses natural numbers with explicit machine bounds and no axioms of its own. Native tests check the same boundary values in Odin. These proofs exclude signing, parsing and OS behavior.
 
 **Lean on extracted code** in `../decimal/proofs` and `../calendar/proofs` proves the digit step of `parse_u64_dec`, `resolve_range`, the text of a `Content-Range` and the date conversions of `meta.odin` for the shipped packages `decimal` and `calendar`. The sections of `proofs/Verified.lean` about ranges and digits remain as models.
 
@@ -121,25 +121,21 @@ The proof in `checksum/proofs` shows that the Base64 text of a digest is read ba
 | Pages | Bukko 3/3/1 under `documents/h/` and eight unfiltered. Empty truncated page, opaque `page+/=&`, late EncodingType, delimiter, start-after, absent vs blank prefix, stray final token, missing/empty token, A→A and A→B→A, unique tokens to each budget boundary. Assert exact query bytes, bounded calls and no partial aggregate. |
 | Lifetime | Destroy HTTP and XML results, overwrite borrowed inputs, retain metadata and cursors. Inject allocation failures at each ownership transfer and verify no leaks or publication. |
 
-### Coordinator smoke
+### Smoke check
 
-Future `odin/s3/smoke` accepts a decimal port 1–65535 as argv[1]. Use only `http://127.0.0.1:<port>` with explicit loopback permission, path style `example-bucket`, region `ap-northeast-1`, synthetic ID `EXAMPLE`, secret `fixture-only` and token `opaque/+==`. Fail nonzero on any mismatch.
+`odin/s3/smoke` accepts a decimal port 1–65535 as argv[1]. It uses only `http://127.0.0.1:<port>` with explicit loopback permission, path style `example-bucket`, region `ap-northeast-1`, synthetic ID `EXAMPLE`, secret `fixture-only` and token `opaque/+==`, and exits nonzero on any mismatch.
 
-HEAD the bucket. PUT raw key `東 &+` with bytes 00 FF and key `a` with an empty body. Assert quoted tag `"test"`, HEAD the Japanese key and check length 2, octet-stream and the fixture's 2026-01-01 UTC timestamp. GET and compare both bytes. List two pages in order (a then 東 &+), checking sizes and second query component `continuation-token=page%2B%2F%3D%26`. DELETE the Japanese key (204), then GET and require 404 NoSuchKey. The fixture ignores Range, so exercise 206 separately with scripted responses.
+It sends HEAD for the bucket and PUT for the raw key `東 &+` with bytes 00 FF and for the key `a` with an empty body. It asserts the quoted tag `"test"`, sends HEAD for the Japanese key and checks length 2, octet-stream and the fixture's 2026-01-01 UTC timestamp, then GET and compares both bytes. It lists two pages in order (a then 東 &+) and checks sizes and the second query component `continuation-token=page%2B%2F%3D%26`. It sends DELETE for the Japanese key (204), then GET and requires 404 NoSuchKey. Ranges are in `tests/storage` and in the scripted tests.
 
-### Future foreground checks
-
-From the repository root using installed tools offline, run each command to exit. Capture combined output per command under `.raven/s3/` and record the final exit status and absolute complete log path. A missing or incomplete log is unverified. The coordinator owns the final fixture command, task integration and full suite.
+### Checks
 
 ```sh
-mkdir -p .raven/s3
-export MISE_OFFLINE=1
-mise exec -- lean odin/s3/proofs/Verified.lean
+mise run test:storage        # the native tests of this package, tests/storage and the smoke check
+mise run verify:soko-s3      # the native tests again, and TLS on loopback
 mise exec -- bin/raven verify odin/s3
-mise exec -- odin test odin/s3 -out:.raven/s3/s3-tests
-mise exec -- odin build odin/s3/smoke -out:.raven/s3/smoke
-python3 -B tests/signing/loopback.py .raven/s3/smoke
 ```
+
+[tests.md](tests.md) names the tests and the other tasks.
 
 ## Durable downloads
 

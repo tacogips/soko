@@ -1,8 +1,8 @@
-# odin/s3 test status
+# odin/s3 tests
 
-Round 3 passed independent review. The full suite validated 23 signed loopback requests.
-`mise run test:s3-replay` runs the native tests of `retry` and the replay tests. Real sockets
-and TLS are outside the replay driver. See [review.md](review.md) for the independent audit.
+`mise run test:storage` runs all native tests of this package, and the sections below name the tasks
+of the other parts. `mise run test:s3-replay` runs the native tests of `retry` and the replay tests.
+Real sockets and TLS are outside the replay drivers. No test uses a real S3 service.
 
 ## Request machine
 
@@ -23,10 +23,9 @@ Pages of 3/3/1 objects under a prefix and eight objects without one are in `test
 
 ## Supplemental trust and parallel downloads
 
-`mise run --jobs 2 verify:soko-s3` passed 114 native tests and four loopback
-TLS cases. The seven focused tests also passed under AddressSanitizer and
-ThreadSanitizer. Tests detected each of the five independent mutations in the
-[slice design](../../docs/migration/port-soko-s3.md).
+`mise run --jobs 2 verify:soko-s3` runs the native tests of this package and
+four loopback TLS cases. The [slice design](../../docs/migration/port-soko-s3.md)
+lists the mutation controls of this part.
 
 - `test_ca_bundle_validation` covers valid PEM and file input, malformed or empty bundles, mixed block labels, ambiguous config and file bounds.
 - `test_ca_bundle_allocation_faults` checks ownership at each allocation during a two-certificate load.
@@ -78,15 +77,15 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `client_test.odin`: scripted fake transport that runs the real gate (`decide`), real signing, real files under `.raven/s3/test-files/`.
 - Real transport coverage: `tests/storage` (`put_object_file`, `list_all`, `download_file` incl. ranges through `http.perform`) and `tests/signing/loopback.py` with `smoke`.
 
-## Round 2 tests
+## Core and client tests
 
 `core_test.odin`
 - `test_round2_endpoint_ports_and_mapped_ipv6`: every dotted-tail IPv6 literal rejected, hex-spelled mapped address parses and is not loopback, leading-zero and zero ports rejected.
 - `test_round2_guards`: negative `max_entries` rejected by `walk_init`, `validate_received` at `last == max(u64)`, `valid_dest` accept/reject table.
-- `test_status_mapping` now expects `403 -> AccessDenied` and `304 -> NotModified`.
+- `test_status_mapping`: statuses and codes, among them `403 -> AccessDenied` and `304 -> NotModified`.
 
 `client_test.odin`
-- `test_capability_defaults`: nil selects `ALL_CAPABILITIES`, explicit empty set is deny-all for all seven public operations with nothing sent.
+- `test_capability_defaults`: nil selects `ALL_CAPABILITIES`, explicit empty set is deny-all with nothing sent. The sections below cover the later operations.
 - `test_config_validation`, `test_timeouts_reach_http`: A cut CA bundle gives `Invalid_Input` and a missing bundle file gives `File_Io`. Negative timeouts and limits give `Invalid_Input`, mapped IPv6 endpoint fails at init, configured and default durations reach `http.Limits`.
 - `test_put_conditions_and_content_type`: OWS trimmed, blank defaults to octet-stream, `If-None-Match: *` and `If-Match` sent and signed.
 - `test_put_validation_precedes_io`: CR/LF/NUL/control/DEL content types and bad conditions give `Invalid_Header` in Signed and Anonymous modes; `put_object_file` on a missing source returns the header error, proving validation precedes file I/O; nothing is sent.
@@ -98,24 +97,29 @@ ThreadSanitizer. Tests detected each of the five independent mutations in the
 - `test_retry_cleanup_failure_keeps_cause`: a 503 followed by a failing retry-time stage discard reports `Unavailable` with `cleanup_failed`, attempts 1 and retries 1.
 - `test_stage_create_allocation_faults`, `test_client_allocation_faults`: a one-shot failing allocator swept over `stage_create`, `client_init` and a two-page `list_all`; leaks are caught by the test runner's tracking allocator and stage files by directory counts. These sweep into `odin/http` and `odin/s3xml` allocation paths too, so a failure may belong to a sibling package.
 
-## Commands to run
+## Allocation sweeps
 
-Repository root, one log each under `.raven/s3/`, record exit status and absolute log path:
+`allocation_test.odin` fails each allocation once, in turn, while the later ones succeed:
+
+- `test_build_target_allocation_sweep`: both addressings, a key that needs escapes, all five fields of a listing, a key of 1024 blanks, and the target of the service itself. Every failure gives `Allocation` and an empty target; the last call gives the host, path, query and URI written in the test.
+- `test_object_meta_allocation_sweep`: a type and an ETag, a weak one, a type alone and empty texts, with the exact number of allocations.
+- `test_download_file_allocation_sweep`: a whole object, a range, a repeated 503, `durable` and a restart, each with and without a `Failure`. Every failure gives `Allocation` and an empty result, keeps the old file and leaves no stage. The only failures that do not end the call lose the code of an answer that is followed by another request; their number is fixed for each case.
+
+The sections of the other parts name their own sweeps. Calls with several workers are swept with one, because otherwise the order of the allocations depends on the threads.
+
+## Commands
 
 ```sh
-mkdir -p .raven/s3
-export MISE_OFFLINE=1
-mise exec -- odin check odin/s3 -no-entry-point -vet
-mise exec -- odin test odin/s3 -vet -keep-executable -out:.raven/s3/s3-tests
-mise exec -- odin build odin/s3/smoke -vet -out:.raven/s3/smoke
-python3 -B tests/signing/loopback.py .raven/s3/smoke
 mise run test:storage
+mise run verify:soko-s3
 mise exec -- bin/raven verify odin/s3
 ```
 
-## Still to add
+To run some tests only:
 
-- Allocation sweeps for `build_target`, `parse_object_meta` and `download_file` alone.
+```sh
+mise exec -- odin test odin/s3 -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES=s3.test_object_meta_allocation_sweep -out:.raven/s3-some
+```
 
 ## Coverage limits
 

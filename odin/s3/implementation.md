@@ -1,10 +1,10 @@
 # odin/s3 implementation notes
 
-Round 3 passed independent review. The full suite validated 23 signed loopback requests.
-Run `mise run test:s3-replay` for the retry policy, the 21 checked-in traces and the replay
-mutation controls, and `bin/raven verify odin/s3` for the proofs, the models and generated
-traces. Real sockets and TLS are outside the replay. See [review.md](review.md) for the
-independent audit.
+[design.md](design.md) holds the invariants and [tests.md](tests.md) names the tests of each part.
+`mise run test:storage` runs the native tests, `mise run verify:soko-s3` runs them again with real
+TLS on loopback, and `mise exec -- bin/raven verify odin/s3` runs the proofs, the models and the replay of
+generated traces. Real sockets and TLS are outside the replay. [review.md](review.md) is the dated
+record of the first reviews.
 
 ## Request machine
 
@@ -157,27 +157,6 @@ call of the hook was told only when the next one ended, unless a `cancel` hook w
 has heard exactly what it says. After a failed part it waits until the worker frees the URI of
 that part, which happens after the client has recorded the failure.
 
-## Round 3: remaining round-2 findings
-
-* **R2-F1 (`idle_timeout`).** Already resolved in the tree when round 3 started: `client.odin` sets `lim.idle = c.idle_to if c.idle_to > 0 else lim.request`, `types.odin` documents `10 s / 60 s / request`, and `test_timeouts_reach_http` asserts `request_timeout = 7 s, idle_timeout = 0` gives `idle == 7 s`. Round 3 only re-read it; no edit.
-* **R2-F2 (Quint ITF replay).** Superseded by the request machine above.
-* **R2-F3 (hygiene).** Stale status text updated. Dead `allow_v4` parameter and dotted-tail branch removed from `groups_of` in `endpoint.odin`; behavior is unchanged because `parse_ipv6` always passed `false` (a group containing `.` fails the hex test). Not done: `head_object_info` for attempt bookkeeping inside `download_file` (low), extra Lean lemmas (optional polish), the remaining acceptance-matrix tests listed in `tests.md`, and the streaming SHA-256 helper outside `odin/s3`.
-
-## Round 2: review findings and resolutions
-
-| # | Finding | Resolution |
-| --- | --- | --- |
-| 1 | PUT conditional headers missing; content type unvalidated; validation after file I/O and skipped when anonymous | New `Put_Conditions{if_match, if_none_match}` (trailing parameter on `put_object_bytes/file`, so existing callers keep compiling). `put_headers` trims OWS on the content type, defaults blank to `application/octet-stream`, rejects CR, LF, NUL, controls and DEL via `sigv4.valid_field_value`, and validates both ETag-or-`*` conditions. It runs before `build_target`, before `snapshot_file`, in both auth modes. `build_fields` also applies `valid_field_value` to every header in Anonymous mode. |
-| 2 | `fallback_code` gave `UnknownError` for 403 and 304 | 403 -> `AccessDenied`, 304 -> `NotModified`; test updated, HEAD 403/304 tests added. |
-| 3 | OOM stage leaks, unchecked allocations, slice `delete` size mismatch | `Stage` holds `path_c` and `dest_c` C-strings allocated before the stage file exists; `stage_discard` and `stage_promote` allocate nothing and `fsync` retries `EINTR`. `snapshot_file` checks `concatenate` and `unlink` (a named scratch file that cannot be unlinked is closed and reported). Every `make`/`append`/`concatenate` in `client.odin` and `page.odin` is checked. `list_all` frees its dynamic buffers with their real capacity and returns exact-size slices (empty results are nil). |
-| 4 | `{}` capabilities promoted to all; mapped IPv6 accepted; late validation | `Config.capabilities` is `Maybe(Capabilities)`: nil selects all for objects (the Rust builder default also gives `Admin`), an explicit empty set is deny-all. `default_config` sets all explicitly. `parse_ipv6` rejects every dotted tail like `odin/http/uri.odin`. `download_file` validates range, destination (`valid_dest`) and condition before the HEAD. `get_object_bytes` resolves range against `pin_total` locally (`Invalid_Range`, nothing sent). |
-| 5 | Cleanup failure lost the cause; retries and attempts not recorded; request id dropped | `run` takes a `Run_Info` and records attempts, retries and the last clock reading on every path. A retry-time cleanup failure reports the previous retryable cause (error, status, code, request id) and sets `Failure.cleanup_failed`. Post-run failures use `info.attempts/retries`. `list_page` keeps a validated request id from the header, else from the XML. `current_year` no longer consumes a second clock tick. |
-| 6 | Timeouts, extra CA, negative limits, token wiping | `Config.connect_timeout/request_timeout/idle_timeout` (zero = HTTP defaults, negative = `Invalid_Input`), `ca_cert_pem/ca_cert_path` (optional supplemental trust, validated during `client_init`), negative `max_pages/max_entries` rejected in `client_init` and `walk_init`, session token zeroed before free. |
-| 7 | Missing tests | See `tests.md`. Added: capability defaults, config validation, timeout plumbing, conditional PUT, injection before I/O in both modes, anonymous unsigned requests, 403/304 codes, failure bookkeeping, request id on 200 `<Error>`, local range/destination validation, stage lifecycle with failed rename and failed unlink, empty upload/download, retry cleanup keeping the cause, and allocation-fault sweeps for `stage_create`, `client_init` and `list_all`. |
-| 8 | Hygiene | Stack buffer for the virtual-host name check, leading-zero ports rejected (also in the smoke parser), `validate_received` guards `last == max(u64)`, layout `#assert`s for `Header_Pair` vs `http.Field`. `error_details` now uses `s3xml.parse_error` (the sibling added it). |
-
-The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here hashes through it. The mixed-case duplicate header and list fixture tests exist now; see `tests.md`. The extra Lean theorems are done on the shipped code: `number_exact` and `resolve_open` in `odin/decimal/proofs/Reading.lean`; the empty text is tested. `tests/storage` and `tests/signing/loopback.py` exercise the real transport paths.
-
 ## Files
 
 | File | Contents |
@@ -217,17 +196,17 @@ The streaming SHA-256 asked for by the review is `sigv4.Sha256`; every file here
 | `retry/` | The proved retry and restart policy. |
 | `proofs/Verified.lean`, `specs/` | Standalone proofs and the Quint models of the request machine, the write effect, the page walk, the parallel download, the restarted download, the resumed download, the create-only upload, the batch delete, the local cache, the checksum headers and the upload of bytes. |
 | `core_test.odin`, `client_test.odin` | Pure-core tests and scripted-transport tests. |
-| `smoke/main.odin` | Coordinator smoke executable. |
+| `allocation_test.odin` and the other `*_test.odin` | One file for each part; [tests.md](tests.md) says what they check. |
+| `smoke/main.odin` | The smoke check that `test:storage` runs against `tests/signing/loopback.py`. |
 
 ## Operations
 
-`head_bucket`, `head_object` (optional If-None-Match, 304 gives `Not_Modified`), `put_object_bytes`, `put_object_file`, `get_object_bytes` (optional range, If-Match, If-None-Match, pinned total, byte cap), `download_file` (HEAD, resolve range, stage, GET with If-Match and a closed range, validated flush/close/rename), `delete_object`, `copy_object` (optional ETag of the source), `delete_objects` (one line for each key), `list_page` (one decoded page, unchanged) `list_all` (bounded walk), `create_bucket`, `delete_bucket` and `list_buckets`. `presign_object` makes a URL and sends nothing. Every operation takes an optional `^Failure` carrying status, validated S3 code, first `x-amz-request-id`, attempt count and `cleanup_failed`.
+`head_bucket`, `head_object` (optional If-None-Match, 304 gives `Not_Modified`), `put_object_bytes`, `put_object_file`, `get_object_bytes` (optional range, If-Match, If-None-Match, pinned total, byte cap), `download_file` (HEAD, resolve range, stage, GET with If-Match and a closed range, validated flush/close/rename), `delete_object`, `copy_object` (optional ETag of the source), `delete_objects` (one line for each key), `list_page` (one decoded page, unchanged), `list_all` (bounded walk), `create_bucket`, `delete_bucket` and `list_buckets`. `presign_object` makes a URL and sends nothing. Every operation takes an optional `^Failure` carrying status, validated S3 code, first `x-amz-request-id`, attempt count and `cleanup_failed`.
 
-Opt-in `download_file_parallel` and per-client supplemental CA trust pass
-`verify:soko-s3`. See [the slice design](../../docs/migration/port-soko-s3.md)
-for their invariants and remaining integration gaps. Multipart scheduling has
-a separate implementation record in [multipart/implementation.md](multipart/implementation.md).
-Caching remains open.
+The other calls have sections above: `download_file_parallel`, `download_discard`,
+`get_object_stream`, the pinned reader, `get_object_cached` and `upload_bytes`.
+[The slice design](../../docs/migration/port-soko-s3.md) describes per-client supplemental CA trust.
+`upload_file` and `upload_reader` are in [multipart/implementation.md](multipart/implementation.md).
 
 ## Decisions worth reviewing
 
@@ -238,46 +217,39 @@ Caching remains open.
 * **Failed sinks are discarded before replay** (`prepare_sink` replaces the stage for each attempt). Cleanup failure sets `Failure.cleanup_failed` and never replaces the original cause.
 * **Pagination** counts every accepted page, including empty ones. Decoded-byte accounting uses `len(page.backing)`. `max-keys=1000`, and the empty prefix is omitted.
 * **Error documents** are decoded only for non-HEAD responses. Codes and request ids are kept only when they are short printable tokens. Messages are never retained.
+* **Headers of the caller** are checked before a file is opened, in both modes of authentication: the content type and the conditions of a PUT, and the condition of a GET. `build_fields` checks every header again.
+* **Capabilities.** nil gives `ALL_CAPABILITIES`; an explicit empty set allows nothing. `Admin` is in neither.
+* **Time limits.** Zero is the default of the HTTP client, except for `idle_timeout`, which is then the request limit. A negative value is `Invalid_Input`. The session token is overwritten before its memory is freed.
+* **A lost code is not an error.** If there is no memory for the code or the request id of a failed answer, `error_details` leaves it out, and the status alone decides. A 503 or a 412 is then repeated or restarted as before. A code that would make another status temporary, such as `SlowDown` in a 400, is not seen, so that request is not repeated.
 
-## Integration points and gaps for the coordinator
+## Limits
 
-Re-read of sibling APIs happened at about 23:40. Used as found:
+* `sys_darwin.odin` declares a few libSystem bindings that `objectfs` also declares privately.
+* A bucket name with dots in virtual-host style over TLS relies on the host name check of `http` against the final host.
+* The proofs cover the pure packages and the models that [design.md](design.md) lists. The Quint models cover control flow with opaque digests. Neither covers parsing, TLS, memory or the file system; the native and loopback tests do.
 
-* `http.perform(Request, allocator) -> (Response, Failure)`, `http.Decision`/`Decide_Proc`, `File_Region`, `Head.fields`, `response_destroy`, `method_name`, `default_limits`.
-* `sigv4.sign_request`, `payload_exact_digest`, `signed_head_destroy`, `sha256`, `Sha256`, `digest_hex`, `encode_into`, `Buf`.
-* `s3xml.parse_list_objects_v2`, `destroy_list_objects_v2`, `destroy_outcome`.
+## Allocation sweeps
 
-Gaps (nothing duplicated locally except where stated):
+`allocation_test.odin` fails every allocation of `build_target`, `build_service_target`,
+`parse_object_meta` and `download_file` in turn. The first run found that `download_single` made
+the buffer of the `Range` header also without a range and did not look at a failure. The result was
+still right, because nothing used the buffer. Now it is made only for a range.
 
-1. ~~No error-document decoder in `s3xml`.~~ Resolved in round 2: `error_details` calls `s3xml.parse_error`.
-2. ~~No incremental SHA-256 in `sigv4`.~~ Resolved: `sigv4.Sha256` hashes the snapshots, the uploads, the stages and the entries of a resumed download.
-3. **`http` must invoke `Decide_Proc` for non-2xx heads too.** The gate returns a bounded memory decision for them. This matches `http/exchange.odin` as read.
-4. **`sys_darwin.odin` re-declares a few libSystem bindings** that `objectfs` also declares privately. Move to a shared package if one appears.
-5. **Dotted-bucket virtual-host over TLS** relies on `http` hostname verification against the final host.
-6. The smoke and tests need `odin/http`, `odin/sigv4` and `odin/s3xml` to compile. At last read `odin/s3xml` had no test or proof files yet.
+In a download, a failure that the call survives is always in `error_details`: four for a 503 that is
+repeated, one for a 412 that begins a new round. The test states these numbers.
 
-## Verification status
+Each of these changes was made alone in a scratch copy, and the named test failed. An unchanged copy passed.
 
-The round-2 edits were verified by the independent review (see Status). The commands below are the historical round-2 set and stay valid. Run first, from the repository root: `mise run test:storage` (covers `odin test odin/s3 -vet`, `tests/storage` and the loopback fixture). `tests/storage` builds `s3.Config{...}` as a literal without `capabilities`; with the new `Maybe(Capabilities)` nil default it keeps full access, so it needs no change. Exact commands (offline, one log per command under `.raven/s3/`, record exit status and absolute log path):
-
-```sh
-mkdir -p .raven/s3
-export MISE_OFFLINE=1
-mise exec -- lean odin/s3/proofs/Verified.lean
-mise exec -- bin/raven verify odin/s3
-mise exec -- odin test odin/s3 -out:.raven/s3/s3-tests
-mise exec -- odin build odin/s3/smoke -out:.raven/s3/smoke
-python3 -B tests/signing/loopback.py .raven/s3/smoke
-```
-
-Scope of what was verified in round 2 (Lean 75 theorems with standard axioms only; Quint typecheck, check and safety run; Odin 52/52; smoke loopback) and what is not:
-
-* **Lean** (`proofs/Verified.lean`, models; since then ranges, digits and dates are proved on the shipped code in `odin/decimal` and `odin/calendar`). Scope: range resolution, budget guard, decimal digit step and fold, and the `P * (R+1)` exchange bound. Signing, parsing and OS behavior are out of scope.
-* **Quint.** The model of that round described a separate transition function. See the request machine above for the present one.
-* **Tests that touch the filesystem** write under `.raven/s3/test-files/`.
-* **Not covered by tests:** allocation-failure injection at each ownership transfer, failed `close`/`rename`/`unlink` injection (the model covers them, the Odin code paths do not have injection tests), real TLS, and real HTTP timeouts.
-
-Model coverage and proof scope are separate: the proofs cover only the four pure algorithms above; the Quint model covers control flow with opaque digests; neither covers lexical parsing, TLS or file-system behavior.
+| Change | Failing test |
+| --- | --- |
+| `build_target` keeps the host after the copy of the path failed | `test_build_target_allocation_sweep`: a leak |
+| `build_target` does not look at `path_b.err` | the same: a shortened path without an error |
+| `build_target` gives `Limit` for a failed buffer | the same: the error |
+| `build_service_target` keeps its strings after the URI failed | the same: a leak |
+| `parse_object_meta` keeps the type after the copy of the ETag failed | `test_object_meta_allocation_sweep`: a leak |
+| `clone_bytes` gives an empty string and `None` | the same: the error |
+| the stage is not discarded when the call fails after the GET | `test_download_file_allocation_sweep`: two directory entries |
+| the buffer of the `Range` header is always made | the same: one more harmless failure than stated |
 
 ## Durable downloads
 

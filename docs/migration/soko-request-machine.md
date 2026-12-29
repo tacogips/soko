@@ -161,8 +161,8 @@ Once, in a scratch copy, change the shipped code: `again` allows 412; `next` doe
 
 ## Not covered
 
-- PUT and DELETE are replayed by `replay_effect`, multipart by its own runner, parallel downloads by tests only (batch 6).
-- Entry, byte and token budgets of the page walk and common prefixes come with batch 5.
+- PUT and DELETE are replayed by `replay_effect`, uploads in parts by their own runner, and [parallel downloads](soko-parallel-download.md) by `replay_parallel`.
+- The entry, byte and token budgets of the page walk and common prefixes are in [its own model](soko-page-walk.md).
 - Synced publication is replayed by `odin/publish/replay`; here a rename fails or succeeds.
 - The model has no failing allocation. Native tests sweep it over a get with one repeat.
 - The transport is scripted. Real HTTP is covered by the loopback tasks.

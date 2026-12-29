@@ -193,6 +193,6 @@ Once, in a scratch copy, each run with a time limit that also kills the program:
 
 ## Not covered
 
-- A reader that the caller pulls from (batch 15), and a check against a digest: the caller sees every byte and can hash it.
+- A reader that the caller pulls from: see the [pinned reader](soko-pinned-reader.md). A check against a digest: the caller sees every byte and can hash it.
 - Which slices the bytes arrive in is not promised. Today they have at most 64 KiB.
 - Failing allocations are not in the model; the native sweep covers them. No request goes to a real S3 service.

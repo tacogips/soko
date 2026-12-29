@@ -1,21 +1,17 @@
-# objectfs test report
+# objectfs tests
 
-## Rounds 2 and 3 status (supersedes the round 1 text below)
+`mise run test:storage` runs all native tests of this package, `mise run test:storage-proofs` the tests
+of the two replay runners, and `mise exec -- bin/raven verify odin/objectfs` the proofs, the models and the
+replays. Fixtures live in `.raven/objectfs-fixtures/<test>/`, which is made anew for each test. To run
+some tests only, add `-define:ODIN_TEST_NAMES=objectfs.<test name>,...` to
+`mise exec -- odin test odin/objectfs -out:.raven/objectfs-some`.
 
-Round 2 evidence (`review.md`, logs `.raven/objectfs-review2-*`): 66/66 native tests under
-`-vet` with memory tracking and 0 leaks, Quint check, simulation and exhaustive TLC, and replay
-of 3 checked-in plus 30 generated traces all passed. The coordinator verified 55 theorems and
-runs 100 generated replays in `mise run test:storage-proofs`.
+The names, ranges, digests and the first tests of the store are in `names_test.odin` and
+`store_test.odin`; [implementation.md](implementation.md) maps them to the design.
 
-Round 3 added, **not compiled or run** (the session could not execute `odin`/`mise`/`raven`;
-the commands are in `implementation.md`):
-`test_allocation_failure_store_open_and_large_object_etag` (`round2_test.odin`; sweeps
-`store_open` and the above-4 MiB stat ETag path through `head`) and `replay/same_keys_test.odin`
-(`test_same_keys_is_symmetric_set_equality`, `test_same_keys_rejects_duplicates_on_either_side`;
-run with `odin test odin/objectfs/replay`). The `fstat` `EINTR` retry in `open_object` has no
-test because Darwin does not return `EINTR` there.
+## Regressions for the second review (`round2_test.odin` unless noted)
 
-New tests (`round2_test.odin` unless noted):
+The number is that of the finding in the [history](implementation.md#history-findings-of-the-second-review).
 
 | Test | Finding |
 | --- | --- |
@@ -25,17 +21,7 @@ New tests (`round2_test.odin` unless noted):
 | `test_allocation_failure_put_bytes_never_publishes_partial_results`, `..._put_file_...`, `..._reads_release_everything`, `..._export_keeps_the_old_destination` | 4 |
 | `test_listing_releases_duplicate_directory_entries`, `test_sort_unique_keys_releases_dropped_duplicates` (`names_test.odin`) | 4 |
 | `test_bucket_ipv4_matches_rust_parse` (`names_test.odin`) | 5 |
-| `store_test.odin` import-directory expectation now `Invalid_Input` | 7 |
-| `integration_test.odin` read-only root below a regular file now `Access_Denied` | 1 |
-| hook state via `Fault.user`; grow test asserts append and `size == 75000`; independent ETag vector | 10 |
-
-Executable replay and model: `replay/main.odin` with `replay/traces/*.itf.json` (see
-`implementation.md` for the build and run commands and the list of what is compared).
-Lean additions: `joinAll_splitSlash`, `ValidSplit` rejections, `effLimit_*`, `pickCursor_*`,
-`after_after`, `token_feed`.
-
-Known remaining gaps: the differential test still models single-bucket byte puts; parent-swap
-confinement is exercised only during `put_file`.
+| `test_allocation_failure_store_open_and_large_object_etag` | the third review |
 
 ## Listing (`listing_test.odin`)
 
@@ -54,62 +40,7 @@ Tests that rely on file modes return early for a user that modes do not bind. Th
 have mutation controls in `replay/mutation_test.odin` and `replay_listing/mutation_test.odin`.
 Changes between the two `lstat` calls of one walk are covered here, not by the model.
 
-## Status (round 1 text, kept for history; superseded by the section above)
-
-**The tests added in this pass had not been compiled or run when this was written.** In that session every command
-that runs `odin` or `mise` (including `odin version`) was refused for lack of approval, and the
-Odin install directory is outside the readable workspace. No result below is a pass claim for
-the new files. Static review of the code and the new tests is all that was done here.
-
-| Check | Status | Log |
-| --- | --- | --- |
-| Native `odin test` including the new files | **not run** | none |
-| Standalone Lean (`proofs/ObjectFs.lean`) | not run here | see "Earlier evidence" |
-| Quint check / verify (`model/objectfs.qnt`) | not run here | none |
-
-### Earlier evidence from other processes (not produced by me)
-
-These logs exist under `.raven` and were written before the new test files and before my one
-implementation edit. They cover only the original 32 tests.
-
-* `.raven/objectfs-integration.log` (23:48): 32 tests, 3 failed (cleanup denial reported `Io`,
-  `count_stages` returned -1, `seen` was 5 not 6 in the pagination test).
-* `.raven/fs-coord.log` (23:51): 32 tests, all passed, 10 runner threads. This shows the original
-  package compiles on Odin dev-2026-12 and that the runner executes tests in parallel.
-* `.raven/fs-proof.log` (23:52) shows Lean errors from deprecated `if_pos`/`if_neg`, and
-  `.raven/fs-proof2.log` (23:52) reports `axiom audit ok ... 27 theorems`, written after the
-  proof file's last edit at 23:52:22. I did not re-run either.
-
-### Commands to run (repository root, foreground, record each exit status and log)
-
-```sh
-mkdir -p .raven
-mise exec -- odin test odin/objectfs -out:.raven/objectfs-test-bin > .raven/objectfs-native.log 2>&1; echo "native exit=$?"
-mise exec -- raven-lean prove odin/objectfs/proofs/ObjectFs.lean > .raven/objectfs-lean.log 2>&1; echo "lean exit=$?"
-mise exec -- raven-quint check odin/objectfs/model/objectfs.qnt > .raven/objectfs-quint-check.log 2>&1; echo "quint check exit=$?"
-mise exec -- raven-quint verify odin/objectfs/model/objectfs.qnt --backend tlc --invariant safe > .raven/objectfs-quint-verify.log 2>&1; echo "quint verify exit=$?"
-```
-
-`design.md` names `-out:.raven/objectfs-tests`, but that path is currently a directory of old
-fixtures, so the binary is written to `.raven/objectfs-test-bin` instead. Fixtures live in
-`.raven/objectfs-fixtures/<test>/`, which is recreated per test. Run from the repository root;
-paths are relative to it. To run one new file's tests, use
-`-define:ODIN_TEST_NAMES=objectfs.<test name>,...`.
-
-## Implementation change
-
-One edit in scope, `store.odin` `each_entry`: `errno` is now cleared before every `readdir`
-call, not once before the loop. `readdir` returns nil for both end-of-stream and failure and
-only `errno` tells them apart. Visitors such as `collect_name` allocate, and an allocator call
-that leaves `errno` set would have turned a clean end of directory into a spurious `.Io`.
-This is untested like the rest of this pass.
-
-## What was added
-
-Four new files, all `#+build darwin`, reusing the fixtures and helpers in `store_test.odin`.
-Every fixture name is unique, because the runner is parallel.
-
-### `differential_test.odin`: oracles that share no code with the implementation
+## `differential_test.odin`: oracles that share no code with the implementation
 
 | Test | Oracle |
 | --- | --- |
@@ -120,7 +51,7 @@ Every fixture name is unique, because the runner is parallel.
 
 Seeds are fixed in the source (`0x50C00B1E`, `0xB0CC0`), so a failure reproduces exactly.
 
-### `boundary_test.odin`
+## `boundary_test.odin`
 
 | Test | Boundary |
 | --- | --- |
@@ -132,10 +63,10 @@ Seeds are fixed in the source (`0x50C00B1E`, `0xB0CC0`), so a failure reproduces
 | `test_boundary_cursor_precedence_and_prefix_edges` | 18 table rows: token beats start-after, absent cursor, cursor equal to the last key, partial-component and trailing-slash prefixes, case-sensitive prefix, cursor outside the prefix, exact final page, and a deleted cursor. |
 | `test_boundary_listing_skips_foreign_entries_but_keeps_dot_names` | Upper-case staging alias, staging-named subtree, backslash and control-character names are skipped and unaddressable. `.hidden` and `..x` are valid keys. A directory at a key is absent, cannot be overwritten, and survives a delete. |
 | `test_boundary_nested_import_export_paths_and_malformed_locations` | Nested import and export locations, replacing export with a range, and eight malformed locations on both import and export. |
-| `test_boundary_parent_swapped_for_a_link_during_put_stays_pinned` | Fills the "parent swap after open" gap. During the copy the destination parent is renamed away and a link to an outside directory takes its place. The put must land in the original directory, leave the outside directory and its sentinel untouched, and later operations through the link must be `Access_Denied`. |
-| `test_boundary_growing_import_source_digest_describes_published_file` and the shrinking twin | Fills the "source changes during copy" gap with one hook after the first chunk: append 5000 bytes, or truncate to 1000 bytes. Size, SHA-256 and ETag must describe the published file exactly. |
+| `test_boundary_parent_swapped_for_a_link_during_put_stays_pinned` | During the copy the destination parent is renamed away and a link to an outside directory takes its place. The put must land in the original directory, leave the outside directory and its sentinel untouched, and later operations through the link must be `Access_Denied`. |
+| `test_boundary_growing_import_source_digest_describes_published_file` and the shrinking twin | One hook after the first chunk: append 5000 bytes, or truncate to 1000 bytes. Size, SHA-256 and ETag must describe the published file exactly. |
 
-### `alloc_test.odin`: allocation and handle behaviour
+## `alloc_test.odin`: allocation and handle behaviour
 
 All public calls take an explicit allocator and use it for scratch as well as results, so a
 tracking allocator passed to a call sees the call's whole footprint.
@@ -147,7 +78,7 @@ tracking allocator passed to a call sees the call's whole footprint.
 | `test_alloc_transfer_memory_is_bounded_for_multi_megabyte_objects` | A 3 MiB object streamed, imported, exported, put from bytes and headed. Peak tracked memory stays at or below 256 KiB (4 transfer chunks), and nothing leaks. |
 | `test_alloc_repeated_operations_leak_neither_memory_nor_descriptors` | 400 iterations of about 14 operations each, successes plus expected failures plus an injected rename fault every tenth. Zero unexpected errors and zero live allocations. A descriptor leak of one per operation would exhaust the default 256 limit and show as errors. Descriptors are not counted directly, because tests run in parallel threads. |
 
-### `integration_test.odin`
+## `integration_test.odin`
 
 * `test_integration_session_across_reopen_and_modes`: opens a missing nested root, imports from
   a nested location, checks put and head content types (blank kept as binary, explicit type
@@ -177,26 +108,7 @@ There is no network service in this package, so no loopback listener exists to t
 | Atomicity | injected faults across all write paths with leak and old-bytes checks |
 | Concurrency and lifetime | competing writers, original concurrency tests, tracking allocator |
 
-## Likeliest first-run failures
-
-Because nothing was compiled, expect to fix these first. Each is a place where I relied on
-something I could not check.
-
-* **Compile:** `strings.concatenate`/`strings.clone` used as single-value calls (the production
-  code does the same), `inject_at`, `delete_key`, `Tracking_Allocator.peak_memory_allocated` and
-  `.bad_free_array` (the sibling package `odin/sigv4` uses `bad_free_array`), `t_open` called with
-  two arguments through a `#c_vararg` declaration, and `Maybe(u32)` fields set from `max(u32)`.
-  Test loop variables are named to avoid shadowing the `c` package.
-* **Behaviour assumed from reading the code, to be confirmed by the run:**
-  a 256-byte name returns `Invalid_Input` (`ENAMETOOLONG` through `map_errno`); a dangling-link
-  root fails with some error but never creates its target; the parent-swap link target
-  `../../outside` resolves from the bucket directory; the first source read returns a full
-  64 KiB so the grow and shrink hooks fire between chunks; head on a 3 MiB object allocates only
-  one transfer buffer at a time.
-* **Time:** the page-edge test lists three trees of about 1000 files and the model test does 300
-  fsynced puts. Each should take seconds, but I have no timing.
-
-## Limitations that remain
+## Limits
 
 * No test runs on `amd64` (`$INODE64` link names are unexercised) or on a case-sensitive volume;
   the alias tests only observe a difference on the default case-insensitive APFS.
@@ -205,10 +117,12 @@ something I could not check.
 * Several stores over one root are outside the design's contract (mutations are serialized by
   one store's mutex), so concurrent creation across independent stores is not asserted.
 * Permission-denied tests do nothing observable when run with privileges that bypass modes.
-* Digest checks use published vectors and split-invariance. There is no second MD5 or SHA-256
-  implementation to compare against, because I could not confirm a `core:` import path.
-* The ETag of objects above 4 MiB has no independent vector. It is checked only against the same
-  stat-derived helper (original 4 MiB test).
+* Digest checks use published vectors and split-invariance. No second MD5 or SHA-256
+  implementation is compared.
+* For the ETag of an object above 4 MiB `test_etag_boundary_at_4_mib` builds the text from the stat
+  of the file and hashes it with the package's SHA-256, which the published vectors check.
+* The model in `differential_test.odin` knows byte puts into one bucket only.
+* No test provokes `EINTR` from `fstat`.
 * `odin test odin/objectfs` does not check the Lean proofs and Quint models. `raven verify` does,
   and it replays their traces on the real store.
 

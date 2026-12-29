@@ -1,6 +1,6 @@
 # Local object storage for Bukko
 
-Design review against the local Rust snapshots. The invariants below are implementation and test obligations. No implementation, proof or model run is claimed.
+The invariants below were reviewed against the local Rust snapshots and are implemented. [implementation.md](implementation.md) describes the code, the proofs and the models, and [tests.md](tests.md) the tests. [review.md](review.md) is the dated record of the reviews.
 
 ## Scope and sources
 
@@ -59,9 +59,9 @@ Default to 1000 entries and cap a u32 request at 1000. Zero returns an empty ter
 
 The caller owns the store until all operations finish and closes it once. Scopes borrow the store. Calls borrow inputs for their duration. Each call owns its scratch space, directory streams, file handles and stage until transfer or cleanup. Use deferred release on every exit. Returned bytes, IDs, strings, page entries and tokens use the caller's allocator and have explicit destruction, independent of scratch and store lifetime. Release partial results on failure. Check conversions to signed OS offsets and Odin allocation lengths, and reject counter overflow before publication.
 
-Future standalone Lean proofs should establish safe segment decomposition and reconstruction, range validity and exact bounded length through u64 maximum, and strict progress plus lossless page concatenation for sorted distinct keys and positive limits. Use pure definitions without admits, new axioms or runtime bindings. Compare Odin boundary vectors against those definitions. OS behavior, digest implementations and allocator correctness need native tests. The range arithmetic is proved on the shipped code in `odin/decimal`.
+The Lean proofs in [proofs/ObjectFs.lean](proofs/ObjectFs.lean) are about a model. They cover segment decomposition and reconstruction, range validity and exact bounded length through u64 maximum, and strict progress plus lossless page concatenation for sorted distinct keys and positive limits. On code extracted from the shipped packages, `paging/proofs` proves the page arithmetic and `odin/decimal` the range arithmetic. OS behavior, digest implementations and allocator correctness are covered by native tests only.
 
-Future Quint model state consists of scoped committed contents, read-only flag, private pending writes, export targets and last operation inputs and outputs. Start with `op = "init"`. Exercise begin, copy, sync, commit, fail, cleanup, read, head, list and delete with two buckets and competing writes. Check isolation, unchanged committed state before rename, no partial reads, cleanup and absence semantics. Replay from inputs alone and compare all observables at initialization and after each step. Retain seed and failing trace under `.raven`, minimize and replay before promoting a regression. Bounded exploration cannot establish Darwin syscall behavior.
+The state of the Quint model [model/objectfs.qnt](model/objectfs.qnt) consists of scoped committed contents, read-only flag, private pending writes, export targets and last operation inputs and outputs. It exercises writes in steps, failure, cleanup, read, head, list, export and delete with two buckets and competing writes, and checks isolation, unchanged committed state before rename, no partial reads, cleanup and absence semantics. [model/listing.qnt](model/listing.qnt) is about paged listings while files change. `replay/` and `replay_listing/` drive the real store from the inputs alone and compare all observables at initialization and after each step. The models do not establish Darwin syscall behavior.
 
 ## Acceptance test matrix
 
@@ -78,7 +78,7 @@ Future Quint model state consists of scoped committed contents, read-only flag, 
 | Atomicity | Inject stage collision, short write, interruption, copy/sync/close/rename failure and cleanup denial on put and export | Retry recoverable events, retain old bytes on failure, remove owned stage or report cleanup error, preserve unrelated files |
 | Concurrency and lifetime | 24 puts sharing a new parent, concurrent replacement and reads, repeated failed operations, destroy results after close | All distinct keys survive, each read matches one complete version, no leaked handles or allocations |
 
-Run future native tests offline from the repository root with isolated per-test trees under `.raven`, including import, export and outside sentinels. Use `mise exec -- odin test odin/objectfs -out:.raven/objectfs-tests` in the foreground. Record the final exit status and complete log path separately for native tests, standalone Lean and Quint. Keep generated outputs under `.raven`. The coordinator owns task integration and the full suite.
+Every native test has its own tree under `.raven`, with import, export and outside sentinels. [implementation.md](implementation.md#checks) has the commands.
 
 ## Durable writes
 

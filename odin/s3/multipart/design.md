@@ -1,6 +1,6 @@
 # Bounded S3 uploads
 
-Design review for macOS and Odin dev-2026-12. This document freezes the proposed package interface and the conditions for accepting an implementation. No implementation, proof or test result is implied.
+For macOS and Odin dev-2026-12. This document holds the public interface and the rules that the code keeps. They are implemented: [implementation.md](implementation.md) describes the code, [tests.md](tests.md) the tests, the proofs and the model.
 
 ## Contract review and boundaries
 
@@ -12,9 +12,9 @@ Design review for macOS and Odin dev-2026-12. This document freezes the proposed
 | `soko-client/src/client.rs`, `soko-s3-core/src/{auth,types,xml}.rs` | Both guardrails require write. Preserve endpoint addressing, exact payload signing, session token, XML shapes and bounded exponential backoff. Tighten retry rules below. |
 | `odin/s3/{client,types,endpoint,files,meta,status}.odin`, `odin/s3xml/{decode,encode}.odin` | Reuse client configuration, target construction, signing, HTTP, XML codec, status mapping and owned results. The existing file PUT snapshots one extent and cannot implement this source contract. |
 
-Production belongs in `odin/s3/multipart*.odin` in package `s3`. Keep the pure controller there too. Limit existing file edits to necessary package-private integration, primarily in `client.odin`. Leave all existing signatures, enum values, single-transfer behavior and retry defaults intact. No server, CLI, adapter, dependency, task or release changes. Use only existing repository components, Odin core and OS APIs. No curl, Rust runtime or external service.
+The code is `odin/s3/multipart*.odin` and `odin/s3/upload_bytes.odin` in package `s3`, with the pure controller in `multipart_plan.odin`. It uses only the packages of this repository, Odin core and OS APIs.
 
-Under `odin/s3/multipart/`, subsequent owners supply `Upload.lean`, `upload.qnt`, `replay/`, `implementation.md`, `tests.md` and `review.md`. The coordinator owns task integration, full suite and independent offline loopback verification. This step supplies only `design.md`.
+`odin/s3/multipart/` holds `Upload.lean`, `upload.qnt`, `replay/` and the documents. [review.md](review.md) is the dated record of the reviews.
 
 ## Frozen public declarations
 
@@ -141,11 +141,11 @@ See [the design](../../../docs/migration/soko-create-only-upload.md) for the tab
 
 ## Verification contract
 
-**Standalone Lean** in `Upload.lean` must prove ceiling division and its minimal upper bound, D and N feasibility through M×5 GiB, rejection above that limit, interval adjacency, exact total, positive final length and nonfinal bounds. Prove W×D ≤ B iff D ≤ B/W for W > 0, and that filling plus a one-byte carry preserves the input prefix and detects excess at M without issuing M+1. Use natural numbers with u64 and int fit obligations, no sorry, admits, new axioms or runtime bindings. Mirror boundary vectors in Odin. This excludes cryptography, XML, scheduling and OS behavior.
+**Standalone Lean** in `Upload.lean` proves for a model ceiling division and its minimal upper bound, D and N feasibility through M×5 GiB, rejection above that limit, interval adjacency, exact total, positive final length and nonfinal bounds. It also proves W×D ≤ B iff D ≤ B/W for W > 0, and that filling plus a one-byte carry preserves the input prefix and detects excess at M without issuing M+1. It uses natural numbers with u64 and int fit obligations and no axioms of its own. This excludes cryptography, XML, scheduling and OS behavior. How the shipped code cuts an upload is proved on the extracted packages `odin/s3/layout` and `odin/s3/parts`.
 
-**Quint** in `upload.qnt` models small positive capacities, two worker slots, out-of-order replies, retry depletion, EOF/carry, source failure, cancellation, ambiguous exchanges and abort outcomes. Record `op = "init"` initially and all action inputs in each post-state. Define `safe` independently from transition guards using issued and acknowledged sets, byte counts, slot and retry bounds, authorization, ownership and terminal effects from invariants 1–6. Include reachable `single_run`, `carry_run`, `reverse_run`, `cap_run`, `overflow_run`, `denied_run`, `changed_run`, `retry_run`, `exhausted_run`, `cancel_run`, `lost_create_run`, `lost_complete_run` and `abort_failed_run`. Sampling checks finite histories only.
+**Quint** in `upload.qnt` models small positive capacities, two worker slots, out-of-order replies, retry depletion, EOF/carry, source failure, cancellation, ambiguous exchanges and abort outcomes. It records `op = "init"` initially and all action inputs in each post-state. `safe` is defined independently from transition guards using issued and acknowledged sets, byte counts, slot and retry bounds, authorization, ownership and terminal effects from invariants 1–6. Its runs include `single_run`, `carry_run`, `reverse_run`, `cap_run`, `overflow_run`, `denied_run`, `changed_run`, `retry_run`, `exhausted_run`, `cancel_run`, `lost_create_run`, `lost_complete_run` and `abort_failed_run`. TLC visits every state of the small configurations.
 
-**Replay** in `multipart/replay` imports the same controller used by both public upload paths. Decode initial inputs and subsequent events only. Compare phase, next command, counters, bytes, carry, slot ownership, issued and acknowledged identities, retries, cancellation, session, cleanup, primary cause and effect after initialization and every action. Recompute safety independently. Reject malformed inputs and deliberately corrupted expected states. Copy borrowed trace data before retaining it. Keep seed and ITF under `.raven`, shrink deterministic divergences with the compiled runner and replay before and after correction. Only a confirmed minimized regression belongs under target tests.
+**Replay** in `multipart/replay` imports the controller that every upload uses. It decodes initial inputs and subsequent events only and compares phase, next command, counters, bytes, carry, slot ownership, issued and acknowledged identities, retries, cancellation, session, cleanup, primary cause and effect after initialization and every action. It recomputes safety independently and rejects malformed inputs and deliberately corrupted expected states. Keep seed and ITF under `.raven`, shrink deterministic divergences with the compiled runner and replay before and after correction. Only a confirmed minimized regression belongs under target tests.
 
 ## Offline acceptance matrix
 
@@ -161,7 +161,7 @@ See [the design](../../../docs/migration/soko-create-only-upload.md) for the tab
 | Commit evidence | Valid minimal and full results, leading whitespace, wrong root, empty body, 204, duplicate ETag, unquoted tag, malformed XML, 200 Error with InternalError then success, permanent Error and exhaustion. R=1 gives at most two Complete attempts then one abort on definitive failure. |
 | Retry and ambiguity | Part disconnect then 503 then success with identical bytes and fresh signatures. Mixed embedded and HTTP errors share one budget. No replay on TLS, 403, redirect, lost Create, lost PUT or lost Complete. Check separate unknown effects, exact abort target and no false success. |
 | Cancellation and lifetime | Cancel before read, during fill, retry sleep, active sends and pending commit. Inject allocation, close, read, signing and abort failures, lost abort and late success. Assert join before DELETE, primary cause retention, no secret echoes, no leaked descriptors or allocations, and output lifetime after response destruction. |
-| Coordinator loopback | Independently verify signed Single, Create, Part, Complete and Abort against a foreground synthetic loopback fixture using actual HTTP. Exercise encoded IDs, exact payloads, split/truncated responses and 200 Error. Explicit loopback permission only. |
+| Loopback | Independently verify signed Single, Create, Part, Complete and Abort against a foreground synthetic loopback fixture using actual HTTP. Exercise encoded IDs, exact payloads, split/truncated responses and 200 Error. Explicit loopback permission only. |
 
 ## Bytes in memory
 
@@ -171,14 +171,10 @@ See [the design](../../../docs/migration/soko-create-only-upload.md) for the tab
 
 Rust clamps small parts and file concurrency and exposes reduced reader limits. Production rejects invalid settings and keeps reduced limits private. File auto-sizing remains subject to client and memory caps. The new synchronous procedures combine Rust output variants and also report reader digests. Signed-only calls, identity checks, strict quoted tags and conservative retries tighten Rust behavior. In particular the bare `complete` tag in the Rust reader mock must be quoted for positive Odin fixtures. Existing XML decoding collapses absent and empty optional completion echoes. No general schema validation, credential refresh, resume, crash cleanup, atomic file snapshot, immediate interruption of blocking callbacks or exactly-once guarantee. A lost Create can leave a session without a usable ID.
 
-## Planned foreground checks
-
-Run from the repository root with installed tools offline after the corresponding sources exist. Use a fresh evidence directory under `.raven`. For each command redirect combined output to its own complete log and record command, absolute log path and final exit status after process exit. Missing or partial logs are unverified. No background processes.
+## Checks
 
 ```sh
 mise run test:multipart
 mise run test:storage
 mise exec -- bin/raven verify odin/s3/multipart
 ```
-
-The coordinator additionally runs `mise run test` and records the independent loopback command and evidence. No suite run is assigned to this design step.

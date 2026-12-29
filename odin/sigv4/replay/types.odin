@@ -4,8 +4,8 @@ package main
 //
 // These declarations and adapter.odin follow the shape that `raven-quint
 // codegen` emits for a model with `action: {"var": "last"}`, but they were
-// written by hand: the codegen step could not be run when this driver was
-// written. They can be replaced by generated files (same names) later.
+// written by hand. replay_test.odin checks them: changed values, damaged
+// traces and wrong executors must be found.
 
 Action_Init :: struct {}
 

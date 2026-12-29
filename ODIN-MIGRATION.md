@@ -75,6 +75,18 @@ Run `mise run --jobs 2 verify:soko-s3` for the S3 package and loopback
 TLS checks. See [the slice design](docs/migration/port-soko-s3.md) for the
 remaining HTTP integration gaps.
 
+## Not ported
+
+These parts of the Rust client are not in the Odin port. The first three were left out on purpose.
+
+| Rust | What is lost |
+| --- | --- |
+| The programs `soko` and `soko-reader` | Work on objects and buckets from a shell, their configuration and their output formats. `soko-reader` offers only commands that read. |
+| The GraphQL front end (`graphql.rs`) | Queries and mutations against the GraphQL endpoint of the Rust server, with typed results for buckets and objects. |
+| The benchmark tool (`bench.rs`, `bench-read`) | Latency and throughput of sequential, range and tail reads. The port claims no speed. |
+| HTTP/2 and a pool of connections | Every request opens its own connection, with its own TLS handshake. Needs the HTTP client in `vendor`. |
+| Cancel of a silent connection: Rust drops the request | A cancel is seen when bytes arrive, between requests and during waits. Otherwise the call ends with its time limit. Needs the HTTP client in `vendor`. |
+
 ## Local object store
 
 | Item | Status |

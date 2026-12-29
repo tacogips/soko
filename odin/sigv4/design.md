@@ -2,7 +2,7 @@
 
 ## Scope and ownership
 
-This is a design review against the local Rust contracts. The implementation, proofs and model are acceptance work for a later step.
+These rules were reviewed against the local Rust contracts and are implemented. [implementation.md](implementation.md) describes the code, the proofs and the model, and [tests.md](tests.md) the tests.
 
 | Contract reviewed | Responsibility |
 | --- | --- |
@@ -40,15 +40,15 @@ Use GET, HTTPS, virtual bucket `examplebucket` on `s3.amazonaws.com`, key `test.
 | AWS S3 presign | `3bfa292879f6447bbcda7001decf97f4a54dc650c8942174ae0a9121cf58ad04` | `aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404` |
 | Derived presign with STS `a+/=` | `aa11a9265762777ad4a80ce1d1b9c83d0c26eda18c186938dd250ae11fc41575` | `b74688aa12efa9297f2e76f1b472d8c2d139329134257c80a49a44aabbbea070` |
 
-Computed offline from hand-assembled canonical bytes with macOS LibreSSL 3.3.6 independently of signer code. The GET hash also matches the Rust AWS test. Pin literals in future tests and compare intermediate bytes and full wire output. The Rust aws-c-auth UTF-8 and token vectors use scope service `service` and omit the content hash header. Exercise those at helper level only, keeping public signing fixed to S3.
+Computed offline from hand-assembled canonical bytes with macOS LibreSSL 3.3.6 independently of signer code. The GET hash also matches the Rust AWS test. The tests pin the literals and compare intermediate bytes and full wire output. The Rust aws-c-auth UTF-8 and token vectors use scope service `service` and omit the content hash header. They are tested at helper level only, because public signing is fixed to S3.
 
 ## Formal acceptance
 
-**Standalone Lean.** Over lists of bytes prove decoding encoded bytes returns the input for both slash modes, output length is bounded by three times input length, and segment canonicalization preserves slash boundaries and is idempotent on valid paths. Prove query tuple sorting produces a sorted permutation of the retained encoded pairs. Use no admits, new axioms, runtime bindings or external libraries. These statements cover the pure definitions. Check Odin correspondence with vectors and exhaustive single-byte tests. Cryptography, allocation and the date library remain outside the proofs.
+**Standalone Lean.** Over lists of bytes `proofs/Encoding.lean` proves that decoding encoded bytes returns the input for both slash modes, that output length is bounded by three times input length, and that segment canonicalization preserves slash boundaries and is idempotent on valid paths. `proofs/Sort.lean` proves that query tuple sorting produces a sorted permutation of the retained encoded pairs. The proofs use no axioms of their own and no external libraries. These statements cover the pure definitions; vectors and exhaustive single-byte tests compare them with Odin. Cryptography, allocation and the date library remain outside the proofs.
 
 **Lean on the shipped code.** `fold/proofs` speaks about the extracted byte rules for header names and blanks. The loop over a value and the grouping of the headers are written in Lean and compared with the real canonical request by exhaustive tests.
 
-**Quint.** Model one call as init → validated → canonical → signed → returned with validation or computation failure leading to rejected. Reset clears all per-call state. Record op (initially init) and abstract inputs in each post-state. Bound inputs by mode, validity, token presence, host source, expiry class and prior authorization. Only returned exposes a result, exactly one of head or URL. Rejection preserves the original head. A supplied token participates before signing, the signature never signs itself, and reset prevents state leaking to the next call. Check reachability of both results and rejection, including token then no-token calls. Compare actual observations from inputs after each replay step. Keep seeds and traces under `.raven`. This models control flow with opaque digest values.
+**Quint.** `model/sigv4.qnt` models one call as init → validated → canonical → signed → returned with validation or computation failure leading to rejected. Reset clears all per-call state. Each post-state records op (initially init) and abstract inputs. Inputs are bounded by mode, validity, token presence, host source, expiry class and prior authorization. Only returned exposes a result, exactly one of head or URL. Rejection preserves the original head. A supplied token participates before signing, the signature never signs itself, and reset prevents state leaking to the next call. The runs reach both results and rejection, including token then no-token calls. `replay/` compares actual observations from inputs after each step. This models control flow with opaque digest values.
 
 ## Acceptance test matrix
 
@@ -63,4 +63,4 @@ Computed offline from hand-assembled canonical bytes with macOS LibreSSL 3.3.6 i
 | URLs | GET/HEAD/PUT/DELETE, both addressing modes, base `/api///`, port 9000, leading key slash, invalid bucket/key and endpoint. Accept 1 and 604800, reject 0, 604801 and u64 max. |
 | Lifetime | Release inputs and scratch before inspecting owned results. Check cleanup on success and error, repeat calls with changed credentials, compare with a fresh call. |
 
-Run the package offline with `mise exec -- odin test odin/sigv4 -out:.raven/sigv4-test` once sources exist. Capture complete foreground logs and exit statuses under `.raven`. The coordinator owns task integration and the full suite.
+Run `mise run test:signing` for the tests and `mise exec -- bin/raven verify odin/sigv4` for the proofs, the model and its replays.

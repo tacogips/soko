@@ -685,10 +685,10 @@ download_single :: proc(
 	if _, ae := append(&extra, sigv4.Header{"if-match", etag_hdr}); ae != nil {
 		return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0)
 	}
-	rbuf: sigv4.Buf
-	sigv4.buf_init(&rbuf, c.allocator)
+	rbuf: sigv4.Buf // empty without a range
 	defer sigv4.buf_destroy(&rbuf)
 	if want_range {
+		sigv4.buf_init(&rbuf, c.allocator)
 		last := first + length - 1
 		format_range_header(&rbuf, Range_Spec{kind = .Closed, first = first, last = last})
 		if rbuf.err != .None { return set_fail(c, fail, .Get_Object, .Allocation, 0, "", "", 0) }

@@ -1,8 +1,10 @@
 # S3 client: extra certificate authorities and parallel downloads
 
-Status: implemented. `mise run --jobs 2 verify:soko-s3` passed all 114 S3
-package tests and four loopback TLS cases. The focused tests passed with
-AddressSanitizer and ThreadSanitizer. All five mutation controls were detected.
+Status: implemented. `mise run --jobs 2 verify:soko-s3` runs the native tests of
+`odin/s3` and four loopback TLS cases. This is the plan of that slice: the baseline and
+the instructions describe the code before it. [implementation.md](../../odin/s3/implementation.md)
+describes the present code.
+
 ## Baseline at the start of the slice
 
 | Fact | Where |
@@ -101,7 +103,7 @@ then the partition and the scheduler are the proved package `odin/s3/parts`; see
 New: `trust.odin`, `parallel_plan.odin` (pure), `parallel.odin`, `trust_test.odin`, `parallel_test.odin` in `odin/s3/`; `tests/s3_tls/main.odin`, `tests/s3_tls/check.py`.
 Changed in `odin/s3/`: `client.odin`, `types.odin`, `files.odin`, `sys_darwin.odin`, `client_test.odin`, `design.md`, `implementation.md`, `tests.md`.
 
-## Instructions
+## Instructions of the slice
 1. Run `typecheck.py` using the prepared TLS sources before building. The slice task builds and runs its S3 package tests and fixture. The integration gate runs the existing cross-package checks.
 2. `types.odin`: the two `Maybe(string)` fields with the new comment, and the three `Failure` fields.
 3. `sys_darwin.odin`: add `sys_pwrite` and `O_NONBLOCK` (0x0004). `files.odin`: open the stage `O_RDWR` (the digest reads it back); add `stage_length`, `stage_sha256` (pread, 64 KiB buffer, EINTR, poll cancel every 1 MiB), `pwrite_all` and `read_bounded_file` (nonblocking open, regular file, size cap).
@@ -146,4 +148,6 @@ optimization modes through `scripts/check_modes.py`.
 ## Left open
 - Vendor requests: a cancel handle on `http.Request` that shuts the socket down; a dialer that checks extra and system roots in one handshake; an error that separates an unknown authority from other certificate failures.
 - Bukko adoption: map `custom_ca_path` and `parallel_ranges` in `store_open_s3`, with `ca_bundle_check` for a clear cause.
-- Connection reuse. Checksum headers for SHA-256 are done, see [their design](soko-checksum-headers.md). `client.odin` is already above 1,000 lines (1,340); splitting it is a separate change.
+- Connection reuse, which needs the vendor's HTTP client too.
+
+Done since: [checksum headers](soko-checksum-headers.md), and `client.odin` was split; the request machine is `machine.odin`.

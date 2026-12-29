@@ -1,17 +1,16 @@
-# sigv4 test report
+# sigv4 tests
 
-## Verification
+## Commands
 
-Run `mise run test:signing` for the 62 native tests, the 2 of `fold` and the
+Run `mise run test:signing` for the native tests, those of `fold` and the
 controls of the replay, and `mise exec -- bin/raven verify odin/sigv4` for the
-Lean audit (77 encoding, 37 sorting and 59 header text theorems), the Quint
-model and its replays. The model
-has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
-complete TLC search; generated traces and 4 checked-in ones are replayed on the
-real calls. `mise run parity:signing`
-also passed for 768 synthetic cases in debug and speed builds.
+Lean audit, the Quint model and its replays. The model has right and wrong runs,
+samples and a complete TLC search; generated and checked-in traces are replayed
+on the real calls. `mise run parity:signing` compares synthetic cases with the
+Rust signer. It needs the baseline of [the port](../../ODIN-MIGRATION.md#offline-inputs)
+and is not part of `mise run test`.
 
-Added in Round 3:
+Other files:
 
 - `oom_sweep_test.odin`: `test_allocation_failure_sweep_payloads_and_trace`
   (all four payload kinds, trace on and off, every failing index) and
@@ -19,11 +18,10 @@ Added in Round 3:
 - `replay/`: ITF replay driver (see `implementation.md`). `replay_test.odin`
   replays the checked-in traces and each beginning of them, and has 7 wrong
   executors, 7 changed values and 8 damaged traces as controls.
-- `proofs/Sort.lean`: uniqueness, comparator and `omit_signature` theorems.
-- `test_diff_civil_from_days_as_before` (added later): the wrapper around
+- `test_diff_civil_from_days_as_before`: the wrapper around
   `odin/calendar` against the former formulas on 10,000 seeded days.
 
-Added with `fold` and the streaming hash (`docs/migration/soko-signed-headers.md`):
+For `fold` and the streaming hash ([design](../../docs/migration/soko-signed-headers.md)):
 
 - `header_text_test.odin`: `put_collapsed` on all 55,987 texts of up to 6 bytes
   of space, tab, `a`, `,`, 0xC2 and 0xA0, once and twice, and with room for
@@ -34,18 +32,7 @@ Added with `fold` and the streaming hash (`docs/migration/soko-signed-headers.md
   bytes and in three up to 70, copies, second use, and the stop without `init`.
 - `fold/fold_test.odin`: `lower` on all bytes and the 16 steps of `blank_byte`.
 
-## Commands to run
-
-Run from the repository root:
-
-```
-mkdir -p .raven/sigv4
-mise exec -- odin test odin/sigv4 -vet -out:.raven/sigv4/sigv4-test
-mise run test:signing
-mise run parity:signing
-```
-
-## Added in round 2
+## Verifiers, tampering and lifetime
 
 - Verifiers: `verify_signed_head` checks the Credential scope and that every
   signed name is on the wire; `verify_presigned` checks Algorithm, Credential,
@@ -60,11 +47,8 @@ mise run parity:signing
 - `test_presign_endpoint_edge_cases` (`%GG` base path, `?` endpoints, `ftp`,
   uppercase scheme) and `test_sign_collapses_only_ascii_whitespace` (U+00A0).
   The reference now uses ASCII-only `ascii_fields` instead of `strings.fields`.
-- Allocation-failure injection for `.Streaming`, `.Exact_Digest` and
-  `trace != nil` was open after round 2; round 3 adds it in
-  `oom_sweep_test.odin` (written, not yet run).
 
-## Added in `differential_test.odin`
+## `differential_test.odin`
 
 The reference code is written in a different style from the package. It
 uses string builders, split/join, insertion sort, an ASCII-only field splitter,
@@ -86,7 +70,7 @@ It shares only the SHA-256 primitive, which the RFC and FIPS vectors in
 | Boundary | `test_boundary_bucket_and_key_limits` (3/63/64-byte buckets, 1024/1025-byte keys, multibyte, invalid UTF-8, overlong NUL, 1024-byte threefold expansion), `test_boundary_large_inputs` (1 MiB body, 600 duplicate headers, 64 KiB value, 20 000 path segments), `test_boundary_expiry_and_time_extremes`, `test_boundary_error_strings_do_not_echo_inputs`. |
 | Allocation | `test_allocation_failure_sign_request` and `..._presign_url` fail the Nth allocation for every N until success. Each failure must return `.Allocation`, no output and zero live allocations, with no bad frees. `test_rejections_leave_no_live_allocations` covers validation errors. |
 
-The final virtual host is checked in `presign_validates_final_authority`. An unused variable was removed from `sort_test.odin`.
+The final virtual host is checked in `presign_validates_final_authority`.
 
 ## Limitations
 
@@ -97,6 +81,5 @@ The final virtual host is checked in `presign_validates_final_authority`. An unu
 - **Time range.** The `core:time` differential stops at about year 2255.
   Years beyond that are covered only by the fixed vectors in
   `test_timestamp`.
-- **Fixtures.** The three AWS fixtures are pinned literals; the round-1
-  reviewer recomputed all three independently with Python `hashlib`/`hmac`.
+- **Fixtures.** The three AWS fixtures are pinned literals. [design.md](design.md) says how they were computed.
 - **Model scope.** The control-flow model abstracts cryptographic values.

@@ -7,28 +7,26 @@ no network, clock, credential discovery, curl, Rust runtime or server verifier.
 
 ## Verification and replay
 
-Run `mise run test:signing` for the 62 native tests, the 2 of `fold` and the
+Run `mise run test:signing` for the native tests, those of `fold` and the
 controls of the replay, and `mise exec -- bin/raven verify odin/sigv4` for the
-Lean audit (77 encoding, 37 sorting and 59 header text theorems), the Quint
-model and its replays. The model
-has 4 right runs and 9 wrong ones, 1,000 simulations of up to 60 steps and a
-complete TLC search; generated traces and 4 checked-in ones are replayed on the
-real calls. `mise run parity:signing`
-also passed for 768 synthetic cases in debug and speed builds.
+Lean audit, the Quint model and its replays. The model has right and wrong runs,
+samples and a complete TLC search; generated and checked-in traces are replayed
+on the real calls. `mise run parity:signing` compares synthetic cases with the
+Rust signer. It needs the baseline of [the port](../../ODIN-MIGRATION.md#offline-inputs)
+and is not part of `mise run test`.
 
 - **Quint ITF replay** (`replay/`, package `main`; `types.odin`, `adapter.odin`,
-  `main.odin`). `model/sigv4.qnt` gained `type Action` and `var last: Action`
+  `main.odin`). `model/sigv4.qnt` has `type Action` and `var last: Action`
   (`Init`, `Validate({o, valid, tok, host, exp, prior, pay, hid})`,
   `Canonicalize`, `StripAuth`, `ComputeFail`, `Sign`, `Finish`, `Reset`). The
   driver decodes only `last` as input. Everything else is recomputed from the
   real package and compared with the trace; no expected field is copied into
-  the harness. `canonicalize` now sets `canon_has_signature` to
+  the harness. `canonicalize` sets `canon_has_signature` to
   `in_prior_auth and op == "sign_headers"` because a presigned URL has no
   caller head. `raven verify odin/sigv4` generates the traces.
-  - The decoders in `adapter.odin` follow the generated shape but are
-    **hand-written**, because `raven-quint codegen` could not be run. There is
-    no manifest and no fingerprint. Replace them with generated files once
-    codegen can run.
+  - The decoders in `adapter.odin` are written by hand, without a manifest or a
+    fingerprint. The controls in `replay_test.odin` check them: changed values,
+    damaged traces and wrong executors must be found.
   - The real call is atomic, so it runs once at `Validate` (counting allocator,
     trace on) and later steps reveal its stages: canonical bytes
     (`x-amz-security-token`, `authorization`, `x-amz-signature`), the digest
@@ -49,8 +47,7 @@ also passed for 768 synthetic cases in debug and speed builds.
   N for `.Body`, `.Exact_Digest`, `.Unsigned` and `.Streaming`, with and without
   a trace, and for presign with a trace. Requires `.Allocation`, an empty
   output and trace, zero live allocations and no bad frees, and that the trace
-  adds exactly three allocations. `fail_allocator_proc` in
-  `differential_test.odin` lost its file-private attribute so the sweep can use it.
+  adds exactly three allocations.
 - **Lean** (`proofs/Sort.lean`): `sorted_perm_unique` (antisymmetric
   total order, two sorted permutations are equal), `lexLe` total, transitive and
   antisymmetric, `pairLe` (name then value, as `pair_less`) total, transitive
@@ -58,16 +55,14 @@ also passed for 768 synthetic cases in debug and speed builds.
   `omitSig_mem`, `omitSig_isort` (filter and sort commute),
   `canonTuples_no_sig` and `canonTuples_perm`. Still not proved: the Odin
   `merge_sort` itself (it is checked exhaustively on small inputs, and by
-  uniqueness any sorted permutation equals `isort`); UTF-8, hex-case, SHA-256
-  and the date conversion.
-- **R2-4 not done**: internal helper visibility, STS scratch zeroing and an
-  explicit `Host` note are unchanged. Changing visibility could break
-  `odin/s3`, and there was no shell to check it. An explicitly supplied
-  caller `Host` is validated by `valid_field_value` (as in Rust
-  `sign_request`), not `valid_authority`; derived authorities are validated
-  with `valid_authority`.
+  uniqueness any sorted permutation equals `isort`); UTF-8, hex-case and SHA-256.
+- **Limits**: some helpers are visible outside the package, and scratch memory
+  that held the session token is not overwritten. A `Host` that the caller
+  supplies is validated by `valid_field_value` (as in Rust `sign_request`),
+  not `valid_authority`; derived authorities are validated with
+  `valid_authority`.
 
-## Files (all new, all under `odin/sigv4/`)
+## Files
 
 | File | Contents |
 | --- | --- |
@@ -87,9 +82,6 @@ also passed for 768 synthetic cases in debug and speed builds.
 | `header_text_test.odin`, `hash_test.odin` | The header text on every short value and list; the hash in pieces. |
 | `proofs/Encoding.lean`, `proofs/Sort.lean` | Standalone Lean 4 proofs. |
 | `model/sigv4.qnt` | Quint call-lifecycle model. |
-
-No edits outside `odin/sigv4/`. `mise.toml` is untouched. No generated file was
-written outside `.raven`.
 
 ## Public API
 
@@ -182,7 +174,7 @@ and conversion of the empty request path to root. The Odin merge sort
 is tested against the reference on small inputs. Its implementation,
 memory management, SHA-256 and HMAC remain outside the proof. The date
 conversion is proved on the shipped code in `odin/calendar/proofs/Dates.lean`;
-the text of a timestamp is tested. Both Lean files passed Raven's standard axiom audit.
+the text of a timestamp is tested.
 
 `fold/proofs` is about the shipped `lower` and `blank_byte`. `Words.lean`:
 `collapse_exact` (the result is the words of the value with one space between
@@ -205,6 +197,6 @@ empty; the caller head is never changed; the token participates before signing;
 the signature never signs itself; no token leaks across calls; reset is clean.
 The deterministic runs check header and URL results, rejection,
 removal of prior authorization, a token in a presigned URL and token isolation
-across calls. Each invariant is broken by one of the 9 wrong runs. No action of the
+across calls. Each invariant is broken by a wrong run. No action of the
 model writes the head of the caller, so `inv_head_preserved` says little there: the
 evidence is the runner, which compares the real head with a copy.

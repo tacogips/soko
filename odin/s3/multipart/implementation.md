@@ -1,14 +1,7 @@
 # Bounded S3 uploads: implementation
 
-## Verified second revision
-
-Neon approved all ten review findings. The coordinator ran `mise run test`
-on macOS with the Odin dev-2026-12 toolchain. The suite passed in 114.86 s.
-The focused tasks covered 99 S3 tests, 68 filesystem tests, 12 replay
-tests, 87 Lean theorems, 21 fixed Quint traces and 100 sampled traces.
-The signed loopback exercised file and reader uploads, embedded completion
-errors, malformed ETags and a lost abort response. No live S3 service was used.
-See the independent [review](review.md) and local `.raven/co-fullmp-r2.log`.
+[design.md](design.md) holds the interface and the rules, [tests.md](tests.md) the tests and the commands.
+[review.md](review.md) is the dated record of the reviews. No real S3 service was used.
 
 ## Files
 
@@ -20,17 +13,16 @@ See the independent [review](review.md) and local `.raven/co-fullmp-r2.log`.
 | `odin/s3/multipart_requests.odin` | The create, part, completion, abort and single PUT requests, their repeats and the events for the controller. |
 | `odin/s3/upload_bytes.odin` | `upload_bytes`: the same machine fed from the caller's memory. |
 | `odin/s3/layout/`, `odin/s3/parts/` | The proved arithmetic of the plan and of the parts. |
-| `odin/s3/client.odin` (edit) | Added `Attempt_Info`, `run_once` (one signed attempt, replay disabled, transport entry reported separately from the attempt count) and `client_sleep`, all `@(private = "package")`. `run_once` rechecks signed mode, credentials and the operation's capability before the clock, signer or transport (round 2). No existing declaration or behavior changed. |
-| `odin/s3/multipart_test.odin` | Core tests. |
+| `odin/s3/machine.odin` | `Attempt_Info`, `run_once` (one signed attempt without a repeat, which reports whether the transport was entered) and `client_sleep`, shared inside the package. `run_once` checks signed mode, credentials and the capability of the operation before the clock, the signer and the transport. |
+| `odin/s3/upload_condition.odin`, `odin/s3/transfer_progress.odin` | The condition of a create-only upload, and the reports of progress. |
+| `odin/s3/multipart_test.odin` and others | The tests; see [tests.md](tests.md). |
 | `odin/s3/multipart/Upload.lean` | A model of the reader fill, with proofs about a second copy of the arithmetic. |
 | `odin/s3/multipart/upload.qnt` | Quint model of the controller. |
 | `odin/s3/multipart/replay/` | Replay driver that applies ITF traces to the real `Ctl`. `decode.odin` reads them strictly with `quint-odin`; `raven verify` generates them. |
 
-No change to `mise.toml`, dependencies, servers, CLI or other packages.
-
 ## Public API
 
-Declared exactly as frozen in `design.md`: `MIN_MULTIPART_PART_SIZE`, `MAX_MULTIPART_PART_SIZE`, `MAX_MULTIPART_PARTS`, `Upload_Read`, `Upload_Cancel`, `Upload_Reader`, `Upload_Options`, `Upload_Mode`, `Upload_Plan`, `Upload_Stage`, `Upload_Effect`, `Upload_Abort`, `Upload_Failure`, `default_upload_options`, `plan_upload`, `upload_file`, `upload_reader`. Round 2 made every other helper package private: `Plan_Limits`, `PROD_LIMITS`, `plan_core`, `part_extent`, `MAX_UPLOAD_CONCURRENCY`, `READ_SLICE_BYTES`, every wire helper (`valid_upload_id`, `wire_uri`, `part_tag`, `classify`, `eval_*`, `build_complete_xml`, `Req_Kind`, the evidence types and size constants), `Attempt_Info`, `run_once` and `client_sleep`. The only additional exported names are those the replay driver imports from another package: `ceil_div`, the controller types (`Ctl`, `Ctl_Config`, `Ctl_Event`, `Ctl_Op`, `Ctl_Phase`, `Ctl_Session`, `Ctl_Cause`, `Ctl_Part`, `Xfer_Result`) and `ctl_init`, `ctl_apply`, `ctl_destroy`, `ctl_safe`, `ctl_cleanup_failed`, `ctl_terminal`. The dead `Outcome` type and the duplicate `as_header_pairs` were removed. `upload_file_limits` and `upload_reader_limits` are `@(private = "package")` and exist only so tests can shrink the protocol limits (parts of 64 bytes, at most 3 parts) without exposing reduced limits to callers.
+Declared as in `design.md`: `MIN_MULTIPART_PART_SIZE`, `MAX_MULTIPART_PART_SIZE`, `MAX_MULTIPART_PARTS`, `Upload_Read`, `Upload_Cancel`, `Upload_Reader`, `Upload_Options`, `Upload_Mode`, `Upload_Plan`, `Upload_Stage`, `Upload_Effect`, `Upload_Abort`, `Upload_Failure`, `default_upload_options`, `plan_upload`, `upload_file`, `upload_reader`, and later `Upload_Refusal` and `upload_bytes`. Every other helper is private to the package: `Plan_Limits`, `PROD_LIMITS`, `plan_core`, `part_extent`, `MAX_UPLOAD_CONCURRENCY`, `READ_SLICE_BYTES`, every wire helper (`valid_upload_id`, `wire_uri`, `part_tag`, `classify`, `eval_*`, `build_complete_xml`, `Req_Kind`, the evidence types and size constants), `Attempt_Info`, `run_once` and `client_sleep`. The only additional exported names are those the replay driver imports from another package: `ceil_div`, the controller types (`Ctl`, `Ctl_Config`, `Ctl_Event`, `Ctl_Op`, `Ctl_Phase`, `Ctl_Session`, `Ctl_Cause`, `Ctl_Part`, `Xfer_Result`) and `ctl_init`, `ctl_apply`, `ctl_destroy`, `ctl_safe`, `ctl_cleanup_failed`, `ctl_terminal`. `upload_file_limits` and `upload_reader_limits` are `@(private = "package")` and exist only so tests can shrink the protocol limits (parts of 64 bytes, at most 3 parts) without exposing reduced limits to callers.
 
 ## Plan (invariant 2)
 
@@ -74,7 +66,7 @@ Key rules enforced in guards:
 
 Only the coordinator calls the reader and cancellation callbacks. All `Ctl` mutations happen under one mutex (workers take it only to request a retry or publish their result). Workers and the transport, clock and sleep hooks must be thread-safe for W > 1, as must the client allocator. Cancellation is polled before reads, between reads, while waiting for slots or completion (5 ms timed wait when a cancel hook is set), and before Complete; blocking callbacks must return. No thread outlives the call: `stop_workers` runs on every path before the abort, and `mp_destroy` releases buffers, tags, evidence, target and controller exactly once.
 
-## Round 2 changes (each finding of `review.md`)
+## History: decisions of the second review
 
 * **H1 post-commit local failure.** `eval_complete` and `eval_single` report `Ok` with a nonzero `err` when the commit is proven but the tag copy fails. `do_complete` and `do_single` then call `commit_local`, which overwrites the failure record (`Allocation`, stage Complete or Put) and applies `Commit_Local`. No abort is ever issued; the failure reports `effect = Committed`, `abort = Unneeded`, `cleanup_failed = false`, a zero result and the local error.
 * **H2 oversized part target after Create.** `eval_create` keeps the evidence and returns `Ok` with `err = Limit`. `do_create` arms the session through `Create_Result Ok`, then `local_fail(.Limit)`; the controller leaves through `Aborting`, so the live session is deleted and the failure is `Limit` at stage Create with `abort = Succeeded` and `effect = None`. `Local` after a 200 Create no longer exists. `do_create` returns false once the controller has failed.
@@ -93,6 +85,6 @@ Only the coordinator calls the reader and cancellation callbacks. All `Ctl` muta
 
 `Commit_Evidence.refusal` carries the refusal of an error inside a 200. The model has the same fields, two configurations with `create_only` (`ONLY1`, `ONLY3`), six right runs `only_*` and one wrong run for each new line of `safe`. The model adds the recorded length of a part where Odin computes it, so the replay compares the two.
 
-## Known deviations and gaps
+## Gaps
 
-See `review.md` (round 2 disposition) and `tests.md` ("Not covered"). In short: the `fstat` failure branch is not forced by a test; the allocation sweep does not cover the threaded file path; the Quint `PROBE` configuration keeps two slots for the fixed runs while production uses one (`PROBE1` models the real budget).
+[tests.md](tests.md) lists what no test covers. In the model the Quint `PROBE` configuration keeps two slots for the fixed runs while production uses one (`PROBE1` models the real budget).

@@ -8,9 +8,10 @@ a library that operates on a trusted directory. It does not bind a port.
 ## Packages
 
 - [s3](odin/s3) implements bucket health checks, object HEAD, GET, PUT,
-  DELETE, streamed and file transfers, byte ranges, a reader that joins nearby ranges, a
-  directory that keeps answers, and paged ListObjectsV2. It also makes, removes and lists
-  buckets, and makes presigned URLs.
+  DELETE, streamed and file transfers, uploads in parts, parallel downloads, byte ranges, a
+  reader that joins nearby ranges, a directory that keeps answers, SHA-256 checksum headers,
+  copy, batch delete and paged ListObjectsV2. It also makes, removes and lists buckets, and
+  makes presigned URLs.
 - [objectfs](odin/objectfs) reads and writes ordinary files under a scoped
   bucket, stages replacements next to their destination and lists by prefix.
 - [sigv4](odin/sigv4), [http](vendor/odin-http-client/odin/http) and [s3xml](odin/s3xml) provide
@@ -19,8 +20,13 @@ a library that operates on a trusted directory. It does not bind a port.
 See [the storage round trip](tests/storage/main.odin) for an integration
 example. Its dummy credentials and plaintext loopback opt-in are test-only.
 Use HTTPS and supply credentials at the call site. Do not log signed URLs
-or headers. The port is under review. Live AWS endpoints, large multipart
-transfers and cancellation during DNS or connection setup remain unverified.
+or headers.
+
+All tests run on loopback: nothing was ever sent to a real S3 service. The largest
+object that they send in parts has 10 MiB and 5 bytes, and the largest that they
+download has 20 MiB and 3 bytes. A cancel does not interrupt a DNS lookup, a
+connection that is being set up or one that is silent. See [what is not
+ported](ODIN-MIGRATION.md#not-ported) from the Rust client.
 
 ## Complete listings
 
