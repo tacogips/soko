@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
+output = runpy.run_path(str(ROOT / "scripts/raven_output.py"))["output"]
 
 CMD_TIMEOUT = int(os.environ.get("RAVEN_PY_CMD_TIMEOUT", "900"))
 
@@ -65,14 +67,11 @@ def load_states(path: str | Path) -> list:
 
 
 class Harness:
-    """Per-run scratch directory under .raven plus the expect_failure family."""
+    """Per-run scratch directory under Raven output plus the expect_failure family."""
 
     def __init__(self, prefix: str, dotless: bool = False) -> None:
-        Path(".raven").mkdir(exist_ok=True)
         name = prefix + ("_" if dotless else ".")
-        made = tempfile.mkdtemp(prefix=name, dir=".raven")
-        # relative, like `mktemp -d .raven/stageN.XXXXXX` (the CLI rejects absolute module paths)
-        self.dir = os.path.relpath(made, ROOT)
+        self.dir = tempfile.mkdtemp(prefix=name, dir=output())
         self.log = f"{self.dir}/log"
         self._cleanups: list = []
 

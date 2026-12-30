@@ -74,7 +74,7 @@ lists the mutation controls of this part.
 ## Suites
 
 - `core_test.odin`: pure core (endpoint, addressing, percent encoding, metadata, status, ranges, pages).
-- `client_test.odin`: scripted fake transport that runs the real gate (`decide`), real signing, real files under `.raven/s3/test-files/`.
+- `client_test.odin`: scripted fake transport that runs the real gate (`decide`), real signing, real files under `${RAVEN_OUTPUT_DIR}/s3/test-files/`.
 - Real transport coverage: `tests/storage` (`put_object_file`, `list_all`, `download_file` incl. ranges through `http.perform`) and `tests/signing/loopback.py` with `smoke`.
 
 ## Core and client tests
@@ -118,7 +118,10 @@ mise exec -- bin/raven verify odin/s3
 To run some tests only:
 
 ```sh
-mise exec -- odin test odin/s3 -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES=s3.test_object_meta_allocation_sweep -out:.raven/s3-some
+out="$(mise exec -- raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+mise exec -- odin test odin/s3 -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -keep-executable -out:"$out/s3-some"
+"$out/s3-some" -tests:s3.test_object_meta_allocation_sweep
 ```
 
 ## Coverage limits

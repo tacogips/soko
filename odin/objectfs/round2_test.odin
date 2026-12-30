@@ -1,9 +1,10 @@
+#+test
 #+build darwin
 package objectfs
 
 // Round 2 regression tests (review findings 1, 2, 3, 4, 7): non-directory root/bucket
 // classification, max_keys = 0 validation, per-call concurrent failure reporting and allocation
-// fault injection. Offline, local, isolated trees below .raven/objectfs-fixtures.
+// fault injection. Offline, local, isolated trees in objectfs-fixtures below RAVEN_OUTPUT_DIR.
 
 import "base:runtime"
 import "core:c"

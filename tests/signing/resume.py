@@ -6,12 +6,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 from threading import Event, Lock
 import time
 from urllib.parse import unquote
 
-from loopback import BUCKET, Objects, server
+from loopback import BUCKET, Objects, server, scratch
 
 SIZE = 1_000_003
 PART = 65_536
@@ -108,7 +107,7 @@ def run(binary, srv, out, key, replace):
 
 
 def main(binary):
-    with server(handler=Parts, cls=ThreadingHTTPServer) as srv, tempfile.TemporaryDirectory(dir=".raven") as root:
+    with server(handler=Parts, cls=ThreadingHTTPServer) as srv, scratch() as root:
         srv.source = b"".join(sha256(i.to_bytes(4, "big")).digest() for i in range(SIZE // 32 + 1))[:SIZE]
         srv.lock, srv.killed = Lock(), Event()
         counts = [run(binary, srv, Path(root), key, replace) for key, replace in (("same", False), ("replaced", True))]

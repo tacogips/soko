@@ -2,6 +2,7 @@
 package main
 
 import sig "../../odin/sigv4"
+import "../../odin/testdir"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -41,7 +42,8 @@ verify :: proc(row: string) -> bool {
 }
 
 main :: proc() {
-	data, err := os.read_entire_file(".raven/signing-oracle/vectors.tsv", context.allocator)
+	path := fmt.tprintf("%s/signing-oracle/vectors.tsv", testdir.root())
+	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {panic("missing offline signing corpus")}
 	defer delete(data)
 	rows := strings.split_lines(string(data))

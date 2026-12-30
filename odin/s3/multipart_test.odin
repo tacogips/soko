@@ -1,3 +1,4 @@
+#+test
 #+build darwin
 package s3
 
@@ -13,6 +14,7 @@ import "core:thread"
 import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 import "../sigv4"
+import "../testdir"
 
 // Offline tests of the multipart upload (odin/s3/multipart/tests.md). The
 // synthetic transport replaces only the socket. It is thread safe, records
@@ -20,7 +22,9 @@ import "../sigv4"
 // signature check below reconstructs SigV4 with core crypto only; it does not
 // use the production signer as its oracle.
 
-MP_DIR :: ".raven/s3/multipart-files"
+mp_dir :: proc() -> string {
+	return strings.concatenate({testdir.root(), "/s3/multipart-files"}, context.temp_allocator)
+}
 MP_ID :: "a+/=%2F& ?#"
 MP_ID_ENC :: "a%2B%2F%3D%252F%26%20%3F%23"
 
@@ -1030,8 +1034,9 @@ test_valid_upload_id :: proc(t: ^testing.T) {
 
 @(private = "file")
 write_tmp :: proc(name: string, data: []u8) -> string {
-	os.make_directory_all(MP_DIR)
-	path := strings.concatenate({MP_DIR, "/", name}, context.temp_allocator)
+	dir := mp_dir()
+	os.make_directory_all(dir)
+	path := strings.concatenate({dir, "/", name}, context.temp_allocator)
 	os.remove(path)
 	_ = os.write_entire_file(path, data)
 	return path

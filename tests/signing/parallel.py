@@ -6,12 +6,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 from threading import Event, Lock
 import time
 from urllib.parse import unquote
 
-from loopback import BUCKET, Objects, server
+from loopback import BUCKET, Objects, server, scratch
 
 SIZE = 1_000_003
 PART = 65_536
@@ -49,8 +48,10 @@ class Parts(Objects):
             srv.gets.append((key, first, last))
             number = sum(k == key for k, *_ in srv.gets)
             tries = srv.gets.count((key, first, last))
-            srv.active += 1
-            srv.peak = max(srv.peak, srv.active)
+            # One round of one download. After a cancel the handlers of its requests outlive it.
+            self.round = key, self.headers["If-Match"]
+            srv.active[self.round] += 1
+            srv.peak[self.round] = max(srv.peak[self.round], srv.active[self.round])
         if key == "whole" and number == 1:  # hold it until another request is open
             srv.met = srv.second.wait(LIMIT)
         elif key == "whole":
@@ -69,7 +70,7 @@ class Parts(Objects):
     def count_down(self):
         # Before the last byte: the client may open its next request as soon as it has it.
         with self.server.lock:
-            self.server.active -= 1
+            self.server.active[self.round] -= 1
 
     def send_part(self, key, first, last, data, tag, number, tries):
         self.close_connection = True
@@ -101,11 +102,11 @@ class Parts(Objects):
 
 def main(binary):
     source = b"".join(sha256(i.to_bytes(4, "big")).digest() for i in range(SIZE // 32 + 1))[:SIZE]
-    with server(handler=Parts, cls=ThreadingHTTPServer) as srv, tempfile.TemporaryDirectory(dir=".raven") as root:
+    with server(handler=Parts, cls=ThreadingHTTPServer) as srv, scratch() as root:
         srv.source, srv.moved, srv.gets = source, source[::-1][:MOVED], []
         srv.versions, srv.heads = Counter(), Counter()
         srv.lock, srv.second = Lock(), Event()
-        srv.active = srv.peak = 0
+        srv.active, srv.peak = Counter(), Counter()
         srv.met = False
         Path(root, "source.bin").write_bytes(source)
         Path(root, "moved.bin").write_bytes(srv.moved)
@@ -127,12 +128,13 @@ def main(binary):
             assert ends[-1] == span[1] and all(a == e + 1 for (a, _), e in zip(ranges, ends)), (key, ranges)
         assert srv.gets.count(("cut-once", CUT, CUT + PART - 1)) == 2
         assert srv.gets.count(("cut-always", CUT, CUT + PART - 1)) == 3
-        assert srv.met and 2 <= srv.peak <= WORKERS, (srv.met, srv.peak)
+        peak = max(srv.peak.values())
+        assert srv.met and srv.peak["whole", '"old"'] >= 2 and peak <= WORKERS, (srv.met, srv.peak)
         files = {p.name: p.read_bytes() for p in out.iterdir()}
         assert files == {"whole": source, "range": source[RANGE[0]:RANGE[1] + 1], "cut-once": source,
                          "cut-always": b"old file", "replaced": b"old file", "cancel": b"old file",
                          "moving": srv.moved, "moving-file": srv.moved, "restless": b"old file"}, sorted(files)
-        print(f"{len(srv.gets)} signed GETs in 9 downloads, {srv.peak} at once")
+        print(f"{len(srv.gets)} signed GETs in 9 downloads, {peak} at once")
 
 
 if __name__ == "__main__":

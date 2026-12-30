@@ -2,80 +2,80 @@
   "version": 1,
   "models": {
     "odin/objectfs/model/listing.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(vanished_page|omitted|strict|blocked|drain)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(vanished_page|omitted|strict|blocked|drain)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(uncounted|skipped_directory|token)_run$"}
     ],
-    "odin/objectfs/model/objectfs.qnt": {"verify": ["--backend", "tlc"]},
+    "odin/objectfs/model/objectfs.qnt": {"verify": ["safe"]},
     "odin/publish/model/publish.qnt": [
-      {"samples": 1000, "steps": 20, "seed": 12345, "runs": "^(durable|parent_sync_failed|remove|plain_may_tear)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "steps": 20, "seed": 12345, "runs": "^(durable|parent_sync_failed|remove|plain_may_tear)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
     ],
     "odin/s3/multipart/upload.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|bytes|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|bytes|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/batch.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(all|some|temporary|silent|both|stranger|lost|late|inside|garbled|denied|spent)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(all|some|temporary|silent|both|stranger|lost|late|inside|garbled|denied|spent)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/bytes.qnt": [
-      {"samples": 1000, "traces": 150, "steps": 14, "seed": 12345, "runs": "^(whole|backwards|alone|repeated|taken|lost|denied|untagged|unsent|alone_fails|cancel|cancel_last)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 150, "steps": 14, "seed": 12345, "runs": "^(whole|backwards|alone|repeated|taken|lost|denied|untagged|unsent|alone_fails|cancel|cancel_last)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 14, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/cache.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(hit|changed|during|damaged|cut|alien|removed|other|other_fails|blank|odd|weak|deaf|denied|spent|write|jammed|killed_early|killed_late)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(hit|changed|during|damaged|cut|alien|removed|other|other_fails|blank|odd|weak|deaf|denied|spent|write|jammed|killed_early|killed_late)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 14, "seed": 12345, "runs": "^wrong_(trusts|offline|unchecked|gives_up|in_place)_run$"}
     ],
     "odin/s3/specs/checksum.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 16, "seed": 12345, "runs": "^(bytes|file|parts|damaged_bytes|damaged_file|damaged_part|wrong_value|none|composite|composite_file|bad_head|bad_bytes|off|range|changed|spent|during|lost)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 16, "seed": 12345, "runs": "^(bytes|file|parts|damaged_bytes|damaged_file|damaged_part|wrong_value|none|composite|composite_file|bad_head|bad_bytes|off|range|changed|spent|during|lost)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 16, "seed": 12345, "runs": "^wrong_(stale|unchecked|trusting|deaf|again)_run$"}
     ],
     "odin/s3/specs/create.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(made|small|exists|small_exists|rival|own|small_own|lost|gone|conflict|unknown|spent|cancel|denied)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(made|small|exists|small_exists|rival|own|small_own|lost|gone|conflict|unknown|spent|cancel|denied)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/effect.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied|copy|copy_inside|copy_late|copy_garbled|make|make_taken|make_new|drop|drop_filled|drop_empty)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 5, "seed": 12345, "runs": "^(own_write|rival|cut|delete|exhausted|recovered|denied|copy|copy_inside|copy_late|copy_garbled|make|make_taken|make_new|drop|drop_filled|drop_empty)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 5, "seed": 12345, "runs": "^wrong_(lost_is_none|busy_is_refused|sent_is_committed|status_is_enough|late_is_refused|conflict_is_ours|missing_is_none)_run$"}
     ],
     "odin/s3/specs/parallel.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 9, "seed": 12345, "runs": "^(whole|backwards|range|range_alone|digest|exhausted|changed|other|ignored|cancel|cancel_repeat|cancel_last)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 9, "seed": 12345, "runs": "^(whole|backwards|range|range_alone|digest|exhausted|changed|other|ignored|cancel|cancel_repeat|cancel_last)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 9, "seed": 12345, "runs": "^wrong_(early|again|same|absolute)_run$"}
     ],
     "odin/s3/specs/reader.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(joined|long|empty|spent|changed|ignored|lost|tail|tail_again|tail_more|tail_failed|tail_early|tail_batch|weak|unsized|gone)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 14, "seed": 12345, "runs": "^(joined|long|empty|spent|changed|ignored|lost|tail|tail_again|tail_more|tail_failed|tail_early|tail_batch|weak|unsized|gone)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 14, "seed": 12345, "runs": "^wrong_(follow|partial|loose|absolute|drops|endless)_run$"}
     ],
     "odin/s3/specs/restart.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 16, "seed": 12345, "runs": "^(calm|off|file|shapes|range|no_range|back|spent|missing|lost|jammed|jammed_cut)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 16, "seed": 12345, "runs": "^(calm|off|file|shapes|range|no_range|back|spent|missing|lost|jammed|jammed_cut)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 16, "seed": 12345, "runs": "^wrong_(kept|free|every|blind)_run$"}
     ],
     "odin/s3/specs/resume.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(again|dead|lost_bytes|lost_entry|changed|shorter|back|range|digest|left|fault)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(again|dead|lost_bytes|lost_entry|changed|shorter|back|range|digest|left|fault)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_(blind|nameless|stuck|forgets)_run$"}
     ],
     "odin/s3/specs/s3.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)?run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)?run$", "verify": ["safe"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats_412|any_head|endless|unchecked)_run$"}
     ],
     "odin/s3/specs/stream.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(whole|fresh|cut|cut_last|spent|garbled|garbled_early|short|large|range|range_other|changed|gone|same|trust|stop|stop_last|refuse|unsized|empty|empty_refuse)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(whole|fresh|cut|cut_last|spent|garbled|garbled_early|short|large|range|range_other|changed|gone|same|trust|stop|stop_last|refuse|unsized|empty|empty_refuse)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats|early|short|deaf|endless)_run$"}
     ],
     "odin/s3/specs/walk.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(whole|stray|cycle|missing|pages|entries|entries_edge|tokens|size|room|room_edge|spent|gone|garbage)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 6, "seed": 12345, "runs": "^(whole|stray|cycle|missing|pages|entries|entries_edge|tokens|size|room|room_edge|spent|gone|garbage)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 6, "seed": 12345, "runs": "^wrong_(missing_is_done|forgets|late_check|partial)_run$"}
     ],
     "odin/s3xml/parser.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(nested|declared|error_child|depth|depth_empty|nodes|nodes_edge|mismatch|crossed|late_decl|text_before|text_after|second_root|stray_end|unclosed|nothing|invalid)_run$", "verify": ["--backend", "tlc"]},
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(nested|declared|error_child|depth|depth_empty|nodes|nodes_edge|mismatch|crossed|late_decl|text_before|text_after|second_root|stray_end|unclosed|nothing|invalid)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/sigv4/model/sigv4.qnt": [
-      {"invariant": "inv_all", "runs": "^(tokenIsolation|presignToken|expiry|postSignFailure)Test$", "verify": ["--backend", "tlc"]},
+      {"invariant": "inv_all", "runs": "^(tokenIsolation|presignToken|expiry|postSignFailure)Test$", "verify": ["inv_all"]},
       {"invariant": "inv_all", "samples": 1, "steps": 10, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
-    "specs/counter.qnt": {"traces": 10, "steps": 30, "seed": 42, "verify": ["--backend", "tlc"]},
-    "specs/kv_lease.qnt": {"verify": ["--backend", "tlc"]}
+    "specs/counter.qnt": {"traces": 10, "steps": 30, "seed": 42, "verify": ["safe"]},
+    "specs/kv_lease.qnt": {"verify": ["safe"]}
   },
   "replays": {
     "odin/objectfs/replay": {"models": ["odin/objectfs/model/objectfs.qnt"]},

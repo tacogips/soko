@@ -157,7 +157,9 @@ module cache {
   }
 
   action call: bool = callWith(usable)
-  action answer(how: str): bool = answerWith(how, verdict, h => h != "weak")
+  pure def isStrong(how: str): bool = how != "weak"
+
+  action answer(how: str): bool = answerWith(how, verdict, isStrong)
   action store(how: str): bool = storeWith(how, false)
 
   action rest = all {

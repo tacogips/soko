@@ -106,7 +106,10 @@ module walk {
   pure def count(l: List[int], objects: bool): int =
     l.foldl(0, (n, x) => if ((x > 0) == objects) n + 1 else n)
 
-  action answer(p: Page): bool = answerWith(p, judge, l => [])
+  // Veil translates a named function passed to an action.
+  pure def nothingKept(l: List[int]): List[int] = []
+
+  action answer(p: Page): bool = answerWith(p, judge, nothingKept)
 
   action failed(why: str): bool = all {
     phase == "running",

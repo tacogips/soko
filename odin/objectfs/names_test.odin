@@ -1,3 +1,4 @@
+#+test
 package objectfs
 
 // Boundary vectors for the pure algorithms. These mirror the definitions in

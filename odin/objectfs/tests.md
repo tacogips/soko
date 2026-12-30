@@ -2,9 +2,9 @@
 
 `mise run test:storage` runs all native tests of this package, `mise run test:storage-proofs` the tests
 of the two replay runners, and `mise exec -- bin/raven verify odin/objectfs` the proofs, the models and the
-replays. Fixtures live in `.raven/objectfs-fixtures/<test>/`, which is made anew for each test. To run
+replays. Fixtures live in `${RAVEN_OUTPUT_DIR}/objectfs-fixtures/<test>/`, which is made anew for each test. To run
 some tests only, add `-define:ODIN_TEST_NAMES=objectfs.<test name>,...` to
-`mise exec -- odin test odin/objectfs -out:.raven/objectfs-some`.
+`mise exec -- raven builds run -- odin test odin/objectfs`.
 
 The names, ranges, digests and the first tests of the store are in `names_test.odin` and
 `store_test.odin`; [implementation.md](implementation.md) maps them to the design.

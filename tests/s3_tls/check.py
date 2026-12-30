@@ -12,6 +12,7 @@ from pathlib import Path
 helpers = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tls" / "check.py"))
 issue = helpers["issue"]
 read_head = helpers["read_head"]
+output = helpers["output"]
 
 
 def exercise(binary, directory, mode, certificate, bundle, dials):
@@ -53,7 +54,7 @@ def exercise(binary, directory, mode, certificate, bundle, dials):
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory(dir=".raven", prefix="s3-tls.") as scratch:
+    with tempfile.TemporaryDirectory(dir=output(), prefix="s3-tls.") as scratch:
         directory = Path(scratch)
         issue(directory, "root", None)
         issue(directory, "loopback", "127.0.0.1")

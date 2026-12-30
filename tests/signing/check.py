@@ -4,13 +4,18 @@ from hashlib import sha256
 import hmac
 from itertools import product
 from pathlib import Path
+import runpy
 import urllib.parse as url
 
 # SHA-256 of the 768 cases with the answers of the former Rust client (soko-s3-core at
 # b3bc31fd, Rust 1.100.1), run for the last time on 2026-12-30. Equal bytes mean equal answers.
 ANSWERS = "080dd0f217428594d88cf69fc39ee567c24096ab178e7c7ce688f3069319fdd7"
-OUT = Path(".raven/signing-oracle")
 HOST = "objects.example.test:9443"
+
+
+def output() -> Path:
+    helper = Path(__file__).resolve().parents[2] / "scripts/raven_output.py"
+    return runpy.run_path(str(helper))["output"]()
 
 
 def canonical(part):
@@ -69,8 +74,9 @@ def main():
     data = corpus()
     if sha256(data).hexdigest() != ANSWERS:
         raise SystemExit("signing corpus: the answers differ from the recorded ones of the Rust client")
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "vectors.tsv").write_bytes(data)
+    out = output() / "signing-oracle"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "vectors.tsv").write_bytes(data)
     print(f"{len(data.splitlines())} authorization headers match the recorded answers of the Rust client")
 
 

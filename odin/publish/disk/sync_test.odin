@@ -38,7 +38,7 @@ sync_fallback_and_retry :: proc(t: ^testing.T) {
 
 @(test)
 sync_and_traverse_real_directories :: proc(t: ^testing.T) {
-	dir, e := os.make_directory_temp(".raven", "publish-disk-*", context.temp_allocator)
+	dir, e := os.make_directory_temp("", "publish-disk-*", context.temp_allocator)
 	if !testing.expect_value(t, e, os.Error(nil)) { return }
 	defer os.remove_all(dir)
 	child := fmt.tprintf("%s/a/b", dir)

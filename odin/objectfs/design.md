@@ -6,7 +6,7 @@ The invariants below were reviewed against the local Rust snapshots and are impl
 
 Build a synchronous local package for macOS with Odin dev-2026-12, Odin core and OS APIs only. Support byte and file puts, head, byte and file gets, inclusive ranges, delete and paged prefix listing. Keep the backend local. Exclude networking, curl, Rust runtime, database, packed storage, multipart, mount registry, cache management and key minting.
 
-| Reviewed source under `.raven/` | Decision |
+| Reviewed source in the directory that `raven home` prints | Decision |
 | --- | --- |
 | `soko-baseline/crates/soko-adapters/src/{local_dir,lib}.rs` and `tests/local_dir_adapter.rs` in that crate | Preserve regular files, staging, metadata, ranges and sorted pagination. Replace path re-resolution with descriptor-relative operations. |
 | `soko-baseline/crates/soko-s3-core/src/types.rs` and `bukko-storage/src/domain/object.rs` | Apply Bukko's bucket and managed key constraints before filesystem access. |
@@ -78,7 +78,7 @@ The state of the Quint model [model/objectfs.qnt](model/objectfs.qnt) consists o
 | Atomicity | Inject stage collision, short write, interruption, copy/sync/close/rename failure and cleanup denial on put and export | Retry recoverable events, retain old bytes on failure, remove owned stage or report cleanup error, preserve unrelated files |
 | Concurrency and lifetime | 24 puts sharing a new parent, concurrent replacement and reads, repeated failed operations, destroy results after close | All distinct keys survive, each read matches one complete version, no leaked handles or allocations |
 
-Every native test has its own tree under `.raven`, with import, export and outside sentinels. [implementation.md](implementation.md#checks) has the commands.
+Every native test has its own tree in the directory that `raven home` prints, with import, export and outside sentinels. [implementation.md](implementation.md#checks) has the commands.
 
 ## Durable writes
 

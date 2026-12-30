@@ -13,12 +13,19 @@ before the case returns. Cases:
   body-stall              a stalled body is bounded by the idle budget
 """
 from pathlib import Path
+import runpy
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import time
+
+
+def output() -> Path:
+    helper = Path(__file__).resolve().parents[2] / "scripts/raven_output.py"
+    return runpy.run_path(str(helper))["output"]()
 
 
 def issue(directory, label, address):
@@ -42,9 +49,9 @@ def issue(directory, label, address):
             "-extfile", ext.name, *issuer)
 
 
-def start_client(listener, directory, mode):
+def start_client(binary, listener, directory, mode):
     authority = f"127.0.0.1:{listener.getsockname()[1]}"
-    return subprocess.Popen([".raven/tls-client", authority, directory / "root.pem", mode])
+    return subprocess.Popen([binary, authority, directory / "root.pem", mode])
 
 
 def finish_client(client, mode):
@@ -62,13 +69,13 @@ def read_head(conn):
     return data
 
 
-def raw_case(directory, mode):
+def raw_case(binary, directory, mode):
     """Peers that never speak TLS."""
     with socket.socket() as listener:
         listener.settimeout(10)
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        client = start_client(listener, directory, mode)
+        client = start_client(binary, listener, directory, mode)
         try:
             raw, _ = listener.accept()
             with raw:
@@ -95,7 +102,7 @@ def raw_case(directory, mode):
                 client.wait()
 
 
-def tls_case(directory, mode):
+def tls_case(binary, directory, mode):
     label = "other" if mode == "wrong-host" else "loopback"
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -105,7 +112,7 @@ def tls_case(directory, mode):
         listener.settimeout(10)
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        client = start_client(listener, directory, mode)
+        client = start_client(binary, listener, directory, mode)
         try:
             raw, _ = listener.accept()
             raw.settimeout(8)
@@ -144,19 +151,20 @@ def tls_case(directory, mode):
                 client.wait()
 
 
-def exercise(directory, mode):
+def exercise(binary, directory, mode):
     if mode in ("garbage", "reset", "eof", "stall"):
-        raw_case(directory, mode)
+        raw_case(binary, directory, mode)
     else:
-        tls_case(directory, mode)
+        tls_case(binary, directory, mode)
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(dir=".raven") as tmp:
+    binary = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory(dir=output()) as tmp:
         directory = Path(tmp)
         issue(directory, "root", None)
         issue(directory, "loopback", "127.0.0.1")
         issue(directory, "other", "127.0.0.2")
         for mode in ("untrusted", "wrong-host", "trusted", "garbage", "reset", "eof", "stall", "truncated", "body-stall"):
-            exercise(directory, mode)
+            exercise(binary, directory, mode)
         print("tls fixture: all cases passed")

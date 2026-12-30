@@ -1,9 +1,10 @@
+#+test
 #+build darwin
 package objectfs
 
 // Boundary tests: digest vectors beyond one block, 64 KiB chunk edges, name-length limits,
 // cursor and page-size edges, a directory swapped under an open operation, and import sources
-// that change while being copied. Fixtures are `.raven/objectfs-fixtures/<name>`; every name
+// that change while being copied. Fixtures are `objectfs-fixtures/<name>` below RAVEN_OUTPUT_DIR; every name
 // here is unique so the parallel test runner never shares a tree.
 
 import "core:c"

@@ -119,8 +119,10 @@ module batch {
     }
   }
 
+  pure def effectAfter(e: str, w: str): str = add(e, replyOf(w))
+
   action exchange(how: str, does: Two, say: Words, stranger: bool): bool =
-    exchangeWith(how, does, say, stranger, outcomeOf, (e, w) => add(e, replyOf(w)))
+    exchangeWith(how, does, say, stranger, outcomeOf, effectAfter)
 
   action rest = all {
     phase == "done",

@@ -21,14 +21,14 @@
 //                    remnants persist
 //
 // Both buckets use the same key: identical keys in two buckets are independent ids, and the
-// small domain keeps exhaustive TLC exploration tractable (see tests.md for the numbers).
+// small domain keeps exhaustive exploration tractable (see tests.md for the numbers).
 // Auxiliary state is limited to `others` and `prior`, which are functions of the committed map
 // and the last id in every reachable state, so they do not multiply the state space.
 //
 // Bounded exploration does not establish Darwin syscall behaviour; native tests cover that.
 //
 // Check:  mise exec -- raven-quint check odin/objectfs/model/objectfs.qnt
-// Model:  mise exec -- raven-quint verify odin/objectfs/model/objectfs.qnt --backend tlc --invariant safe
+// Model:  mise exec -- raven quint verify odin/objectfs/model/objectfs.qnt --invariant safe
 
 module objectfs {
   type Id = { bucket: str, key: str }

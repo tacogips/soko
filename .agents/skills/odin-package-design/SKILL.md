@@ -47,15 +47,14 @@ one real call site before moving code.
    mise exec -- python .agents/skills/odin-package-design/scripts/deps.py counter
    ```
 
-   The helper checks the configured Raven output directory before compiling.
-   It prepares both `.raven` and `_apalache-out` through Raven. If either
-   conflicts with the configuration, inspect both entries and resolve the
-   conflict before retrying. The helper never migrates existing data.
+   The helper creates or locates the output directory with
+   `raven home --create`. Inspect conflicts reported by Raven before retrying.
+   For a project without Raven, the helper uses the system temporary directory.
 
    Replace `counter` with the actual entry directory. Reproduce local
    collection flags with `--collection name=path` for each collection.
    Pass each project-defined compiler attribute as `--attribute NAME`.
-   The helper builds an object under .raven and reports the repository
+   The helper builds an object in the output directory and reports the repository
    directories in the compiler's source list. For example, add
    `--forbid vendor/gui` to check a headless library or `--require counter`
    for its consumer. This is a transitive source list for one build.

@@ -140,7 +140,7 @@ package that they check and have no production callers. Their tests share
 `odin/tracecheck`, which replays a trace held in memory, cut or changed. Only
 tests import it.
 
-The HTTP build prepares TLS sources under .raven. Check native linkage
+The HTTP build prepares TLS sources in the HTTP client's `odin/tls` directory. Check native linkage
 separately with the repository TLS tests.
 
 ```sh
@@ -149,11 +149,11 @@ mise run build:tls
 deps=.agents/skills/odin-package-design/scripts/deps.py
 mise exec -- python "$deps" odin/decimal --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/calendar --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
-mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
+mise exec -- python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http --forbid odin/testdir --forbid-tests-under odin/objectfs
 mise exec -- python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 mise exec -- python "$deps" odin/sigv4/fold --forbid odin/s3 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
-mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+mise exec -- python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs --forbid odin/testdir --forbid-tests-under odin/s3
 mise exec -- python "$deps" odin/s3/batch --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/checksum --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 mise exec -- python "$deps" odin/s3/delivery --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http

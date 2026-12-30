@@ -40,7 +40,6 @@ def main():
     if any(not name.isidentifier() for name in args.attribute):
         parser.error("expected an attribute name")
     attributes = ["-custom-attribute:" + ",".join(args.attribute)] if args.attribute else []
-    active = root / ".raven"
     sources = (root / "vendor/raven/cli/main.odin", root / "cli/main.odin")
     metadata = root / ".gitmodules"
     declared = False
@@ -90,32 +89,16 @@ def main():
             return Path(value)
 
         try:
-            expected = query("builds", "path")
-            if expected.is_symlink():
-                raise RuntimeError("configured Raven destination is a symlink")
-            if os.path.lexists(active):
-                if not active.is_symlink() or not active.is_dir() or active.resolve(strict=True) != expected:
-                    raise RuntimeError("active Raven home does not match configured placement")
-            result = subprocess.run([command, "builds", "prepare", "--project", str(root)])
-            if result.returncode:
-                return result.returncode
-            work = query("home")
-            if (expected.is_symlink() or not active.is_symlink() or not active.is_dir()
-                    or work != expected or active.resolve(strict=True) != expected):
-                raise RuntimeError("prepared Raven home does not match configured placement")
+            work = query("home", "--create")
         except (OSError, RuntimeError) as error:
             print(f"Invalid Raven home: {error}", file=sys.stderr)
             return 1
     else:
-        work = active
-        if os.path.lexists(work) and (work.is_symlink() or not work.is_dir()):
-            print("Invalid local Raven scratch directory", file=sys.stderr)
-            return 1
-        work.mkdir(exist_ok=True)
+        work = None
     with tempfile.TemporaryDirectory(dir=work, prefix="deps.") as tmp:
         report = Path(tmp) / "files.json"
         status = subprocess.run([
-            "odin", "build", str(entry), *collections, *attributes,
+            "odin", "build", str(entry), "-o:none", *collections, *attributes,
             "-build-mode:obj", "-no-entry-point",
             f"-out:{tmp}/entry.o", "-export-dependencies:json",
             f"-export-dependencies-file:{report}",

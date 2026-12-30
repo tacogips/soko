@@ -7,11 +7,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 from threading import Lock
 from urllib.parse import unquote
 
-from loopback import BUCKET, Objects, server
+from loopback import BUCKET, Objects, server, scratch
 
 SIZE = 20_000_003  # above the default limits, and three parts of 8 MiB
 VALUE, KIND, MODE = "x-amz-checksum-sha256", "x-amz-checksum-type", "x-amz-checksum-mode"
@@ -59,7 +58,7 @@ class Vault(Objects):
 def main(binary):
     source = b"".join(sha256(i.to_bytes(4, "big")).digest() for i in range(SIZE // 32 + 1))[:SIZE]
     small = source[:1000]
-    with server(handler=Vault, cls=ThreadingHTTPServer) as srv, tempfile.TemporaryDirectory(dir=".raven") as root:
+    with server(handler=Vault, cls=ThreadingHTTPServer) as srv, scratch() as root:
         srv.lock, srv.seen = Lock(), []
         srv.objects = {"composite": (small, {VALUE: text(small) + "-3", KIND: "COMPOSITE"}),
                        "broken": (small, {VALUE: text(small)[:-1] + "!"})}

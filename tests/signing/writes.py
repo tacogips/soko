@@ -6,10 +6,9 @@ import re
 import socket
 import subprocess
 import sys
-import tempfile
 from urllib.parse import unquote
 
-from loopback import BUCKET, Objects, server
+from loopback import BUCKET, Objects, server, scratch
 
 SIZE = 200_003
 # Key: the method that suffers, what happens, and how often.
@@ -92,7 +91,7 @@ def closed_port():
 
 def main(binary):
     source = bytes((i * 31 + 7) % 256 for i in range(SIZE))
-    with server(handler=Writes) as srv, tempfile.TemporaryDirectory(dir=".raven") as root:
+    with server(handler=Writes) as srv, scratch() as root:
         srv.faults = dict(FAULTS)
         srv.objects = {"create-exists": b"old bytes", "delete-lost": b"doomed",
                        "download-cut-once": source, "download-cut-always": source}

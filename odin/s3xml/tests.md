@@ -72,7 +72,7 @@ decoders and encoders end to end on whole bodies.
 
 - Expected values in the tests were derived by hand. A failing test can mean a
   wrong expectation, not only a wrong implementation. Check each against the
-  Rust source (`.raven/soko-baseline/crates`) before changing the code.
+  Rust source (`$(raven home)/soko-baseline/crates`) before changing the code.
 - The differential test checks the machine against a hand transcription of
   the Quint model. The embedded ITF traces are derived by hand; the runner replays
   the traces of Quint.

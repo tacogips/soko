@@ -3,9 +3,8 @@ from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
-from loopback import BUCKET, TOKEN, Objects, server
+from loopback import BUCKET, TOKEN, Objects, server, scratch
 
 SIZE = 1_000_003
 KEY = "object"
@@ -52,7 +51,7 @@ def names(root):
 
 def main(binary):
     first = b"".join(sha256(i.to_bytes(4, "big")).digest() for i in range(SIZE // 32 + 1))[:SIZE]
-    with server(handler=Cached) as srv, tempfile.TemporaryDirectory(dir=".raven") as base:
+    with server(handler=Cached) as srv, scratch() as base:
         srv.sources, srv.version, srv.seen = {1: first, 2: first[::-1]}, 1, []
         root = Path(base) / "cache"
 

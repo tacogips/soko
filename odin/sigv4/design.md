@@ -6,10 +6,10 @@ These rules were reviewed against the local Rust contracts and are implemented. 
 
 | Contract reviewed | Responsibility |
 | --- | --- |
-| `.raven/soko-baseline/crates/soko-s3-core/src/sigv4.rs` through `presign_url`, plus its AWS tests | This package owns byte encoding, canonical requests, SHA-256, key derivation, header signing and URL presigning. |
+| `$(raven home)/soko-baseline/crates/soko-s3-core/src/sigv4.rs` through `presign_url`, plus its AWS tests | This package owns byte encoding, canonical requests, SHA-256, key derivation, header signing and URL presigning. |
 | Same crate, `src/types.rs` and `src/auth.rs::parse_valid_host_header` | Match the input domains of Timestamp, Credentials, HttpRequestHead, EndpointConfig, BucketName and ObjectKey. Validate at the boundary if passed raw strings. |
 | `soko-client/src/client.rs`, `src/graphql.rs` and `tests/sdk_mock_transport.rs` under the baseline crates | Caller prepares the final body and request target, chooses credentials, authorizes operations and injects a fresh clock value on each attempt. Anonymous requests bypass signing. The client limits presigning to GET, HEAD, PUT and DELETE. The core accepts a valid method token. |
-| `.raven/bukko-storage/src/storage/s3_soko.rs::client_builder` | Storage supplies endpoint, region, addressing and optional credentials. Transport owns TLS, retries and sending the exact signed target and header values. |
+| `$(raven home)/bukko-storage/src/storage/s3_soko.rs::client_builder` | Storage supplies endpoint, region, addressing and optional credentials. Transport owns TLS, retries and sending the exact signed target and header values. |
 
 Target Odin dev-2026-12 on macOS using Odin core and OS APIs only. No network dependency, credential discovery, clock reads, curl, Rust runtime, server verification, skew decisions or chunk framing. Streaming support here covers the initial signed head only.
 

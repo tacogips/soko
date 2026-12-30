@@ -29,7 +29,7 @@ Fixture :: struct {
 }
 
 fixture :: proc(cfg: Config, mutation: Mutation) -> (Fixture, bool) {
-	dir, e := os.make_directory_temp(".raven", "publish-replay-*", context.temp_allocator)
+	dir, e := os.make_directory_temp("", "publish-replay-*", context.temp_allocator)
 	if e != nil { return {}, false }
 	f := Fixture{dir = dir, mutation = mutation}
 	f.root = fmt.tprintf("%s/T", dir)

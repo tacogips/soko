@@ -2,13 +2,14 @@
 // Executable replay of ITF traces of model/objectfs.qnt against the Odin package.
 //
 //   mise exec -- raven verify odin/objectfs   (generated and checked-in traces)
-//   mise exec -- odin build odin/objectfs/replay -o:none -out:.raven/objectfs-replay-bin
-//   .raven/objectfs-replay-bin odin/objectfs/replay/traces/*.itf.json
+//   out="$(mise exec -- raven home --create)"
+//   mise exec -- odin build odin/objectfs/replay -o:none -out:"$out/objectfs-replay-bin"
+//   "$out/objectfs-replay-bin" odin/objectfs/replay/traces/*.itf.json
 //
 // Each trace starts from the model's initial state: the store is seeded with the committed
 // contents and opened with the traced read-only flag. Every following state names an operation
-// and its inputs; the driver performs the matching public call on a real isolated store below
-// .raven/objectfs-replay/run-* (offline, local only) and compares, after the step:
+// and its inputs; the driver performs the matching public call on an isolated store in a private
+// objectfs-replay-* temporary directory (offline, local only) and compares, after the step:
 //
 //   * the outputs of the call (status, value, listed keys),
 //   * the whole committed contents of both buckets (listing plus a read of every key),
@@ -28,13 +29,11 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
-import "core:time"
 import q "../../../quint-odin"
 import fs ".."
 
 BUCKETS := [2]string{"bucket-a", "bucket-b"}
 DESTS := [2]string{"d1", "d2"}
-RUN_ROOT :: "objectfs-replay"
 
 Expected :: struct {
 	committed:  map[string]string, // "bucket|key" -> contents
@@ -59,9 +58,9 @@ Actual :: struct {
 
 Run :: struct {
 	label:     string,
-	dir:       string, // "<RUN_ROOT>/run-<n>-<i>", relative to the pinned Raven directory
+	dir:       string, // absolute path, owned by replay_trace
 	base:      fs.Trusted_Dir,
-	store:     ^fs.Store,
+	store:     ^fs.Store, // lifetime: replay_steps closes the current store
 	read_only: bool,
 	field:     string, // the first field that differed; empty while the trace agrees
 	step:      int,
@@ -179,7 +178,7 @@ open_store :: proc(r: ^Run, read_only: bool) -> bool {
 		r.store = nil
 	}
 	err: fs.Error
-	r.store, err = fs.store_open(r.base, fmt.tprintf("%s/store", r.dir), BUCKETS[0], read_only)
+	r.store, err = fs.store_open(r.base, "store", BUCKETS[0], read_only)
 	if err != .None {
 		fmt.eprintfln("cannot open store (read_only=%v): %v", read_only, err)
 		return false
@@ -218,12 +217,12 @@ snapshot :: proc(r: ^Run) -> (snap: map[string]string, ok: bool) {
 	return snap, true
 }
 
-export_rel :: proc(r: ^Run, dest: string) -> string {
-	return fmt.tprintf("%s/export/%s", r.dir, dest)
+export_rel :: proc(dest: string) -> string {
+	return fmt.tprintf("export/%s", dest)
 }
 
 read_export :: proc(r: ^Run, dest: string) -> (contents: string, present: bool) {
-	data, err := os.read_entire_file(fmt.tprintf(".raven/%s", export_rel(r, dest)), context.temp_allocator)
+	data, err := os.read_entire_file(fmt.tprintf("%s/%s", r.dir, export_rel(dest)), context.temp_allocator)
 	if err != nil {
 		return "", false
 	}
@@ -359,7 +358,7 @@ exec_step :: proc(r: ^Run, e: ^Expected) -> (a: Actual, ok: bool) {
 		if !sok {
 			return a, false
 		}
-		_, err := fs.object_export(sc, e.key, nil, r.base, export_rel(r, e.in_dest), context.temp_allocator)
+		_, err := fs.object_export(sc, e.key, nil, r.base, export_rel(e.in_dest), context.temp_allocator)
 		a.status = status_of(err)
 		if err == .None {
 			a.value, _ = read_export(r, e.in_dest)
@@ -504,7 +503,7 @@ compare_state :: proc(r: ^Run, e: ^Expected, a: ^Actual, before: map[string]stri
 
 // code: 0 agrees, 1 differs in `field`, 2 the trace cannot be used. `field` is a borrowed
 // literal, or temporary memory of the caller.
-replay_trace :: proc(path: string, index: int, mutation := Mutation.None) -> (code: int, field: string) {
+replay_trace :: proc(path: string, mutation := Mutation.None) -> (code: int, field: string) {
 	trace: q.Trace
 	perr, rerr := q.read_trace(&trace, path, context.allocator)
 	if rerr != nil {
@@ -521,17 +520,29 @@ replay_trace :: proc(path: string, index: int, mutation := Mutation.None) -> (co
 		return 2, "decode"
 	}
 
-	// The run directory outlives the per-step temp arena, so it is a heap string.
-	run_dir := fmt.aprintf("%s/run-%d-%d", RUN_ROOT, time.to_unix_nanoseconds(time.now()), index)
-	defer delete(run_dir)
-	r := Run {
-		label    = path,
-		dir      = run_dir,
-		mutation = mutation,
+	// The run directory outlives the per-step temp arena.
+	run_dir, err := os.make_directory_temp("", "objectfs-replay-*", context.allocator)
+	if err != nil {
+		fmt.eprintfln("%s: cannot create replay directory: %v", path, err)
+		return 2, "fixture"
 	}
-	base, berr := fs.trusted_dir_open(".raven")
-	if berr != .None {
-		fmt.eprintfln("cannot open the Raven output directory: %v", berr)
+	defer delete(run_dir)
+	r := Run{label = path, dir = run_dir, mutation = mutation}
+	status, difference := replay_steps(&r, trace.states)
+	if status == 1 && mutation == .None {
+		fmt.eprintfln("  store kept in %s", r.dir)
+	} else if !remove_run(&r) {
+		fmt.eprintfln("%s: cannot remove %s", path, r.dir)
+		return 2, "cleanup"
+	}
+	return status, difference
+}
+
+// lifetime: replay_trace owns the Run and the trace behind states.
+replay_steps :: proc(r: ^Run, states: []q.Value) -> (int, string) {
+	base, err := fs.trusted_dir_open(r.dir)
+	if err != .None {
+		fmt.eprintfln("%s: cannot open replay directory %s: %v", r.label, r.dir, err)
 		return 2, "fixture"
 	}
 	r.base = base
@@ -540,69 +551,61 @@ replay_trace :: proc(path: string, index: int, mutation := Mutation.None) -> (co
 		fs.store_close(r.store)
 	}
 
-	for st, i in trace.states {
+	for st, i in states {
 		free_all(context.temp_allocator)
 		r.step = i
 		e, dok := decode_state(st)
 		if !dok || (e.op == "init") != (i == 0) {
-			fmt.eprintfln("%s: state %d does not decode", path, i)
+			fmt.eprintfln("%s: state %d does not decode", r.label, i)
 			return 2, "decode"
 		}
 		if i == 0 {
-			if !open_store(&r, false) {
+			if !open_store(r, false) {
 				return 2, "fixture"
 			}
 			for k, v in e.committed {
 				sep := strings.index_byte(k, '|')
-				sc, sok := scope_of(&r, k[:sep])
+				sc, sok := scope_of(r, k[:sep])
 				if !sok {
 					return 2, "fixture"
 				}
 				res, perr2 := fs.object_put_bytes(sc, k[sep + 1:], transmute([]u8)v, "", context.temp_allocator)
 				_ = res
 				if perr2 != .None {
-					fmt.eprintfln("%s: seeding %s failed: %v", path, k, perr2)
+					fmt.eprintfln("%s: seeding %s failed: %v", r.label, k, perr2)
 					return 2, "fixture"
 				}
 			}
-			if e.read_only && !open_store(&r, true) {
+			if e.read_only && !open_store(r, true) {
 				return 2, "fixture"
 			}
 			empty: Actual
-			compare_state(&r, &e, &empty, nil)
+			compare_state(r, &e, &empty, nil)
 		} else {
-			before, bok := snapshot(&r)
+			before, bok := snapshot(r)
 			if !bok {
-				diverge(&r, "snapshot before", "readable store", "unreadable store")
+				diverge(r, "snapshot before", "readable store", "unreadable store")
 			} else {
-				a, ok := exec_step(&r, &e)
+				a, ok := exec_step(r, &e)
 				if !ok {
 					return 2, "action"
 				}
-				compare_state(&r, &e, &a, before)
+				compare_state(r, &e, &a, before)
 			}
 		}
 		if r.field != "" {
 			// The form that `raven quint shrink` reads.
-			fmt.eprintfln("%s step %d action %s kind MISMATCH", path, i, e.op)
+			fmt.eprintfln("%s step %d action %s kind MISMATCH", r.label, i, e.op)
 			fmt.eprintfln("  field %s differs", r.field)
-			if mutation == .None {
-				fmt.eprintfln("  store kept in .raven/%s", r.dir)
-			} else if !remove_run(&r) {
-				return 2, "cleanup"
-			}
 			return 1, r.field
 		}
-	}
-	if !remove_run(&r) {
-		fmt.eprintfln("%s: cannot remove .raven/%s", path, r.dir)
-		return 2, "cleanup"
 	}
 	return 0, ""
 }
 
+// lifetime: replay_trace owns the Run and its path.
 remove_run :: proc(r: ^Run) -> bool {
-	return os.remove_all(fmt.tprintf(".raven/%s", r.dir)) == nil
+	return os.remove_all(r.dir) == nil
 }
 
 main :: proc() {
@@ -610,8 +613,8 @@ main :: proc() {
 		fmt.eprintln("usage: objectfs-replay TRACE.itf.json...")
 		os.exit(2)
 	}
-	for path, i in os.args[1:] {
-		if code, _ := replay_trace(path, i); code != 0 {
+	for path in os.args[1:] {
+		if code, _ := replay_trace(path); code != 0 {
 			os.exit(code)
 		}
 		fmt.printfln("ok %s", path)

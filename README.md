@@ -319,7 +319,7 @@ Initialize dependencies with `git submodule update --init --recursive`.
 Run `mise run build:tls` before invoking Odin directly. When using Soko
 as a submodule, run `python3 vendor/soko/vendor/odin-http-client/scripts/prepare_tls.py` with Odin
 dev-2026-12 on PATH. The script copies the compiler's core TLS sources
-under the HTTP client's `.raven/tls` and checks both record I/O loops for zero progress.
+into the HTTP client's `odin/tls` and checks both record I/O loops for zero progress.
 This prevents a macOS TCP FIN during a partial record from spinning forever.
 The script leaves the installed compiler unchanged and stops if either loop
 changes. The generated package is linked into the application.
@@ -333,7 +333,8 @@ and HTTP client submodules. Run from the project root.
 git submodule update --init --recursive
 mise trust
 mise install
-mise run builds:prepare
+mise run build:cli
+mise exec -- raven veil install
 mise run verify:formal
 mise run test
 ```
@@ -348,7 +349,8 @@ See [the migration plan](ODIN-MIGRATION.md) for coverage and remaining work.
 
 ## Raven development tools
 
-The first model check needs the Quint checker dependencies. Use
+Install Veil once per machine and check readiness with
+`mise exec -- raven veil install --check`. Use
 `mise run verify:formal` for Soko's proofs, models, generated files and replays.
 After preparation, run `mise exec -- raven verify --list` to see the inventory
 or `mise exec -- raven verify PATH` to check a selection.
@@ -358,29 +360,17 @@ The native commands in ignored `bin/` are on the mise PATH.
 
 ## Build output
 
-`mise run builds:prepare` builds the pinned CLI in ignored `bin/` first,
-then runs `raven builds prepare` and `raven init`. An installed Raven at the
-pinned revision can also run those two commands directly. `raven init`
-installs the local `quint-odin` import package.
+`mise run builds:prepare` builds the pinned CLI in ignored `bin/` and
+runs `raven init` to install the local `quint-odin` import package.
 
-In older checkouts, remove the former setup script's symlinks `ir`,
-`quint-odin`, and `lean-odin/{Audit.lean,audit_axioms.py,bindings.py,runtime.c}`
-before preparation. Check each entry is a symlink into `vendor/raven` first.
+`raven home --create` prints the absolute verification output directory.
+The default is `~/.builds/raven/<directory>-<hash>/`. The hash is the first 16
+hex digits of SHA-256 of the canonical checkout path. Same-name clones and
+worktrees have distinct paths. Set `RAVEN_BUILD_ROOT` to choose another parent.
 
-By default, `.raven` points to `~/.builds/raven/<directory>-<hash>/` and
-`_apalache-out` points to its `_apalache-out` subdirectory. The hash is
-the first 16 hex digits of SHA-256 of the canonical checkout path. Same-name
-clones and worktrees have distinct paths. Switching branches in place
-reuses the same directory. Set `RAVEN_BUILD_ROOT` before the first run to
-choose another parent. The CLI binaries stay in ignored `bin/`.
-Without an explicit storage policy, an existing local `.raven` directory is
-preserved and preparation does not create the paired `_apalache-out` link.
-
-The CLI sources follow the pinned Raven submodule. Initialize submodules
-before building. With explicit storage settings, a local output directory
-or a mismatched link stops the build. Compare `raven home` with
-`raven builds path` and stop writers before `mise run builds:migrate`.
-Migration refuses to combine two nonempty output trees.
+In an older checkout, stop writers and run `mise run builds:migrate`. The task
+moves an old local output directory and calls `raven builds unlink` to remove
+the old `.raven` and `_apalache-out` links.
 
 Use `raven builds run -- PROGRAM [ARG...]` for disposable test output.
 Write temporary files to the child process’s `RAVEN_RUN_DIR`. Raven keeps
@@ -405,8 +395,7 @@ mise run odin build path/to/library -build-mode:shared
 Use `mise run odin run path/to/package` to run a program, or
 `mise run odin -- run path/to/package -- arg1` to pass it an argument.
 Odin removes executables from `run` and `test` after they finish unless you pass
-`-keep-executable`. Raven verification uses `.raven/` for its integration
-outputs and traces.
+`-keep-executable`. Raven writes verification output and traces to the directory that `raven home` prints.
 
 ## From Odin to Quint and Lean
 
@@ -414,12 +403,13 @@ Start with a pure Odin package or an explicit state transition. Use the
 compiler check and inspect the reported arithmetic obligations.
 
 ```text
+out="$(raven home --create)"
 raven-ir check examples/gate_controller
 raven-ir obligations examples/gate_controller
-raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt
-raven-quint check .raven/gate.qnt
-raven-ir extract-lean examples/gate_controller -o .raven/Gate.lean
-raven-lean olean .raven/Gate.lean
+raven-ir extract-quint examples/gate_controller -o "$out/gate.qnt"
+raven-quint check "$out/gate.qnt"
+raven-ir extract-lean examples/gate_controller -o "$out/Gate.lean"
+raven-lean olean "$out/Gate.lean"
 ```
 
 The extraction is restricted to the supported verification fragment. Keep
@@ -435,11 +425,12 @@ instances and restricted mutable borrows. Try the grid example with
 checked indexing and arithmetic.
 
 ```text
+out="$(raven home --create)"
 raven-ir check --fragment=advanced examples/fixed_arrays
-raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o .raven/grid.qnt
-raven-quint check .raven/grid.qnt
-raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o .raven/Grid.lean
-raven-lean olean .raven/Grid.lean
+raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o "$out/grid.qnt"
+raven-quint check "$out/grid.qnt"
+raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o "$out/Grid.lean"
+raven-lean olean "$out/Grid.lean"
 ```
 
 Quint requires finite bounds for loops and recursion. Check
@@ -451,7 +442,7 @@ outcome and prove the bound separately if the application requires it.
 
 ```text
 raven-quint check specs/counter.qnt
-raven-quint verify specs/counter.qnt --backend tlc --invariant safe
+raven quint verify specs/counter.qnt --invariant safe
 raven-quint simulate specs/counter.qnt safe 10 30 42
 raven-quint test specs/counter.qnt safe 10 30 42
 ```
@@ -467,7 +458,8 @@ names a string field of each ITF state. The first operation must be init.
 Callbacks consume inputs from the current row. The comparator checks the
 independently computed state on every row. Use q.integer for signed 64-bit
 integers including ITF #bigint. Other values are raw Odin JSON unions.
-Set RAVEN_RUNNER to select another runner package. TLC checks the model.
+Set RAVEN_RUNNER to select another runner package. Veil checks every reachable state of the finite model. Use
+`raven quint refute MODEL NAME` for a witness or a mutation control.
 Replay checks only the sampled executions of the implementation.
 
 ## Lean to Odin

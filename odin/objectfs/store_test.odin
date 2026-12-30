@@ -1,9 +1,10 @@
+#+test
 #+build darwin
 package objectfs
 
 // Native filesystem tests. Offline and local only. Every test owns an isolated tree
-// `.raven/objectfs-fixtures/<name>/{store,io,outside}` below the current directory (run from
-// the repository root). Fixtures that need symlinks, FIFOs or permission changes use plain
+// `objectfs-fixtures/<name>/{store,io,outside}` below RAVEN_OUTPUT_DIR.
+// Fixtures that need symlinks, FIFOs or permission changes use plain
 // path-based libc calls; the code under test never does.
 
 import "base:runtime"
@@ -13,6 +14,7 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:thread"
+import "../testdir"
 
 foreign import tlibc "system:System.framework"
 
@@ -31,7 +33,7 @@ foreign tlibc {
 }
 
 T_O_TRUNC :: c.int(0x400)
-FIXTURE_ROOT :: "objectfs-fixtures" // distinct from the -out:.raven/objectfs-tests binary
+FIXTURE_ROOT :: "objectfs-fixtures"
 BUCKET :: "bukko-library"
 
 Fixture :: struct {
@@ -44,9 +46,9 @@ Fixture :: struct {
 }
 
 // Pin the configured Raven directory once. Store-relative paths still
-// reject every symlink below the trusted base. OS probes use the cwd.
+// reject every symlink below the trusted base. OS probes use absolute paths.
 fx_path :: proc(f: ^Fixture, rel: string) -> string {
-	return fmt.tprintf(".raven/%s", fx_rel(f, rel))
+	return fmt.tprintf("%s/%s", testdir.root(), fx_rel(f, rel))
 }
 
 fx_rel :: proc(f: ^Fixture, rel: string) -> string {
@@ -125,7 +127,7 @@ fixture_begin :: proc(t: ^testing.T, name: string, read_only := false) -> (f: Fi
 	f.t = t
 	f.name = name
 	err: Error
-	f.base, err = trusted_dir_open(".raven")
+	f.base, err = trusted_dir_open(testdir.root())
 	testing.expect_value(t, err, Error.None)
 	reset_tree(f.base, fmt.tprintf("%s/%s", FIXTURE_ROOT, name))
 	for sub in ([]string{"store", "io", "outside"}) {

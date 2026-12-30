@@ -1,7 +1,8 @@
 // Coordinator smoke: drives the signed S3 client against tests/signing/loopback.py.
 //
-//   odin build odin/s3/smoke -out:.raven/s3/smoke
-//   python3 -B tests/signing/loopback.py .raven/s3/smoke
+//   out="$(raven home --create)"
+//   odin build odin/s3/smoke -out:"$out/s3/smoke"
+//   python3 -B tests/signing/loopback.py "$out/s3/smoke"
 //
 // argv[1] is a decimal port 1-65535. Only http://127.0.0.1:<port> is used, with
 // explicit loopback permission, path style bucket `example-bucket`, region

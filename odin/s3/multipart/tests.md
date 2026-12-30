@@ -42,7 +42,7 @@ mise exec -- bin/raven verify odin/s3/multipart
 samples histories, searches all states with TLC and replays generated and
 checked-in traces on the real controller.
 
-The Odin test directory is `.raven/s3/multipart-files` (created by the tests).
+The Odin test directory is `${RAVEN_OUTPUT_DIR}/s3/multipart-files` (created by the tests).
 
 ## What each artifact covers
 

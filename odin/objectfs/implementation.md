@@ -13,7 +13,7 @@ mise exec -- bin/raven verify odin/objectfs   # proofs, models with TLC, generat
 ```
 
 The native tests need the repository root as the working directory. Fixtures live under
-`.raven/objectfs-fixtures/<test>/{store,io,outside}` and are made anew for each test.
+`${RAVEN_OUTPUT_DIR}/objectfs-fixtures/<test>/{store,io,outside}` and are made anew for each test.
 
 Allocation fault injection (`round2_test.odin`): `Fail_Alloc` wraps a tracking allocator and
 fails exactly the N-th allocation; `alloc_sweep` repeats an operation with N = 1, 2, ... until
@@ -164,7 +164,7 @@ names; segment round trip; `range_select` boundaries up to `u64` max; pagination
 lossless drain; sorting in byte order; MIME table; MD5/SHA-256 vectors; chunked vs one-shot
 digests and counter overflow; ETag source text and 128-bit epoch math.
 
-Filesystem (isolated trees under `.raven/objectfs-fixtures`), mapped to the design matrix:
+Filesystem (isolated trees under `${RAVEN_OUTPUT_DIR}/objectfs-fixtures`), mapped to the design matrix:
 
 | Matrix row | Tests |
 | --- | --- |
@@ -216,7 +216,7 @@ the real store with its traces, uses the token that the store returned, and read
 back from the disk. It needs an ordinary user, because it relies on file modes.
 
 `replay/main.odin` is the executable replay of `objectfs.qnt`: it decodes ITF traces, seeds a real store under
-`.raven/objectfs-replay/run-*`, performs the public call named by each step from the traced
+a private `objectfs-replay-*` temporary directory, performs the public call named by each step from the traced
 inputs alone, and compares outputs, the full committed contents of both buckets, hidden
 remnant counts, exported files and the read-only flag with the traced state, plus an
 independent non-interference check against its own snapshots. Three hand-authored traces are

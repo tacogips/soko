@@ -1,7 +1,6 @@
 [tools]
 python = "3.13.18"
 odin = "dev-2026-12"
-java = "temurin-21.0.13.1+2.0.LTS"
 
 [tools."github:quint-co/quint"]
 version = "0.35.0"
@@ -45,18 +44,21 @@ run = "bin/raven-lean run"
 
 [tasks.test]
 depends = ["verify:packages", "build:cli", "verify:formal", "test:s3-replay", "test:numbers", "test:pages", "test:parallel", "test:restart", "test:resume", "test:signing", "parity:signing", "test:fixture", "test:http", "test:tls", "test:s3xml", "test:storage", "test:publish", "test:multipart", "test:create", "test:bytes", "test:writes", "test:batch", "test:buckets", "test:stream", "test:reader", "test:cache", "test:checksum", "test:storage-proofs", "verify:soko-s3"]
-run = [
-  "bin/raven lean run",
-  "python tests/negative.py",
-  "bin/raven-ir extract-quint examples/gate_controller -o .raven/gate.qnt",
-  "bin/raven-quint check .raven/gate.qnt",
-  "bin/raven-ir extract-lean examples/gate_controller -o .raven/Gate.lean",
-  "bin/raven-lean olean .raven/Gate.lean",
-  "bin/raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o .raven/grid.qnt",
-  "bin/raven-quint check .raven/grid.qnt",
-  "bin/raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o .raven/Grid.lean",
-  "bin/raven-lean olean .raven/Grid.lean",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+bin/raven lean run
+python tests/negative.py
+bin/raven-ir extract-quint examples/gate_controller -o "$out/gate.qnt"
+bin/raven-quint check "$out/gate.qnt"
+bin/raven-ir extract-lean examples/gate_controller -o "$out/Gate.lean"
+bin/raven-lean olean "$out/Gate.lean"
+bin/raven-ir extract-quint --fragment=advanced examples/fixed_arrays -o "$out/grid.qnt"
+bin/raven-quint check "$out/grid.qnt"
+bin/raven-ir extract-lean --fragment=advanced examples/fixed_arrays -o "$out/Grid.lean"
+bin/raven-lean olean "$out/Grid.lean"
+'''
 
 [tasks."test:itf"]
 depends = ["builds:prepare"]
@@ -75,12 +77,12 @@ run = "git submodule update --init --recursive -- vendor/raven vendor/odin-http-
 [tasks."builds:prepare"]
 depends = ["build:cli"]
 description = "Prepare Raven build output and the Quint support package"
-run = ["bin/raven builds prepare", "bin/raven init"]
+run = "bin/raven init"
 
 [tasks."builds:migrate"]
 depends = ["build:cli"]
-description = "Move existing local scratch directories to per-checkout storage while idle"
-run = "bin/raven builds migrate"
+description = "Move an old local .raven directory to Raven's output directory and remove the links, while idle"
+run = ["bin/raven builds migrate", "bin/raven builds unlink"]
 
 [tasks."build:cli"]
 depends = ["raven:checkout"]
@@ -112,7 +114,7 @@ odin build vendor/raven/cli -o:none -out:"$boot"
 '''
 
 [tasks."build:ir"]
-description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
+description = "Build the IR worker when ir/ changed (content fingerprint)"
 depends = ["builds:prepare"]
 run = "bin/raven ir build-worker"
 
@@ -121,6 +123,7 @@ depends = ["builds:prepare"]
 description = "Prepare the pinned Raven verifier for Soko packages"
 
 [tasks."oracle:signing"]
+depends = ["build:cli"]
 description = "Compare an independent Python calculation of S3 authorization headers with the recorded answers of the Rust client"
 run = "python tests/signing/check.py"
 
@@ -130,26 +133,35 @@ run = ["python -B tests/signing/test_list_pages.py", "python -B tests/signing/lo
 
 [tasks."parity:signing"]
 depends = ["builds:prepare", "oracle:signing"]
-run = [
-  'modes=$(python3 -B scripts/check_modes.py modes) || exit 2; for mode in $modes; do odin build tests/signing -vet -o:$mode -out:.raven/signing-$mode && .raven/signing-$mode && otool -L .raven/signing-$mode || exit 1; done',
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+modes=$(python3 -B scripts/check_modes.py modes) || exit 2; for mode in $modes; do odin build tests/signing -vet -o:$mode -out:"$out/signing-$mode" && "$out/signing-$mode" && otool -L "$out/signing-$mode" || exit 1; done
+'''
 
 [tasks."test:signing"]
 description = "Test S3 signing, its byte rules and the controls of its replay"
 depends = ["builds:prepare"]
-run = [
-  "odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/signing-native",
-  "odin test odin/sigv4/fold -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/signing-fold",
-  "odin test odin/sigv4/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/signing-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/sigv4 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -o:none -out:"$out/signing-native"
+odin test odin/sigv4/fold -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/signing-fold"
+odin test odin/sigv4/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/signing-replay-tests"
+'''
 
 [tasks."test:tls"]
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin build tests/tls -vet -out:.raven/tls-client",
-  "python tests/tls/check.py",
-  "otool -L .raven/tls-client",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin build tests/tls -vet -o:none -out:"$out/tls-client"
+python tests/tls/check.py "$out/tls-client"
+otool -L "$out/tls-client"
+'''
 
 [tasks."verify:soko-s3"]
 description = "Verify S3 transfers and supplemental CA trust on loopback"
@@ -158,196 +170,261 @@ run = "python -B scripts/check-soko-s3.py"
 
 [tasks."test:http"]
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "mkdir -p .raven/http",
-  "bin/raven lean prove vendor/odin-http-client/odin/http/proofs/Verified.lean",
-  "bin/raven quint check vendor/odin-http-client/odin/http/specs/http.qnt",
-  "quint run vendor/odin-http-client/odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json' --backend rust",
-  "odin test vendor/odin-http-client/odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+export HTTP_ITF_DIR="$out/http"
+mkdir -p "$out/http"
+bin/raven lean prove vendor/odin-http-client/odin/http/proofs/Verified.lean
+bin/raven quint check vendor/odin-http-client/odin/http/specs/http.qnt
+quint run vendor/odin-http-client/odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf="$out/http/trace-{seq}.itf.json" --backend rust
+odin test vendor/odin-http-client/odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -o:none -out:"$out/http-native"
+'''
 
 [tasks."test:s3xml"]
 description = "Test the S3 XML codec and replay its phase model on the parser"
 depends = ["build:port-raven"]
-run = [
-  "odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/xml-tests",
-  "odin test odin/s3xml/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/xml-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3xml -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -o:none -out:"$out/xml-tests"
+odin test odin/s3xml/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/xml-replay-tests"
+'''
 
 [tasks."test:storage"]
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/objectfs -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/objectfs-native",
-  "odin test odin/s3 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -out:.raven/s3-native",
-  "odin test tests/storage -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/storage-parity",
-  "odin build tests/storage -vet -out:.raven/storage-check",
-  "python -B tests/signing/loopback.py .raven/storage-check --storage",
-  "odin build odin/s3/smoke -vet -out:.raven/s3-smoke",
-  "python -B tests/signing/loopback.py .raven/s3-smoke",
-  "odin build tests/multipart -vet -out:.raven/multipart-check",
-  "python -B tests/signing/multipart.py .raven/multipart-check",
-  'extra=$(python3 -B scripts/check_modes.py extra) || exit 2; for mode in $extra; do odin build tests/multipart -vet -o:$mode -out:.raven/multipart-$mode && python -B tests/signing/multipart.py .raven/multipart-$mode || exit 1; done',
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/objectfs -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -o:none -out:"$out/objectfs-native"
+odin test odin/s3 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -o:none -out:"$out/s3-native"
+odin test tests/storage -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -o:none -out:"$out/storage-parity"
+odin build tests/storage -vet -o:none -out:"$out/storage-check"
+python -B tests/signing/loopback.py "$out/storage-check" --storage
+odin build odin/s3/smoke -vet -o:none -out:"$out/s3-smoke"
+python -B tests/signing/loopback.py "$out/s3-smoke"
+odin build tests/multipart -vet -o:none -out:"$out/multipart-check"
+python -B tests/signing/multipart.py "$out/multipart-check"
+extra=$(python3 -B scripts/check_modes.py extra) || exit 2; for mode in $extra; do odin build tests/multipart -vet -o:$mode -out:"$out/multipart-$mode" && python -B tests/signing/multipart.py "$out/multipart-$mode" || exit 1; done
+'''
 
 [tasks."test:publish"]
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/publish -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/publish-native",
-  "odin test odin/publish/disk -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/publish-disk",
-  "odin test odin/publish/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/publish-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/publish -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/publish-native"
+odin test odin/publish/disk -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/publish-disk"
+odin test odin/publish/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/publish-replay-tests"
+'''
 
 [tasks."test:storage-proofs"]
 depends = ["build:port-raven"]
-run = [
-  "odin test odin/objectfs/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-replay-tests",
-  "odin test odin/objectfs/replay_listing -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/objectfs-listing-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/objectfs/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/objectfs-replay-tests"
+odin test odin/objectfs/replay_listing -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/objectfs-listing-replay-tests"
+'''
 
 [tasks."build:tls"]
 depends = ["build:cli"]
-run = [
-  "bin/raven builds prepare --project vendor/odin-http-client",
-  "python -B vendor/odin-http-client/scripts/prepare_tls.py",
-]
+run = "python -B vendor/odin-http-client/scripts/prepare_tls.py"
 
 [tasks."test:s3-replay"]
 description = "Check the retry and restart policy and replay the request model on the S3 client"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/retry -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/retry-native",
-  "odin test odin/s3/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/s3-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/retry -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/retry-native"
+odin test odin/s3/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/s3-replay-tests"
+'''
 
 [tasks."test:numbers"]
 description = "Check the arithmetic of decimal numbers, byte ranges and calendar dates"
 depends = ["builds:prepare"]
-run = [
-  "odin test odin/decimal -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/decimal-native",
-  "odin test odin/calendar -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/calendar-native",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/decimal -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/decimal-native"
+odin test odin/calendar -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/calendar-native"
+'''
 
 [tasks."test:pages"]
 description = "Check the budgets of a paged listing and replay the page walk on Walk and list_all"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/pages -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/pages-native",
-  "odin test odin/s3/replay_walk -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/walk-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/pages -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/pages-native"
+odin test odin/s3/replay_walk -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/walk-replay-tests"
+'''
 
 [tasks."test:parallel"]
 description = "Check the parts of a parallel download, replay its scheduler with real threads, and run it over loopback HTTP"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/parts -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/parts-native",
-  "odin test odin/s3/replay_parallel -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/parallel-replay-tests",
-  "odin build tests/parallel -o:none -vet -out:.raven/parallel-check",
-  "python -B tests/signing/parallel.py .raven/parallel-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/parts -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/parts-native"
+odin test odin/s3/replay_parallel -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/parallel-replay-tests"
+odin build tests/parallel -o:none -vet -out:"$out/parallel-check"
+python -B tests/signing/parallel.py "$out/parallel-check"
+'''
 
 [tasks."test:restart"]
 description = "Replay downloads that begin again after the object changed, on both real downloads"
 depends = ["build:port-raven", "build:tls"]
-run = "odin test odin/s3/replay_restart -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/restart-replay-tests"
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/replay_restart -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/restart-replay-tests"
+'''
 
 [tasks."test:resume"]
 description = "Replay downloads that a later call goes on with, and kill one over loopback HTTP"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/partial -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/partial-native",
-  "odin test odin/s3/replay_resume -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/resume-replay-tests",
-  "odin build tests/resume -o:none -vet -out:.raven/resume-check",
-  "python -B tests/signing/resume.py .raven/resume-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/partial -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/partial-native"
+odin test odin/s3/replay_resume -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/resume-replay-tests"
+odin build tests/resume -o:none -vet -out:"$out/resume-check"
+python -B tests/signing/resume.py "$out/resume-check"
+'''
 
 [tasks."test:multipart"]
 description = "Replay the multipart upload model on the controller, with its controls"
 depends = ["build:port-raven", "build:tls"]
-run = "odin test odin/s3/multipart/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/multipart-replay-tests"
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/multipart/replay -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/multipart-replay-tests"
+'''
 
 [tasks."test:create"]
 description = "Check create-only uploads and progress: rule and replay on the real client"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/progress -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/progress-native",
-  "odin test odin/s3/replay_create -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/create-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/progress -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/progress-native"
+odin test odin/s3/replay_create -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/create-replay-tests"
+'''
 
 [tasks."test:bytes"]
 description = "Check parallel uploads of bytes in memory: how they are cut, and the replay on the real client"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/layout -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/layout-native",
-  "odin test odin/s3/replay_bytes -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/bytes-replay-tests",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/layout -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/layout-native"
+odin test odin/s3/replay_bytes -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/bytes-replay-tests"
+'''
 
 [tasks."test:writes"]
 description = "Check what the S3 client reports after a failed write: rule, replay and loopback HTTP"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/effect -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/effect-native",
-  "odin test odin/s3/replay_effect -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/effect-replay-tests",
-  "odin build tests/writes -o:none -vet -out:.raven/writes-check",
-  "python -B tests/signing/writes.py .raven/writes-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/effect -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/effect-native"
+odin test odin/s3/replay_effect -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/effect-replay-tests"
+odin build tests/writes -o:none -vet -out:"$out/writes-check"
+python -B tests/signing/writes.py "$out/writes-check"
+'''
 
 [tasks."test:batch"]
 description = "Check copies and batch deletes of the S3 client: rule, replay and loopback HTTP"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/batch -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/batch-native",
-  "odin test odin/s3/replay_batch -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/batch-replay-tests",
-  "odin build tests/batch -o:none -vet -out:.raven/batch-check",
-  "python -B tests/signing/batch.py .raven/batch-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/batch -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/batch-native"
+odin test odin/s3/replay_batch -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/batch-replay-tests"
+odin build tests/batch -o:none -vet -out:"$out/batch-check"
+python -B tests/signing/batch.py "$out/batch-check"
+'''
 
 [tasks."test:buckets"]
 description = "Make, remove and list buckets over loopback HTTP, and use presigned URLs without the client"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin build tests/buckets -o:none -vet -out:.raven/buckets-check",
-  "python -B tests/signing/buckets.py .raven/buckets-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin build tests/buckets -o:none -vet -out:"$out/buckets-check"
+python -B tests/signing/buckets.py "$out/buckets-check"
+'''
 
 [tasks."test:stream"]
 description = "Check streamed downloads: count, replay and loopback HTTP with an object above the memory cap"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/delivery -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/delivery-native",
-  "odin test odin/s3/replay_stream -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/stream-replay-tests",
-  "odin build tests/stream -o:none -vet -out:.raven/stream-check",
-  "python -B tests/signing/stream.py .raven/stream-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/delivery -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/delivery-native"
+odin test odin/s3/replay_stream -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/stream-replay-tests"
+odin build tests/stream -o:none -vet -out:"$out/stream-check"
+python -B tests/signing/stream.py "$out/stream-check"
+'''
 
 [tasks."test:reader"]
 description = "Check the pinned reader: joined ranges, replay and loopback HTTP"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/spans -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/spans-native",
-  "odin test odin/s3/replay_reader -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/reader-replay-tests",
-  "odin build tests/reader -o:none -vet -out:.raven/reader-check",
-  "python -B tests/signing/reader.py .raven/reader-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/spans -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/spans-native"
+odin test odin/s3/replay_reader -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/reader-replay-tests"
+odin build tests/reader -o:none -vet -out:"$out/reader-check"
+python -B tests/signing/reader.py "$out/reader-check"
+'''
 
 [tasks."test:cache"]
 description = "Check the cache directory: rules, replay and loopback HTTP with a killed program"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/partial -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/cache-partial-native",
-  "odin test odin/s3/replay_cache -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/cache-replay-tests",
-  "odin build tests/cache -o:none -vet -out:.raven/cache-check",
-  "python -B tests/signing/cache.py .raven/cache-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/partial -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/cache-partial-native"
+odin test odin/s3/replay_cache -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/cache-replay-tests"
+odin build tests/cache -o:none -vet -out:"$out/cache-check"
+python -B tests/signing/cache.py "$out/cache-check"
+'''
 
 [tasks."test:checksum"]
 description = "Check the SHA-256 values that a server keeps with its objects: rules, replay and loopback HTTP"
 depends = ["build:port-raven", "build:tls"]
-run = [
-  "odin test odin/s3/checksum -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/checksum-native",
-  "odin test odin/s3/replay_checksum -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/checksum-replay-tests",
-  "odin build tests/checksum -o:none -vet -out:.raven/checksum-check",
-  "python -B tests/signing/checksum.py .raven/checksum-check",
-]
+run = '''
+set -eu
+out="$(bin/raven home --create)"
+export RAVEN_OUTPUT_DIR="$out"
+odin test odin/s3/checksum -o:none -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/checksum-native"
+odin test odin/s3/replay_checksum -o:none -vet -vet-packages:main -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$out/checksum-replay-tests"
+odin build tests/checksum -o:none -vet -out:"$out/checksum-check"
+python -B tests/signing/checksum.py "$out/checksum-check"
+'''
 
 [tasks."verify:packages"]
 depends = ["builds:prepare", "build:tls"]
@@ -356,11 +433,11 @@ set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python "$deps" odin/decimal --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/calendar --forbid odin/s3 --forbid odin/s3xml --forbid odin/sigv4 --forbid odin/objectfs --forbid odin/publish --forbid vendor/odin-http-client/odin/http
-python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
+python "$deps" odin/objectfs --forbid odin/s3 --forbid vendor/odin-http-client/odin/http --forbid odin/testdir --forbid-tests-under odin/objectfs
 python "$deps" odin/objectfs/paging --forbid odin/objectfs/replay --forbid odin/publish --forbid odin/s3 --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/sigv4 --forbid vendor/odin-http-client/odin/http --forbid odin/s3
 python "$deps" odin/sigv4/fold --forbid odin/s3 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
-python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs
+python "$deps" odin/s3 --require vendor/odin-http-client/odin/http --require odin/sigv4 --require odin/s3xml --forbid odin/objectfs --forbid odin/testdir --forbid-tests-under odin/s3
 python "$deps" odin/s3/batch --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/checksum --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
 python "$deps" odin/s3/delivery --forbid odin/sigv4 --forbid odin/s3xml --forbid odin/publish --forbid odin/objectfs --forbid vendor/odin-http-client/odin/http
@@ -381,6 +458,11 @@ if [ -n "$direct" ]; then
   printf 'use sigv4.Sha256 instead of core:crypto/sha2 in:\n%s\n' "$direct" >&2
   exit 1
 fi
+old=$(git grep -nE '[.]raven/' -- '*.odin' '*.py' mise.toml ':!vendor' ':!.agents/skills/odin-package-design/scripts/deps.py' || true)
+if [ -n "$old" ]; then
+  printf 'use the directory that raven home prints instead of .raven in:\n%s\n' "$old" >&2
+  exit 1
+fi
 '''
 
 [tasks."test:release"]
@@ -390,7 +472,7 @@ run = "mise run test"
 
 [tasks."verify:formal"]
 depends = ["builds:prepare", "build:tls"]
-description = "Check Soko models, proofs, generated sources and replays"
+description = "Check every model, proof, generated file and replay; raven veil install once per machine"
 run = "bin/raven verify --jobs 2"
 
 [tasks.verify]

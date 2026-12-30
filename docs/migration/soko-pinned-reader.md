@@ -154,7 +154,7 @@ Loopback, `tests/reader/main.odin` with `tests/signing/reader.py`: object of 1,0
 | second span cut once; always | 4 GETs; `Unavailable`, `part_number` 2, 3 GETs for it |
 | object replaced after `reader_open` | `Precondition_Failed`, empty |
 | `prefetch_tail(4096)`, object replaced, `read_range` in the tail, then before it | 1 GET; the old bytes and no GET; `Precondition_Failed` |
-| cancel after the first answer | `cancelled`; the program ends within seconds |
+| cancel after the first answer, inside the two others | `cancelled`; the program ends within seconds |
 
 ## Mutation controls
 

@@ -2,7 +2,7 @@
 package main
 
 // Targeted tests for the replay driver's key-set comparison (review finding 3).
-//   mise exec -- odin test odin/objectfs/replay -vet -out:.raven/objectfs-replay-test
+//   mise exec -- odin test odin/objectfs/replay -vet -out:"$(mise exec -- raven home --create)/objectfs-replay-test"
 
 import "core:testing"
 

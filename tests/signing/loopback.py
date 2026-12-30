@@ -12,7 +12,7 @@ from threading import Thread
 from urllib.parse import parse_qs, quote, unquote
 from xml.sax.saxutils import escape
 
-from check import authorization
+from check import authorization, output
 
 REGION = "ap-northeast-1"
 TOKEN = "opaque/+=="
@@ -194,11 +194,15 @@ def self_test():
         print("10 loopback fixture checks passed")
 
 
+def scratch():
+    return tempfile.TemporaryDirectory(dir=output())
+
+
 def exercise(binary, storage=False):
     # Only the first cursor is injected; the second uses the default format,
     # and LIST_CURSORS below is the independent expectation for both.
     with server(page_cap=1, tokens=[CURSOR]) as srv:
-        with tempfile.TemporaryDirectory(dir=".raven") as root:
+        with scratch() as root:
             from pathlib import Path
             (Path(root) / "store").mkdir()
             subprocess.run([binary, str(srv.server_port)] + ([root] if storage else []), check=True, timeout=60)

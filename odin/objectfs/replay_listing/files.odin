@@ -31,7 +31,7 @@ key_id :: proc(key: string) -> int {
 
 start :: proc(f: ^Fixture) -> bool {
 	defer if f.store == nil && f.dir != "" { os.remove_all(f.dir) }
-	dir, err := os.make_directory_temp(".raven", "listing-replay-*", context.temp_allocator)
+	dir, err := os.make_directory_temp("", "listing-replay-*", context.temp_allocator)
 	if err != nil do return false
 	f.dir = dir
 	f.root = fmt.tprintf("%s/store", dir)
@@ -45,10 +45,10 @@ start :: proc(f: ^Fixture) -> bool {
 		if pe != nil do return false
 		f.files[i - 1] = path
 	}
-	base, be := fs.trusted_dir_open(".raven")
+	base, be := fs.trusted_dir_open(dir)
 	if be != .None do return false
 	defer fs.trusted_dir_close(&base)
-	store, se := fs.store_open(base, strings.trim_prefix(f.root, ".raven/"), BUCKET)
+	store, se := fs.store_open(base, "store", BUCKET)
 	if se != .None do return false
 	f.store = store
 	f.scope = fs.store_default_scope(store)

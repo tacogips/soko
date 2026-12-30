@@ -168,8 +168,10 @@ module s3 {
     }
   }
 
+  pure def allowedOnly(allowed: bool): bool = allowed
+
   action exchange(how: str, tok: int, more: bool, fault: str): bool =
-    exchangeWith(how, tok, more, fault, a => a, again, sink)
+    exchangeWith(how, tok, more, fault, allowedOnly, again, sink)
 
   action rest = all {
     phase == "done",

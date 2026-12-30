@@ -1,3 +1,4 @@
+#+test
 package s3
 
 import "core:mem"
@@ -8,6 +9,7 @@ import "core:time"
 import "../../vendor/odin-http-client/odin/http"
 import "../s3xml"
 import "../sigv4"
+import "../testdir"
 
 // Scripted-transport tests of the orchestration layer. The fake transport
 // replaces only the socket: it still runs the production gate (`decide`) the
@@ -601,11 +603,13 @@ test_list_prefix_and_failures :: proc(t: ^testing.T) {
 
 // ---------------------------------------------------------------- files
 
-TEST_DIR :: ".raven/s3/test-files"
+test_dir :: proc() -> string {
+	return strings.concatenate({testdir.root(), "/s3/test-files"}, context.temp_allocator)
+}
 
 @(private)
 fresh_dir :: proc(name: string) -> string {
-	dir := strings.concatenate({TEST_DIR, "/", name}, context.temp_allocator)
+	dir := strings.concatenate({test_dir(), "/", name}, context.temp_allocator)
 	os.remove_all(dir)
 	os.make_directory_all(dir)
 	return dir
@@ -785,7 +789,7 @@ test_capability_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, delete_object(&c, "example-bucket", "k", &f), Error.Policy_Denied)
 	_, le := list_all(&c, "example-bucket", {}, &f)
 	testing.expect_value(t, le, Error.Policy_Denied)
-	_, de := download_file(&c, "example-bucket", "k", ".raven/s3/test-files/denied", {}, &f)
+	_, de := download_file(&c, "example-bucket", "k", strings.concatenate({test_dir(), "/denied"}, context.temp_allocator), {}, &f)
 	testing.expect_value(t, de, Error.Policy_Denied)
 	testing.expect_value(t, len(s.captured), 0)
 }

@@ -6,12 +6,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
-from threading import Event, Lock
+from threading import Event, Lock, Semaphore
 import time
 from urllib.parse import unquote
 
-from loopback import BUCKET, Objects, server
+from loopback import BUCKET, Objects, server, scratch
 
 SIZE = 1_000_003
 SPANS = [(0, 3_999), (500_000, 549_999), (900_000, SIZE - 1)]
@@ -68,13 +67,16 @@ class Reader(Objects):
             # A few bytes at a time: only the cancel ends this answer early.
             for at in range(0, len(body), 100):
                 self.wfile.write(body[at:at + 100])
+                if at == 1000:  # 0.2 s: the client is inside the body by now
+                    self.server.slow.release()
                 time.sleep(0.02)
         else:
             if key == "tail":
                 with self.server.lock:
                     self.server.versions[key] = 1  # before the last byte
             self.wfile.write(body)
-            if key == "cancel":
+            if key == "cancel":  # press only while the two other answers are on their way
+                self.server.open = all(self.server.slow.acquire(timeout=LIMIT) for _ in SPANS[1:])
                 (self.server.root / "pressed").touch()
 
     do_HEAD = do_GET = do_PUT = do_DELETE = handle_object
@@ -82,14 +84,16 @@ class Reader(Objects):
 
 def main(binary):
     source = b"".join(sha256(i.to_bytes(4, "big")).digest() for i in range(SIZE // 32 + 1))[:SIZE]
-    with server(handler=Reader, cls=ThreadingHTTPServer) as srv, tempfile.TemporaryDirectory(dir=".raven") as root:
+    with server(handler=Reader, cls=ThreadingHTTPServer) as srv, scratch() as root:
         srv.source, srv.gets, srv.root = source, [], Path(root)
         srv.versions, srv.heads = Counter(), Counter()
         srv.lock, srv.second, srv.closed, srv.met = Lock(), Event(), Event(), False
+        srv.slow, srv.open = Semaphore(0), False
         (srv.root / "source.bin").write_bytes(source)
         began = time.monotonic()
         subprocess.run([binary, str(srv.server_port), root], check=True, timeout=60)
         seconds = time.monotonic() - began
+        assert srv.open, "the other answers of the cancelled call were not on their way"
         assert srv.closed.wait(LIMIT), "no connection of the cancelled call was closed"
 
         gets = {}

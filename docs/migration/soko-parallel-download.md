@@ -135,7 +135,7 @@ The present tests stay as they are, except the moved one. New ones go into `odin
 - the object replaced after the first part was served: `Precondition_Failed`, old file;
 - cancel after the first part: `cancelled`, old file.
 
-The server proves that two requests were open at once by holding the first until a second arrives, with a time limit, and that no more than 4 were. No stage is left in any case. The whole program ends in a few seconds.
+The server proves that two requests were open at once by holding the first until a second arrives, with a time limit, and that no more than 4 were in any one round of a download. No stage is left in any case. The whole program ends in a few seconds.
 
 ## Mutation controls
 

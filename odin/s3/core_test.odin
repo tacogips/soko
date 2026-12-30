@@ -1,3 +1,4 @@
+#+test
 package s3
 
 import "core:testing"

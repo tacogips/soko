@@ -8,4 +8,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v3
+      - run: mise run build:cli
+      - run: mise exec -- bin/raven veil install
       - run: mise run test

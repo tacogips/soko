@@ -2,8 +2,9 @@
 // Replay of ITF traces of odin/s3/multipart/upload.qnt against the real upload
 // controller (s3.Ctl), the same controller both public upload paths use.
 //
-//   mise exec -- odin build odin/s3/multipart/replay -out:.raven/s3-multipart/replay
-//   .raven/s3-multipart/replay .raven/s3-multipart/*.itf.json
+//   out="$(mise exec -- raven home --create)"
+//   mise exec -- odin build odin/s3/multipart/replay -out:"$out/s3-multipart/replay"
+//   "$out/s3-multipart/replay" "$out/s3-multipart/"*.itf.json
 //
 // State 0 must be the model's init state. Its configuration record (cfg_mode,
 // known, size, needs_check, workers, create_only) plus the model capacities below are the

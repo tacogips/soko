@@ -3,14 +3,13 @@ from hashlib import sha256
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from subprocess import run
-from tempfile import TemporaryDirectory
 from threading import Thread, Lock, Barrier
 from xml.etree import ElementTree as ET
 from urllib.parse import quote
 from xml.sax.saxutils import escape
 import sys
 
-from loopback import Objects, BUCKET
+from loopback import Objects, BUCKET, scratch
 
 PART = 5 << 20
 BODY = bytes(range(256)) * (PART // 128) + b'\x00end\xff'
@@ -160,7 +159,7 @@ def exercise(binary, mode, source):
 
 
 if __name__ == '__main__':
-    with TemporaryDirectory(dir='.raven') as tmp:
+    with scratch() as tmp:
         source = Path(tmp) / 'sample.bin'
         source.write_bytes(BODY)
         for mode in ('file', 'reader', 'reject', 'bad-tag', 'lost-abort', 'bytes', 'bytes-reject') + ONLY:

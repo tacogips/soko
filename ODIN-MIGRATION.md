@@ -36,12 +36,12 @@ performance optimizations. Review the invariant before implementation.
 
 ## Offline inputs
 
-Prepare .raven/soko-baseline using git archive of the Rust reference
-(crates, Cargo.toml and Cargo.lock). Prepare .raven/bukko-storage using
+Prepare `$(raven home)/soko-baseline` using git archive of the Rust reference
+(crates, Cargo.toml and Cargo.lock). Prepare `$(raven home)/bukko-storage` using
 git archive in the sibling Bukko checkout (src/storage, src/domain/object.rs,
-src/config_toml.rs and src/config_toml). Keep generated data in .raven.
+src/config_toml.rs and src/config_toml). Keep generated data in the directory that `raven home` prints.
 The mise run oracle:signing task calculates a TSV corpus with Python under
-.raven/signing-oracle and holds it against the recorded digest of the answers
+`$(raven home)/signing-oracle` and holds it against the recorded digest of the answers
 of the Rust client. No Rust toolchain is used.
 
 ## S3 transfer parity
@@ -65,7 +65,7 @@ of the Rust client. No Rust toolchain is used.
 | Presigned URLs, and buckets | `presign_object`, `create_bucket`, `delete_bucket` and `list_buckets`. Making and removing needs the new capability `Admin`, which no default gives; the Rust builder gives it. A URL names the host in lower case and without the default port, as other programs send it; a Rust URL for such an endpoint is refused. `Failure.effect` says whether an earlier attempt may be the cause of a 409 or 404: two new kinds of the write model drive both real calls. An incomplete bucket list is an error; Rust returns the raw text. The URLs, the capability rule and the list are tested, not proved, and Python's `urllib` uses the URLs on loopback. No location is sent, as in Rust. See [the design](docs/migration/soko-presign-and-buckets.md). |
 | Request machine | Every exchange goes through one procedure, which checks the capability and signs with a fresh clock reading. The retry policy is proved on code extracted from `odin/s3/retry`, and Quint traces of a get, a download and a listing drive the real client and check each signature. A 408, 429 or 5xx answer with too large an error body is repeated; the Rust client also repeats other statuses, which is not wanted here. See [the design](docs/migration/soko-request-machine.md). |
 | Page walk of a listing | `list_all` returns every entry or an error. The page, entry, byte and token budgets and the decision after each page are proved on code extracted from `odin/s3/pages`. Quint traces with common prefixes and four budgets drive the real `Walk` and the real `list_all`. See [the design](docs/migration/soko-page-walk.md). |
-| Models of signing, XML and multipart upload | `raven verify` replays all three on the shipped code. The XML traces drive the phase machine and the real `parse_document`, which has optional lower limits for this. TLC visits every state of the models, a wrong run breaks each invariant, and each runner has controls with wrong executors, changed values and damaged traces. No product behaviour changed. See [the design](docs/migration/soko-verify-replays.md). |
+| Models of signing, XML and multipart upload | `raven verify` replays all three on the shipped code. The XML traces drive the phase machine and the real `parse_document`, which has optional lower limits for this. Veil visits every state of the models, a wrong run breaks each invariant, and each runner has controls with wrong executors, changed values and damaged traces. No product behaviour changed. See [the design](docs/migration/soko-verify-replays.md). |
 | Numbers, ranges and dates | The digit step of every decimal reader, the resolution of a range, the text of a `Content-Range` and the conversion between days and dates are proved on code extracted from `odin/decimal` and `odin/calendar`. `s3`, `s3xml` and `sigv4` call them behind their present names, and no result changed. The loops around the digit step are compared with an independent reader on every short text. The text of HTTP dates is tested only. See [the design](docs/migration/soko-number-date-proofs.md). |
 | Signed header text, and one streaming hash | The two byte rules for header names and blanks are proved on code extracted from `odin/sigv4/fold`: a value is signed as its words with one space between them, the order of different headers does not count, and the signed text fixes the names and values. The loops around the rules are a model in Lean, compared with the real canonical request for every short value and every short list of headers. The S3 package hashes by pieces through `sigv4.Sha256`. No signature, file name or error changed. See [the design](docs/migration/soko-signed-headers.md). |
 | Bukko adoption of the write effect | Open. Bukko turns retries off for conditional writes and derives the possible effect from the status and the number of attempts. It can read `Failure.effect` instead. |
