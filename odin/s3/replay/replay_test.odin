@@ -16,17 +16,23 @@ TRACES := [?]string {
 	DIR + "file_unsaved_run.itf.json", DIR + "list_budget_run.itf.json",
 	DIR + "list_whole_run.itf.json", DIR + "list_cycle.itf.json", DIR + "list_missing_run.itf.json",
 	DIR + "list_gone_run.itf.json", DIR + "list_trust_run.itf.json",
+	DIR + "bytes_stopped_run.itf.json",
+	DIR + "bytes_cancel_first_run.itf.json",
+	DIR + "bytes_cancel_wait_run.itf.json",
+	DIR + "file_stopped_run.itf.json",
+	DIR + "file_cancel_wait_run.itf.json",
+	DIR + "list_cancel_run.itf.json",
 }
 
 @(test)
 checked_in_traces_agree :: proc(t: ^testing.T) {
 	ops := [?]string{"bytes", "file", "list"}
-	hows := [?]string{"clock", "dial", "cut", "busy", "big", "slow", "gone", "changed", "moved", "same", "trust", "bad", "ok"}
+	hows := [?]string{"clock", "dial", "cut", "busy", "big", "slow", "gone", "changed", "moved", "same", "trust", "bad", "stopped", "ok"}
 	faults := [?]string{"", "unlink", "rename", "both"}
 	errors := [?]string {
 		"Policy_Denied", "Clock", "Http_Error", "Not_Found_Object", "Not_Found_Bucket", "Precondition_Failed",
 		"Redirect_Refused", "Not_Modified", "Tls_Validation", "Invalid_Response", "Unavailable",
-		"Page_Missing_Token", "Page_Cycle", "Page_Budget", "File_Io",
+		"Page_Missing_Token", "Page_Cycle", "Page_Budget", "File_Io", "Invalid_Input",
 	}
 	succeeded, failed: [len(ops)]bool
 	how_seen: [len(hows)]bool
@@ -86,6 +92,8 @@ wrong_executors_are_caught :: proc(t: ^testing.T) {
 		{DIR + "file_orphan.itf.json", .Removal_Works, "sends"},
 		{DIR + "file_rename_run.itf.json", .Removal_Works, "cleanup"},
 		{DIR + "list_whole_run.itf.json", .Wrong_Token, "token"},
+		{DIR + "bytes_cancel_wait_run.itf.json", .Unheard, "sends"},
+		{DIR + "bytes_stopped_run.itf.json", .Unheard, "sends"},
 	}
 	for item in cases {
 		code, field, _, _ := replay_trace(item.path, item.mutation)

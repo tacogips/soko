@@ -261,7 +261,9 @@ Ctl_Op :: enum u8 {
 // Ctl_Event carries every input of one transition.
 Ctl_Event :: struct {
 	op:         Ctl_Op,
-	flag:       bool, // Authorize ok, Probe eof, Dispatch eof, Source_Check ok, Cancel idle
+	// Authorize ok, Probe eof, Dispatch eof, Source_Check ok, Cancel idle; Create_Result, Single_Result
+	// and Complete_Result: the signal ended the request, res is Local (nothing was sent) or Lost
+	flag:       bool,
 	flag2:      bool, // Dispatch carry_next
 	part:       u32,
 	n:          u64,
@@ -373,6 +375,15 @@ ctl_part_len :: proc(c: ^Ctl, i: u64) -> (n: u64, ok: bool) {
 	return l, good
 }
 
+// ctl_cut accepts the result of a request that the signal ended. A cut request has no other result.
+@(private = "file")
+ctl_cut :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
+	if !ev.flag { return true }
+	if ev.res != .Local && ev.res != .Lost { return false }
+	c.cancelled = true
+	return true
+}
+
 // ctl_apply applies one event. It returns false and changes nothing when the
 // guard rejects the event, including every event after a terminal state.
 ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
@@ -419,7 +430,7 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		return true
 
 	case .Create_Result:
-		if c.phase != .Creating { return false }
+		if c.phase != .Creating || !ctl_cut(c, ev) { return false }
 		switch ev.res {
 		case .Ok:
 			c.session = .Armed
@@ -437,10 +448,10 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		case .Rejected:
 			ctl_fail(c, .Rejected, .None)
 		case .Local:
-			ctl_fail(c, .Local, .None)
+			ctl_fail(c, .Cancelled if ev.flag else .Local, .None)
 		case .Lost:
 			c.session = .Unknown
-			ctl_fail(c, .Ambiguous, .Session_Unknown)
+			ctl_fail(c, .Cancelled if ev.flag else .Ambiguous, .Session_Unknown)
 		}
 		return true
 
@@ -557,7 +568,7 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		return true
 
 	case .Complete_Result:
-		if c.phase != .Completing { return false }
+		if c.phase != .Completing || !ctl_cut(c, ev) { return false }
 		ctl_note_write(c, ev.res)
 		switch ev.res {
 		case .Ok:
@@ -578,14 +589,14 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		case .Rejected:
 			ctl_fail(c, .Rejected, ctl_write_effect(c, .None))
 		case .Local:
-			ctl_fail(c, .Local, ctl_write_effect(c, .None))
+			ctl_fail(c, .Cancelled if ev.flag else .Local, ctl_write_effect(c, .None))
 		case .Lost:
-			ctl_fail(c, .Ambiguous, .Commit_Unknown)
+			ctl_fail(c, .Cancelled if ev.flag else .Ambiguous, .Commit_Unknown)
 		}
 		return true
 
 	case .Single_Result:
-		if c.phase != .Single_Put { return false }
+		if c.phase != .Single_Put || !ctl_cut(c, ev) { return false }
 		ctl_note_write(c, ev.res)
 		switch ev.res {
 		case .Ok:
@@ -603,9 +614,9 @@ ctl_apply :: proc(c: ^Ctl, ev: Ctl_Event) -> bool {
 		case .Rejected:
 			ctl_fail(c, .Rejected, ctl_write_effect(c, .None))
 		case .Local:
-			ctl_fail(c, .Local, ctl_write_effect(c, .None))
+			ctl_fail(c, .Cancelled if ev.flag else .Local, ctl_write_effect(c, .None))
 		case .Lost:
-			ctl_fail(c, .Ambiguous, .Commit_Unknown)
+			ctl_fail(c, .Cancelled if ev.flag else .Ambiguous, .Commit_Unknown)
 		}
 		return true
 

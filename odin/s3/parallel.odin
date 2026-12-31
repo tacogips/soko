@@ -42,7 +42,7 @@ download_file_parallel :: proc(
 download_parallel_round :: proc(
 	c: ^Client, bucket, key, dest: string, o: ^Parallel_Options, fail: ^Failure, kept: ^bool, meter: ^Meter,
 ) -> (Parallel_Result, Error) {
-	if download_cancelled(o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
+	if download_cancelled(c, o) { return {}, download_cancel_failure(c, fail, 0, 0, 0) }
 	head: Run_Info
 	sum := Stage_Checksum{asked = o.checksum && o.range == nil}
 	meta, head_error := head_object_info(c, bucket, key, o.if_none_match, fail, &head, &sum.stated if sum.asked else nil)
@@ -63,7 +63,7 @@ download_parallel_round :: proc(
 	if (o.max_bytes > 0 && length > o.max_bytes) || length > u64(max(i64)) {
 		return {}, set_fail(c, fail, .Get_Object, .Limit, 0, "", "", 0)
 	}
-	if download_cancelled(o) { return {}, download_cancel_failure(c, fail, meta.status, 0, 0) }
+	if download_cancelled(c, o) { return {}, download_cancel_failure(c, fail, meta.status, 0, 0) }
 
 	res := Parallel_Result{downloaded = length, verified = o.expected_sha256 != nil}
 	e: Error
@@ -83,7 +83,8 @@ download_parallel_round :: proc(
 }
 
 @(private)
-download_cancelled :: proc(o: ^Parallel_Options) -> bool {
+download_cancelled :: proc(c: ^Client, o: ^Parallel_Options) -> bool {
+	if c != nil && cancel_requested(c.cancel) { return true }
 	return o != nil && o.cancel != nil && o.cancel(o.cancel_user)
 }
 
@@ -118,7 +119,7 @@ verify_download_stage :: proc(
 	digest: [64]u8
 	if has || sum.stated.said == .Whole {
 		hash_error: Error
-		digest, hash_error = stage_sha256(stage, length, opts)
+		digest, hash_error = stage_sha256(stage, length, opts, c.cancel)
 		if hash_error == .Invalid_Input { return download_cancel_failure(c, fail, status, attempts, retries) }
 		if hash_error != .None { return set_fail(c, fail, .Get_Object, hash_error, status, "", "", attempts, retries) }
 	}
@@ -135,7 +136,7 @@ verify_download_stage :: proc(
 		if fail != nil { fail.digest_mismatch = differs }
 		return e
 	}
-	if download_cancelled(opts) { return download_cancel_failure(c, fail, status, attempts, retries) }
+	if download_cancelled(c, opts) { return download_cancel_failure(c, fail, status, attempts, retries) }
 	return .None
 }
 

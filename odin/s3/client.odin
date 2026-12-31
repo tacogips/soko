@@ -49,6 +49,8 @@ Client :: struct {
 	stage_fault: ^Stage_Fault, // borrowed test hook for file downloads
 	snapshot_fault: ^Snapshot_Fault, // borrowed test hook for file uploads, used on the calling thread
 	trust:       ^Trust, // lifetime: owned by this Client until client_destroy
+	cancel:      ^Cancel, // lifetime: borrowed from the caller until the last call has returned; nil never cancels
+	borrowed:    bool, // a view of client_with_cancel, which owns nothing
 }
 
 // default_config enables every capability for objects explicitly (not Admin) and
@@ -159,6 +161,10 @@ client_init :: proc(c: ^Client, cfg: Config, hooks: Hooks = {}, allocator := con
 
 // client_destroy releases retained fields once, wiping the secret.
 client_destroy :: proc(c: ^Client) {
+	if c.borrowed {
+		c^ = {}
+		return
+	}
 	a := c.allocator
 	free_str(c.endpoint, a)
 	free_str(c.region, a)
@@ -593,7 +599,7 @@ Sink :: struct {
 @(private = "file")
 prepare_sink :: proc(user: rawptr, attempt: int) -> Error {
 	k := (^Sink)(user)
-	if download_cancelled(k.check) {
+	if download_cancelled(k.c, k.check) {
 		k.cancelled = true
 		return .Invalid_Input
 	}
@@ -729,6 +735,7 @@ download_single :: proc(
 
 @(private)
 promote_download :: proc(c: ^Client, s: ^Stage, fail: ^Failure, status, attempts, retries: int, flushed: ^bool) -> Error {
+	if cancel_requested(c.cancel) { return download_cancel_failure(c, fail, status, attempts, retries) }
 	if e := stage_promote(s); e != .None {
 		set_fail(c, fail, .Get_Object, e, status, "", "", attempts, retries)
 		if fail != nil { fail.published = s.pub.outcome == .Published }

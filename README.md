@@ -24,9 +24,34 @@ or headers.
 
 All tests run on loopback: nothing was ever sent to a real S3 service. The largest
 object that they send in parts has 10 MiB and 5 bytes, and the largest that they
-download has 20 MiB and 3 bytes. A cancel does not interrupt a DNS lookup, a
-connection that is being set up or one that is silent. See [what is not
+download has 20 MiB and 3 bytes. See [what is not
 ported](ODIN-MIGRATION.md#not-ported) from the Rust client.
+
+## Cancelling S3 requests
+
+Set `client.cancel = &signal` before using the client, or call
+`s3.client_with_cancel(&client, &signal)` and pass the address of that view
+for one operation. Any thread can call `s3.cancel_request(&signal)`. Keep
+the client and signal alive until the call returns and any reader opened
+with them is closed. A signal stays requested, so use a fresh one for
+the next operation. Destroying a view clears only the view.
+
+The signal interrupts TCP connect, TLS handshake, blocking response reads
+and retry waits. A cancelled request returns `Invalid_Input` with
+`cancelled = true`. A completed answer or definitive verdict can stand
+if it won the race. DNS lookup, TLS key generation and OS trust evaluation
+observe cancellation when they return.
+
+When both a signal and a cancellation callback are set, S3 checks the
+signal first. S3 calls callbacks only on the calling thread at polling
+points. A callback can interrupt requests on joined workers. Use a signal
+to interrupt a request running on the calling thread itself.
+
+A cancelled write may have reached S3. Check the failure's effect before
+retrying it yourself. With a known multipart session, S3 sends one abort
+using its own signal and connect, request and idle limits of at most five
+seconds. Each read can renew the idle deadline. A lost completion answer
+can still leave the commit unknown after a successful abort.
 
 ## Complete listings
 
@@ -75,9 +100,8 @@ not private files of the same user, the call goes on without them. See the
 [design and its limits](docs/migration/soko-resume-download.md).
 
 The client's allocator and its hooks must be safe to use from several threads.
-`cancel` is called only on the thread that made the call. It is noticed
-between chunks, attempts and parts, not while a connection is being opened or
-is silent. See the [design and its limits](docs/migration/soko-parallel-download.md).
+The `cancel` callback runs on the calling thread and can stop in-flight
+range workers when polled. See the [parallel download design](docs/migration/soko-parallel-download.md).
 
 ## Uploads in parts
 
@@ -217,8 +241,8 @@ Joining also fetches bytes that you did not ask for. `gap` (64 KiB), `max_span`
 (8 MiB) and `max_extra` (256 KiB) limit this. `max_bytes` (64 MiB) limits what one
 call fetches; above it the call gives `Limit` and sends nothing. The client must
 outlive the reader and stay where it is. With more than one worker its allocator and
-hooks must allow concurrent use. `cancel` does not interrupt a silent connection. See
-the [design and its limits](docs/migration/soko-pinned-reader.md).
+hooks must allow concurrent use. A client signal also reaches the HEAD
+and the range requests of the reader. See the [pinned reader design](docs/migration/soko-pinned-reader.md).
 
 ## Keeping answers in a directory
 

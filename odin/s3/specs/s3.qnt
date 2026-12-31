@@ -7,6 +7,7 @@ module s3 {
   type Cfg = { op: str, retries: int, allowed: bool, signed: bool }
   // how: see HOWS. tok, more: the answer of an accepted page. fault: what fails in the file
   // system afterwards, "" | "unlink" | "rename" | "both".
+  // act "cancel": the signal is requested between two exchanges.
   type Last = { act: str, how: str, tok: int, more: bool, fault: str }
 
   var cfg: Cfg
@@ -23,11 +24,14 @@ module s3 {
   var phase: str       // "running" | "done"
   var err: str
   var got: str         // what the caller has: "" | "object" | "foreign" (for "list": all keys)
+  var heard: int       // exchanges that had begun when the signal was requested, NOT_YET before
   var last: Last
+
+  pure val NOT_YET = 0 - 1
 
   pure val PAGES = 3
   pure val HOWS = Set("clock", "dial", "cut", "busy", "big", "slow", "gone", "changed",
-    "moved", "same", "trust", "bad", "ok")
+    "moved", "same", "trust", "bad", "stopped", "ok")
 
   // ---- the environment ----------------------------------------------------------
 
@@ -70,6 +74,7 @@ module s3 {
     else if (how == "moved") "Redirect_Refused"
     else if (how == "same") "Not_Modified"
     else if (how == "trust") "Tls_Validation"
+    else if (how == "stopped") "Invalid_Input"
     else if (how == "bad") (if (op == "file") "Precondition_Failed" else "Invalid_Response")
     else "Unavailable"
 
@@ -88,7 +93,7 @@ module s3 {
     cfg' = c,
     request' = if (c.op == "file") "head" else if (c.op == "bytes") "get" else "page",
     tries' = 0, sends' = 0, wait' = 0, status' = 0, wrote' = "", stage' = "none",
-    cleanup' = false, pages' = 0, used' = [], phase' = "running", err' = "", got' = "",
+    heard' = NOT_YET, cleanup' = false, pages' = 0, used' = [], phase' = "running", err' = "", got' = "",
     last' = { act: "init", how: "", tok: 0, more: false, fault: "" },
   }
 
@@ -105,7 +110,7 @@ module s3 {
     phase' = "done", err' = "Policy_Denied",
     cfg' = cfg, request' = request, tries' = tries, sends' = sends, wait' = wait,
     status' = status, wrote' = wrote, stage' = stage, cleanup' = cleanup, pages' = pages,
-    used' = used, got' = got,
+    used' = used, got' = got, heard' = heard,
     last' = { act: "refuse", how: "", tok: 0, more: false, fault: "" },
   }
 
@@ -163,6 +168,7 @@ module s3 {
         else if (pageErr != "") pageErr
         else if (toFile and how == "ok" and renameFails) "File_Io"
         else "",
+      heard' = if (how == "stopped") sends + 1 else heard,
       got' = if (not(success)) "" else if (cfg.op != "file") "object" else body,
       last' = { act: "exchange", how: how, tok: tok, more: more, fault: fault },
     }
@@ -173,11 +179,30 @@ module s3 {
   action exchange(how: str, tok: int, more: bool, fault: str): bool =
     exchangeWith(how, tok, more, fault, allowedOnly, again, sink)
 
+  // The signal is requested during a wait, between two requests of the call, or before the first.
+  // Nothing more is sent. A stage that is there is removed. deaf is a wrong client that goes on.
+  action cancelWith(fault: str, deaf: bool): bool = {
+    val open = stage == "owned"
+    val undoFails = fault == "unlink"
+    all {
+      phase == "running", cfg.allowed, heard == NOT_YET,
+      fault == "" or (undoFails and open),
+      cfg' = cfg, request' = request, tries' = tries, sends' = sends, wait' = if (deaf) wait else 0,
+      status' = if (tries == 0) 0 else status, wrote' = wrote,
+      stage' = if (deaf or not(open)) stage else if (undoFails) "orphaned" else "none",
+      cleanup' = (not(deaf) and undoFails), pages' = pages, used' = used,
+      phase' = if (deaf) "running" else "done", err' = if (deaf) "" else "Invalid_Input", got' = got,
+      heard' = sends,
+      last' = { act: "cancel", how: "", tok: 0, more: false, fault: fault },
+    }
+  }
+  action cancel(fault: str): bool = cancelWith(fault, false)
+
   action rest = all {
     phase == "done",
     cfg' = cfg, request' = request, tries' = tries, sends' = sends, wait' = wait,
     status' = status, wrote' = wrote, stage' = stage, cleanup' = cleanup, pages' = pages,
-    used' = used, phase' = phase, err' = err, got' = got,
+    used' = used, phase' = phase, err' = err, got' = got, heard' = heard,
     last' = { act: "rest", how: "", tok: 0, more: false, fault: "" },
   }
 
@@ -186,7 +211,7 @@ module s3 {
     nondet tok = Set(0, 1, 2, 3).oneOf()  // one more than the page budget leaves room for
     nondet more = Set(true, false).oneOf()
     nondet fault = Set("", "unlink", "rename", "both").oneOf()
-    any { refuse, exchange(how, tok, more, fault), rest }
+    if (how == "stopped" and tok == 0 and more) cancel(fault) else any { refuse, exchange(how, tok, more, fault), rest }
   }
 
   // ---- invariants ---------------------------------------------------------------
@@ -209,6 +234,11 @@ module s3 {
     (Set(301, 304, 404, 412).contains(status) or last.how == "trust" or last.how == "clock")
       implies (phase == "done" and wait == 0)
 
+  // C5: once the signal is requested nothing more is sent or repeated, and the call has failed.
+  val cancel_ends = (heard != NOT_YET) implies and {
+    sends == heard, phase == "done", wait == 0, err == "Invalid_Input", got == "",
+  }
+
   // A finished call has its result or an error, never both, and reports a stage left behind.
   val honest_end = and {
     (phase == "done") implies ((err == "") iff (got == "object")),
@@ -225,7 +255,7 @@ module s3 {
   }
 
   val safe = and {
-    no_right_no_send, bounded, waits, clean_bytes, final_is_final, honest_end, whole_list,
+    no_right_no_send, bounded, waits, clean_bytes, final_is_final, cancel_ends, honest_end, whole_list,
   }
 
   // ---- runs ---------------------------------------------------------------------
@@ -298,7 +328,32 @@ module s3 {
   run list_trust_run = start(C("list", 2)).then(x("trust"))
     .expect(safe and err == "Tls_Validation" and sends == 1)
 
+  run bytes_stopped_run = start(C("bytes", 2)).then(x("busy")).then(x("stopped"))
+    .expect(safe and err == "Invalid_Input" and sends == 2 and tries == 2)
+
+  run bytes_cancel_first_run = start(C("bytes", 2)).then(cancel(""))
+    .expect(safe and err == "Invalid_Input" and sends == 0)
+
+  run bytes_cancel_wait_run = start(C("bytes", 2)).then(x("busy")).then(cancel("")).then(rest)
+    .expect(safe and err == "Invalid_Input" and sends == 1 and status == 503)
+
+  run file_stopped_run = start(C("file", 2)).then(x("ok")).then(x("stopped"))
+    .expect(safe and err == "Invalid_Input" and stage == "none" and sends == 2)
+
+  run file_cancel_wait_run = start(C("file", 2)).then(x("ok")).then(x("cut")).then(cancel("unlink"))
+    .expect(safe and err == "Invalid_Input" and stage == "orphaned" and cleanup and sends == 2)
+
+  run list_cancel_run = start(C("list", 1)).then(page(1)).then(cancel(""))
+    .expect(safe and err == "Invalid_Input" and pages == 1 and sends == 1)
+
   // Wrong rules: the named invariant must fail.
+  run wrong_repeats_stopped_run = start(C("bytes", 2))
+    .then(exchangeWith("stopped", 0, false, "", a => a, (h, s, l) => l > 0, sink))
+    .expect(not(cancel_ends))
+
+  run wrong_deaf_run = start(C("bytes", 2)).then(x("busy")).then(cancelWith("", true)).then(x("ok"))
+    .expect(not(cancel_ends))
+
   run wrong_repeats_412_run = start(C("bytes", 2))
     .then(exchangeWith("changed", 0, false, "", a => a, (h, s, l) => l > 0, sink))
     .expect(not(final_is_final))

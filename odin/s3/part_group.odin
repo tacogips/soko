@@ -34,6 +34,8 @@ Part_Group :: struct {
 	work: proc(group: ^Part_Group, index: u64) -> (counted: u64, out: Part_Failure),
 	mutex: sync.Mutex,
 	stop: bool, // atomic; set under mutex together with failure
+	cut: Cancel, // requested with stop, so that the requests of the other workers end too
+	signal: ^Cancel, // lifetime: &cut, or that of the client if the calling thread does the work
 	state: parts.State, // guarded by mutex until join
 	failure: Part_Failure, // guarded by mutex until join
 }
@@ -114,6 +116,7 @@ give_up :: proc(group: ^Part_Group, event: parts.Event, failure: Part_Failure) {
 	if !parts.advance(&group.state, group.pieces, event, 0) { return }
 	group.failure = failure
 	sync.atomic_store(&group.stop, true)
+	cancel_request(&group.cut)
 }
 
 @(private = "file")
@@ -148,16 +151,17 @@ fetch_part :: proc(group: ^Part_Group, index: u64, part: parts.Part, store: Part
 	}
 	extra := [?]sigv4.Header{{"if-match", group.if_match}, {"range", string(buffer.data[:])}}
 	budget := retry_budget_init(client.retries)
-	for !sync.atomic_load(&group.stop) {
+	for !sync.atomic_load(&group.stop) && !cancel_requested(group.signal) {
 		// lifetime: the attempt borrows the worker's stack sink, gate and headers.
 		sink := Part_Sink{group = group, part = part, store = store}
 		gate := Gate{op = .Get_Object, part = &sink}
 		spec := Request_Spec{
 			op = .Get_Object, method = .GET, target = group.target, extra = extra[:],
-			digest = EMPTY_SHA256_HEX, gate = &gate, max_response = part.length,
+			digest = EMPTY_SHA256_HEX, gate = &gate, max_response = part.length, cancel = group.signal,
 		}
 		response, e := attempt_once(client, &spec, &result.info)
 		result.attempts += 1
+		if result.info.cut { break }
 		if e == .None {
 			if !sink.accepted || sink.written != part.length || response.count != part.length { e = .Invalid_Response }
 			http.response_destroy(&response)
@@ -175,14 +179,16 @@ fetch_part :: proc(group: ^Part_Group, index: u64, part: parts.Part, store: Part
 		code := string(result.info.code[:result.info.code_n])
 		wait, repeat := retry_next(&budget, result.info.kind, result.info.status, code, true)
 		if !repeat { return result }
-		for ms := wait; ms > 0 && !sync.atomic_load(&group.stop); {
+		for ms := wait; ms > 0 && !sync.atomic_load(&group.stop) && !cancel_requested(group.signal); {
 			slice_ms := min(ms, u64(50))
-			client_sleep(client, slice_ms)
+			client_sleep(client, slice_ms, group.signal)
 			ms -= slice_ms
 		}
 		result.retries = budget.used
 	}
-	result.err = .Invalid_Input // first failure or cancellation is already recorded
+	// A worker thread ends here only after the group has stopped: the first cause is recorded and this
+	// one is dropped. On the calling thread it is the cause.
+	result.err, result.cancelled = .Invalid_Input, true
 	return result
 }
 
@@ -216,20 +222,28 @@ Part_Join :: struct {
 	may_borrow: bool, // the calling thread may do the work itself if one worker is enough and there is no cancel
 }
 
+// join_cancelled asks the signal of the client, then the caller's hook. Calling thread only.
+@(private = "file")
+join_cancelled :: proc(group: ^Part_Group, o: Part_Join) -> bool {
+	return cancel_requested(group.client.cancel) || (o.cancel != nil && o.cancel(o.cancel_user))
+}
+
 // join_part_workers returns when every piece is there or the group has stopped, and every worker
 // that was started has been joined.
 @(private)
 join_part_workers :: proc(group: ^Part_Group, o: Part_Join) {
 	count := int(min(u64(o.workers), group.pieces))
 	if o.may_borrow && count == 1 && o.cancel == nil {
+		group.signal = group.client.cancel
 		part_worker({group})
 		return
 	}
+	group.signal = &group.cut
 	workers: [MAX_DOWNLOAD_WORKERS]^thread.Thread
 	started := 0
 	for _ in 0 ..< count {
 		if sync.atomic_load(&group.stop) { break }
-		if o.cancel != nil && o.cancel(o.cancel_user) {
+		if join_cancelled(group, o) {
 			give_up(group, .Stop, {err = .Invalid_Input, cancelled = true})
 			break
 		}
@@ -243,9 +257,9 @@ join_part_workers :: proc(group: ^Part_Group, o: Part_Join) {
 	if started == 0 { give_up(group, .Stop, {err = .Allocation}) }
 	for handle in workers[:started] {
 		// With nothing to ask or to tell, destroy waits for the thread.
-		for (o.cancel != nil || o.tick != nil) && !thread.is_done(handle) {
+		for (o.cancel != nil || o.tick != nil || group.client.cancel != nil) && !thread.is_done(handle) {
 			if o.tick != nil { o.tick(group) }
-			if !sync.atomic_load(&group.stop) && o.cancel != nil && o.cancel(o.cancel_user) {
+			if !sync.atomic_load(&group.stop) && join_cancelled(group, o) {
 				give_up(group, .Stop, {err = .Invalid_Input, cancelled = true})
 			}
 			time.sleep(5 * time.Millisecond)
@@ -260,7 +274,7 @@ join_part_workers :: proc(group: ^Part_Group, o: Part_Join) {
 part_group_end :: proc(group: ^Part_Group, span: parts.Span, fail: ^Failure) -> Error {
 	c := group.client
 	rec := group.failure
-	if rec.cancelled { return download_cancel_failure(c, fail, 0, 0, 0) }
+	if rec.cancelled { return download_cancel_failure(c, fail, rec.info.status, rec.attempts, rec.retries) }
 	if rec.err != .None {
 		info := &rec.info // lifetime: this call owns the copied failure details.
 		e := set_fail(c, fail, .Get_Object, rec.err, info.status,

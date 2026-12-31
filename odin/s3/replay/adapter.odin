@@ -4,6 +4,7 @@ package main
 import q "../../../quint-odin"
 
 MAX_USED :: 3
+NOT_YET :: -1 // Row.heard before the signal is requested
 
 Config :: struct {
 	op:              string,
@@ -19,7 +20,7 @@ Row :: struct {
 	more:                    bool,
 	request, wrote, stage:   string,
 	tries, sends, wait:      int,
-	status, pages:           int,
+	status, pages, heard:    int,
 	cleanup:                 bool,
 	used:                    [MAX_USED]int,
 	n_used:                  int,
@@ -64,7 +65,7 @@ number :: proc(d: ^Decode, v: q.Value, lo, hi: int) -> int {
 decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 	d: Decode
 	r := record(&d, v, "cfg", "request", "tries", "sends", "wait", "status", "wrote", "stage",
-		"cleanup", "pages", "used", "phase", "err", "got", "last")
+		"cleanup", "pages", "used", "heard", "phase", "err", "got", "last")
 	cfg := record(&d, q.field_value(r, "cfg"), "op", "retries", "allowed", "signed")
 	last := record(&d, q.field_value(r, "last"), "act", "how", "tok", "more", "fault")
 	row = Row{
@@ -74,9 +75,9 @@ decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 			allowed = flag(&d, cfg, "allowed"),
 			signed = flag(&d, cfg, "signed"),
 		},
-		act = choice(&d, last, "act", "init", "refuse", "exchange", "rest"),
+		act = choice(&d, last, "act", "init", "refuse", "exchange", "cancel", "rest"),
 		how = choice(&d, last, "how", "", "clock", "dial", "cut", "busy", "big", "slow", "gone",
-			"changed", "moved", "same", "trust", "bad", "ok"),
+			"changed", "moved", "same", "trust", "bad", "stopped", "ok"),
 		fault = choice(&d, last, "fault", "", "unlink", "rename", "both"),
 		tok = number(&d, q.field_value(last, "tok"), 0, 3),
 		more = flag(&d, last, "more"),
@@ -88,12 +89,13 @@ decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 		wait = number(&d, q.field_value(r, "wait"), 0, 100),
 		status = number(&d, q.field_value(r, "status"), 0, 599),
 		pages = number(&d, q.field_value(r, "pages"), 0, 3),
+		heard = number(&d, q.field_value(r, "heard"), NOT_YET, 9),
 		cleanup = flag(&d, r, "cleanup"),
 		phase = choice(&d, r, "phase", "running", "done"),
 		err = choice(&d, r, "err", "", "Policy_Denied", "Clock", "Http_Error", "Not_Found_Bucket",
 			"Not_Found_Object", "Precondition_Failed", "Redirect_Refused", "Not_Modified",
 			"Tls_Validation", "Invalid_Response", "Unavailable", "Page_Missing_Token",
-			"Page_Cycle", "Page_Budget", "File_Io"),
+			"Page_Cycle", "Page_Budget", "File_Io", "Invalid_Input"),
 		got = choice(&d, r, "got", "", "object", "foreign"),
 	}
 	used, err := q.expect_list(q.field_value(r, "used"))
@@ -101,6 +103,7 @@ decode :: proc(v: q.Value) -> (row: Row, ok: bool) {
 	for item, i in used { row.used[i] = number(&d, item, 1, 3) }
 	row.n_used = len(used)
 	d.bad ||= (row.act == "exchange") != (row.how != "")
-	d.bad ||= row.act != "exchange" && (row.tok != 0 || row.more || row.fault != "")
+	d.bad ||= row.act != "exchange" && (row.tok != 0 || row.more)
+	d.bad ||= row.fault != "" && row.act != "exchange" && (row.act != "cancel" || row.fault != "unlink")
 	return row, !d.bad
 }

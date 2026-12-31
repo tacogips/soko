@@ -180,13 +180,21 @@ module upload {
     if (s.phase != "ready" or not(s.authorized) or s.mode != "multi") no(s)
     else yes(startRequest({ ...s, phase: "creating" }))
 
-  pure def tCreateResult(s: State, res: str): Out =
-    if (s.phase != "creating") no(s)
+  // cut: the caller's signal ended this request. Nothing was sent ("local"), or the outcome is
+  // open ("lost"). It has no other result: a complete answer is not cut.
+  pure def cutOk(res: str, cut: bool): bool = not(cut) or res == "local" or res == "lost"
+  pure def heard(s: State, cut: bool): State = if (cut) { ...s, cancelled: true } else s
+  pure def causeOf(cut: bool, otherwise: str): str = if (cut) "cancelled" else otherwise
+
+  pure def tCreateResult(before: State, res: str, cut: bool): Out = {
+    val s = heard(before, cut)
+    if (s.phase != "creating" or not(cutOk(res, cut))) no(before)
     else if (res == "ok") yes(afterArm({ ...s, session: "armed", phase: "parts" }))
     else if (res == "retryable") yes(retryOrFail(s))
     else if (res == "rejected") yes(failWith(s, "rejected", "none"))
-    else if (res == "local") yes(failWith(s, "local", "none"))
-    else yes(failWith({ ...s, session: "unknown" }, "ambiguous", "session_unknown"))
+    else if (res == "local") yes(failWith(s, causeOf(cut, "local"), "none"))
+    else yes(failWith({ ...s, session: "unknown" }, causeOf(cut, "ambiguous"), "session_unknown"))
+  }
 
   pure def tDispatch(s: State, i: int, n: int, eof: bool, carryNext: bool): Out =
     if (s.phase != "parts" or s.failed or s.cancelled or s.session != "armed" or s.eof_seen) no(s)
@@ -275,27 +283,27 @@ module upload {
     else if (s.acked_n != s.issued_n or s.completes != 0) no(s)
     else yes(startRequest({ ...s, phase: "completing", completes: 1 }))
 
-  pure def tCompleteResult(before: State, res: str): Out = {
-    val s = noteWrite(before, res)
-    if (s.phase != "completing") no(before)
+  pure def tCompleteResult(before: State, res: str, cut: bool): Out = {
+    val s = noteWrite(heard(before, cut), res)
+    if (s.phase != "completing" or not(cutOk(res, cut))) no(before)
     else if (res == "ok") yes({ ...s, phase: "succeeded", effect: "committed", session: "disarmed" })
     else if (res == "retryable" and s.cancelled) yes(failWith(s, "cancelled", quiet(s)))
     else if (res == "retryable" and s.req_retries < RETRIES)
       yes({ ...s, req_retries: s.req_retries + 1, attempts: s.attempts + 1, completes: s.completes + 1 })
     else if (res == "retryable") yes(failWith(s, "exhausted", quiet(s)))
     else if (res == "rejected") yes(failWith(s, "rejected", quiet(s)))
-    else if (res == "local") yes(failWith(s, "local", quiet(s)))
-    else yes(failWith(s, "ambiguous", "commit_unknown"))
+    else if (res == "local") yes(failWith(s, causeOf(cut, "local"), quiet(s)))
+    else yes(failWith(s, causeOf(cut, "ambiguous"), "commit_unknown"))
   }
 
-  pure def tSingleResult(before: State, res: str): Out = {
-    val s = noteWrite(before, res)
-    if (s.phase != "single_put") no(before)
+  pure def tSingleResult(before: State, res: str, cut: bool): Out = {
+    val s = noteWrite(heard(before, cut), res)
+    if (s.phase != "single_put" or not(cutOk(res, cut))) no(before)
     else if (res == "ok") yes({ ...s, phase: "succeeded", effect: "committed" })
     else if (res == "retryable") yes(retryOrFail(s))
     else if (res == "rejected") yes(failWith(s, "rejected", quiet(s)))
-    else if (res == "local") yes(failWith(s, "local", quiet(s)))
-    else yes(failWith(s, "ambiguous", "commit_unknown"))
+    else if (res == "local") yes(failWith(s, causeOf(cut, "local"), quiet(s)))
+    else yes(failWith(s, causeOf(cut, "ambiguous"), "commit_unknown"))
   }
 
   pure def tAbortResult(s: State, res: str): Out =
@@ -313,7 +321,7 @@ module upload {
     else if (o == "authorize") tAuthorize(s, flag)
     else if (o == "probe") tProbe(s, flag)
     else if (o == "begin_create") tBeginCreate(s)
-    else if (o == "create_result") tCreateResult(s, res)
+    else if (o == "create_result") tCreateResult(s, res, flag)
     else if (o == "dispatch") tDispatch(s, i, n, flag, flag2)
     else if (o == "end_input") tEndInput(s)
     else if (o == "source_check") tSourceCheck(s, flag)
@@ -325,8 +333,8 @@ module upload {
     else if (o == "cancel") tCancel(s, flag)
     else if (o == "commit_local") tCommitLocal(s)
     else if (o == "begin_complete") tBeginComplete(s)
-    else if (o == "complete_result") tCompleteResult(s, res)
-    else if (o == "single_result") tSingleResult(s, res)
+    else if (o == "complete_result") tCompleteResult(s, res, flag)
+    else if (o == "single_result") tSingleResult(s, res, flag)
     else if (o == "abort_result") tAbortResult(s, res)
     else no(s)
 
@@ -409,9 +417,9 @@ module upload {
     nondet eof = BOOLS.oneOf()
     advance("probe", 0, 0, eof, false, "ok", "none")
   }
-  action stepCreateResult = {
-    nondet res = RESULTS.oneOf()
-    advance("create_result", 0, 0, false, false, res, "none")
+  action stepCut(o: str): bool = {
+    nondet res = Set("lost", "local").oneOf()
+    advance(o, 0, 0, true, false, res, "none")
   }
   action stepDispatch = {
     nondet i = 1.to(MAXP).oneOf()
@@ -451,7 +459,10 @@ module upload {
     stepAuthorize,
     stepProbe,
     stepPlain("begin_create"),
-    stepCreateResult,
+    stepResult("create_result"),
+    stepCut("create_result"),
+    stepCut("complete_result"),
+    stepCut("single_result"),
     stepDispatch,
     stepPlain("end_input"),
     stepSourceCheck,
@@ -543,7 +554,23 @@ module upload {
     identities(s), budgets(s), permission(s), ownership(s), evidence(s), outcome(s), writing(s)
   }
 
-  val safe = isSafe(st)
+  // A request that the signal ended is the last one but for the abort: it is never repeated, never a
+  // success, and its effect is what may have been sent. Read from the recorded inputs, so it does not
+  // trust the transition.
+  val cut_is_final = {
+    val cut = in_flag and Set("create_result", "complete_result", "single_result").contains(op)
+    not(cut) or and {
+      st.failed, st.cancelled, st.cause == "cancelled",
+      st.phase == (if (op == "complete_result") "aborting" else "failed"),
+      in_res == "lost" implies st.effect == (if (op == "create_result") "session_unknown" else "commit_unknown"),
+      (in_res == "local" and st.write != "unknown") implies st.effect == "none",
+    }
+  }
+
+  // An upload that ends without success has closed its session with one abort.
+  val session_is_closed = st.phase == "failed" and st.session == "disarmed" and st.effect != "committed" implies st.aborts == 1
+
+  val safe = isSafe(st) and cut_is_final and session_is_closed
 
   // ------------------------------------------------------------ run helpers
 
@@ -856,6 +883,39 @@ module upload {
       .then(resu("complete_result", "retryable")).then(resu("complete_result", "ok"))
       .expect(safe and st.phase == "succeeded" and st.effect == "committed" and st.write == "committed")
 
+  // ---- the signal ends a request
+
+  action cut(o: str, r: str): bool = advance(o, 0, 0, true, false, r, "none")
+
+  run cut_create_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(cut("create_result", "lost"))
+    .expect(safe and st.cause == "cancelled" and st.effect == "session_unknown" and st.aborts == 0)
+
+  run cut_create_unsent_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(cut("create_result", "local"))
+    .expect(safe and st.cause == "cancelled" and st.effect == "none" and st.session == "none")
+
+  // The answer of the completion is lost: the effect is as open as without a signal, and the abort is sent.
+  run cut_complete_run =
+    start(FILE3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 1)).then(part("part_ack", 2))
+      .then(check(true)).then(plain("begin_complete")).then(cut("complete_result", "lost"))
+      .then(resu("abort_result", "ok"))
+      .expect(safe and st.cause == "cancelled" and st.effect == "commit_unknown" and st.completes == 1 and st.abort == "succeeded")
+
+  // Nothing of the second completion was sent, but the first may have worked.
+  run cut_complete_unsent_run =
+    start(ONLY3)
+      .then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+      .then(disp(1, 2, false, false)).then(disp(2, 1, true, false))
+      .then(part("part_ack", 2)).then(part("part_ack", 1))
+      .then(check(true)).then(plain("begin_complete"))
+      .then(resu("complete_result", "retryable")).then(cut("complete_result", "local")).then(resu("abort_result", "ok"))
+      .expect(safe and st.cause == "cancelled" and st.effect == "commit_unknown" and st.completes == 2)
+
+  run cut_single_run = start(SINGLE).then(authz(true)).then(probe(true)).then(cut("single_result", "lost"))
+    .expect(safe and st.phase == "failed" and st.cause == "cancelled" and st.effect == "commit_unknown")
+
   // ------------------------------------------------------------ wrong rules
 
   // One wrong step after right ones; each breaks one line of the named group.
@@ -972,4 +1032,17 @@ module upload {
   run wrong_acked_forgotten_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
     .then(disp(1, 2, false, false)).then(part("part_ack", 1))
     .then(bent({ ...st, acked_bytes: 0 })).expect(not(writing(st)))
+
+  // A signal ends a request; `bentCut` keeps the input and bends the outcome.
+  action bentCut(o: str, r: str, s: State): bool = all {
+    st' = s, op' = o, in_part' = 0, in_n' = 0, in_flag' = true, in_flag2' = false, in_res' = r, in_cause' = "none"
+  }
+  run wrong_cut_repeats_run = start(SINGLE).then(authz(true)).then(probe(true))
+    .then(bentCut("single_result", "lost", { ...st, req_retries: 1, attempts: 2 })).expect(isSafe(st) and not(cut_is_final))
+  run wrong_cut_claims_nothing_run = start(SINGLE).then(authz(true)).then(probe(true))
+    .then(bentCut("single_result", "lost", { ...st, failed: true, cancelled: true, cause: "cancelled", phase: "failed" }))
+    .expect(isSafe(st) and not(cut_is_final))
+  run wrong_cut_skips_abort_run = start(FILE5).then(authz(true)).then(plain("begin_create")).then(resu("create_result", "ok"))
+    .then(bent({ ...st, failed: true, cancelled: true, cause: "cancelled", phase: "failed", session: "disarmed" }))
+    .expect(isSafe(st) and not(session_is_closed))
 }

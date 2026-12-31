@@ -29,6 +29,7 @@ Mutation :: enum {
 	All_Rights, // the client gets every capability
 	Removal_Works, // the failing removal is not armed
 	Wrong_Token, // the server gives another next token
+	Unheard, // the signal is never requested
 }
 
 // Server stands for everything around the client: clock, sleep, network and file system. It
@@ -40,6 +41,7 @@ Server :: struct {
 	mutation: Mutation,
 	dir:      string, // holds the destination and the stage, nothing else
 	fault:    s3.Stage_Fault,
+	signal:   s3.Cancel, // lifetime: the client borrows it until its call has returned
 	stage_fd: posix.FD, // the newest stage; the client owns it
 	second:   i64, // the last clock reading
 	slept:    u64, // since the last exchange
@@ -99,6 +101,14 @@ arm :: proc(s: ^Server, fault: string) {
 	s.fault.deny_cleanup = (fault == "unlink" || fault == "both") && s.mutation != .Removal_Works
 	s.fault.point = .Rename if fault == "rename" || fault == "both" else .None
 	s.fault.remaining = 1
+}
+
+// hear requests the signal if the next state of the trace is a cancel.
+hear :: proc(s: ^Server) {
+	if s.at + 1 >= len(s.rows) || s.rows[s.at + 1].act != "cancel" { return }
+	s.at += 1
+	arm(s, s.rows[s.at].fault)
+	if s.mutation != .Unheard { s3.cancel_request(&s.signal) }
 }
 
 sleep :: proc(user: rawptr, ms: u64) {
@@ -309,6 +319,9 @@ transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> 
 		f = {err = .Connect, phase = .Dial}
 	case "trust":
 		f = {err = .Tls_Validation, phase = .Handshake}
+	case "stopped":
+		if s.mutation != .Unheard { s3.cancel_request(&s.signal) }
+		f = {err = .Cancelled, phase = .Dial}
 	case:
 		resp, f = deliver(s, req, row, allocator)
 	}
@@ -316,5 +329,6 @@ transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> 
 	wrote := ""
 	if text != "" { wrote = "object" if strings.has_prefix(OBJECT, text) else "foreign" }
 	if wrote != row.wrote { miss(s, "wrote") }
+	hear(s)
 	return
 }

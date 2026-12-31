@@ -94,6 +94,7 @@ Mp :: struct {
 	size:         u64, // of a file or of bytes
 	src_eof:      bool,
 	cancel_seen:  bool,
+	cut:          Cancel, // requested with cancel_seen, so that the parts on their way end too
 	threads:      [MAX_UPLOAD_CONCURRENCY]^thread.Thread,
 	started:      int,
 	commit:       Commit_Evidence,
@@ -181,12 +182,13 @@ failed_now :: proc(m: ^Mp) -> bool {
 @(private)
 poll_cancel :: proc(m: ^Mp, idle := false) -> bool {
 	if !m.cancel_seen {
-		if m.opts.cancel == nil { return false }
-		if !m.opts.cancel(m.opts.cancel_user) { return false }
+		asked := cancel_requested(m.cl.cancel) || (m.opts.cancel != nil && m.opts.cancel(m.opts.cancel_user))
+		if !asked { return false }
 		m.cancel_seen = true
 		sync.mutex_lock(&m.mu)
 		ctl_apply(&m.ctl, Ctl_Event{op = .Cancel, flag = idle})
 		rec_locked(m, .Invalid_Input, m.stage, 0, 0, 0, 0)
+		cancel_request(&m.cut) // after the controller has failed, so a part that is cut is no first cause
 		sync.mutex_unlock(&m.mu)
 		return true
 	}
@@ -234,7 +236,7 @@ report_acked :: proc(m: ^Mp) {
 @(private = "file")
 wait_done :: proc(m: ^Mp) {
 	if m.meter.call != nil && m.ctl.acked_bytes != m.heard_acked { return }
-	if m.opts.cancel != nil {
+	if m.opts.cancel != nil || m.cl.cancel != nil {
 		_ = sync.cond_wait_with_timeout(&m.done, &m.mu, 5 * time.Millisecond)
 	} else {
 		sync.cond_wait(&m.done, &m.mu)
@@ -701,7 +703,7 @@ upload_impl :: proc(
 	defer mp_destroy(&m)
 
 	// Cancellation is polled before any source access.
-	if opts.cancel != nil && opts.cancel(opts.cancel_user) {
+	if cancel_requested(cl.cancel) || (opts.cancel != nil && opts.cancel(opts.cancel_user)) {
 		return {}, Upload_Failure{err = .Invalid_Input, stage = .Validate, cancelled = true}
 	}
 

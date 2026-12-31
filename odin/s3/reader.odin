@@ -90,7 +90,7 @@ reader_open :: proc(
 	if n.workers < 1 || n.workers > MAX_DOWNLOAD_WORKERS || n.max_bytes > u64(max(int)) {
 		return reader_fail(c, fail, .Invalid_Input)
 	}
-	if n.cancel != nil && n.cancel(n.user) { return download_cancel_failure(c, fail, 0, 0, 0) }
+	if cancel_requested(c.cancel) || (n.cancel != nil && n.cancel(n.user)) { return download_cancel_failure(c, fail, 0, 0, 0) }
 
 	opened := false
 	defer if !opened { reader_close(&n) } // a local: success moves it into r
@@ -135,7 +135,9 @@ reader_ready :: proc(r: ^Reader, fail: ^Failure) -> Error {
 		}
 		return .Invalid_Input
 	}
-	return authorize(r.client, .Get_Object, fail)
+	if e := authorize(r.client, .Get_Object, fail); e != .None { return e }
+	if cancel_requested(r.client.cancel) { return download_cancel_failure(r.client, fail, 0, 0, 0) }
+	return .None
 }
 
 @(private = "file")

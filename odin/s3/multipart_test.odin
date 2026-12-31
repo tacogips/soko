@@ -2354,15 +2354,18 @@ test_plan_core_rejects_degenerate_limits :: proc(t: ^testing.T) {
 
 // ---- Descriptors are never leaked ------------------------------------------
 
-// open_fds counts the open descriptors of the process. Other tests run
-// concurrently and hold a few, so callers compare large repeated runs against
-// a small tolerance: a leak of one descriptor per upload grows without bound.
+@(private = "file")
+S_IFSOCK :: u16(0o140000)
+
+// These uploads use a transport hook and open only files. Other tests run
+// concurrently, so allow for a few extra file descriptors.
+// test_cancel_leaves_nothing counts sockets used by real requests.
 @(private = "file")
 open_fds :: proc() -> int {
 	n := 0
 	st: Stat
 	for fd in 3 ..< 1024 {
-		if sys_fstat(libc.int(fd), &st) == 0 { n += 1 }
+		if sys_fstat(libc.int(fd), &st) == 0 && st.mode & S_IFMT != S_IFSOCK { n += 1 }
 	}
 	return n
 }

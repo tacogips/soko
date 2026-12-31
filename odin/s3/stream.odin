@@ -203,7 +203,7 @@ get_object_stream :: proc(
 	if e != .None {
 		if fail != nil { // set_fail has cleared these
 			fail.delivered = sink.state.delivered
-			fail.cancelled = sink.state.stopped
+			fail.cancelled ||= sink.state.stopped
 		}
 		return {}, e
 	}

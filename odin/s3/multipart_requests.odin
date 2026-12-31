@@ -66,11 +66,12 @@ run_part :: proc(m: ^Mp, s: ^Slot) {
 	defer delete(uri, cl.allocator)
 	t := part_target(m, uri)
 	attempts, retries, status := 0, 0, 0
+	signal := &m.cut if m.threaded else cl.cancel // without workers nobody would request cut
 	for {
 		g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
 		spec := Request_Spec{
 			op = .Put_Object, method = .PUT, target = t, source = body,
-			digest = string(hex[:]), gate = &g,
+			digest = string(hex[:]), gate = &g, cancel = signal,
 		}
 		info: Attempt_Info
 		attempts += 1
@@ -95,13 +96,17 @@ run_part :: proc(m: ^Mp, s: ^Slot) {
 				err = .Invalid_Response
 				res = .Rejected
 			}
+		} else if info.cut {
+			if !m.threaded { poll_cancel(m) } // else the coordinator has recorded the cancel before cut
+			finish_part_fail(m, s, e, .Local, status, attempts, retries)
+			return
 		} else {
 			res = classify(e, info, .Part)
 		}
 		if res == .Retryable {
 			if ctl_do(m, Ctl_Event{op = .Part_Retry, part = s.part}) {
 				retries += 1
-				client_sleep(cl, backoff_ms(retries - 1))
+				client_sleep(cl, backoff_ms(retries - 1), signal)
 				// Only the coordinator may call the cancellation hook; a worker
 				// observes cancellation and sibling failures through the
 				// controller. Either stops the retry before another PUT.
@@ -130,7 +135,15 @@ as_header_pairs_of :: proc(r: ^http.Response) -> []Header_Pair {
 // sleep_retry waits before the next attempt of a non-part request.
 @(private = "file")
 sleep_retry :: proc(m: ^Mp) {
-	client_sleep(m.cl, backoff_ms(m.ctl.req_retries - 1))
+	client_sleep(m.cl, backoff_ms(m.ctl.req_retries - 1), m.cl.cancel)
+}
+
+// cut_result is what a request that the signal ended may have done. The outcome is open once a byte
+// may have left. classify does not see it: it takes Invalid_Input for a request that was not sent.
+@(private = "file")
+cut_result :: proc(m: ^Mp, info: ^Attempt_Info) -> Xfer_Result {
+	m.cancel_seen = true
+	return .Lost if info.reached else .Local
 }
 
 @(private = "file")
@@ -175,7 +188,7 @@ do_single :: proc(m: ^Mp, body: []u8) {
 				m.single.sha256 = hex
 			}
 		} else {
-			res = classify(e, info, .Single)
+			res = cut_result(m, &info) if info.cut else classify(e, info, .Single)
 			if m.opts.create_only { m.refusal = refusal_of_failure(&info) }
 		}
 		res, err = refused(m.refusal, res, err)
@@ -186,7 +199,7 @@ do_single :: proc(m: ^Mp, body: []u8) {
 		}
 		// Cancellation is observed before a retry is authorized.
 		if res == .Retryable { poll_cancel(m) }
-		ctl_do(m, Ctl_Event{op = .Single_Result, res = res})
+		ctl_do(m, Ctl_Event{op = .Single_Result, res = res, flag = info.cut})
 		sync.mutex_lock(&m.mu)
 		again := res == .Retryable && m.ctl.phase == .Single_Put
 		sync.mutex_unlock(&m.mu)
@@ -232,7 +245,7 @@ do_create :: proc(m: ^Mp) -> bool {
 			ev, res, err = eval_create(cl, &resp, m.bucket, m.key, m.base.uri)
 			http.response_destroy(&resp)
 		} else {
-			res = classify(e, info, .Create)
+			res = cut_result(m, &info) if info.cut else classify(e, info, .Create)
 		}
 		if res == .Ok {
 			m.ev = ev
@@ -240,7 +253,7 @@ do_create :: proc(m: ^Mp) -> bool {
 		}
 		// Cancellation is observed before a retry is authorized.
 		if res == .Retryable { poll_cancel(m) }
-		ctl_do(m, Ctl_Event{op = .Create_Result, res = res})
+		ctl_do(m, Ctl_Event{op = .Create_Result, res = res, flag = info.cut})
 		sync.mutex_lock(&m.mu)
 		again := res == .Retryable && m.ctl.phase == .Creating
 		armed := m.ctl.session == .Armed
@@ -300,7 +313,7 @@ do_complete :: proc(m: ^Mp) {
 			if res == .Ok && err == .None { m.commit = ev }
 			if m.opts.create_only { m.refusal = ev.refusal }
 		} else {
-			res = classify(e, info, .Complete)
+			res = cut_result(m, &info) if info.cut else classify(e, info, .Complete)
 			if m.opts.create_only { m.refusal = refusal_of_failure(&info) }
 		}
 		res, err = refused(m.refusal, res, err)
@@ -313,7 +326,7 @@ do_complete :: proc(m: ^Mp) {
 		// A definitive rejection leaves nothing pending: observe cancellation
 		// before the retry is authorized.
 		if res == .Retryable { poll_cancel(m) }
-		ctl_do(m, Ctl_Event{op = .Complete_Result, res = res})
+		ctl_do(m, Ctl_Event{op = .Complete_Result, res = res, flag = info.cut})
 		sync.mutex_lock(&m.mu)
 		again := res == .Retryable && m.ctl.phase == .Completing
 		sync.mutex_unlock(&m.mu)
@@ -348,8 +361,10 @@ do_abort :: proc(m: ^Mp) {
 	}
 	t := part_target(m, m.ev.abort_uri)
 	g := Gate{op = .Put_Object, max_memory = ERROR_BODY_CAP}
+	own: Cancel // lifetime: this frame, through the exchange. Nobody requests it: that of the client would stop the abort
 	spec := Request_Spec{
 		op = .Put_Object, method = .DELETE, target = t, digest = EMPTY_SHA256_HEX, gate = &g,
+		cancel = &own, limit = ABORT_LIMIT if m.cancel_seen || cl.cancel != nil else 0,
 	}
 	info: Attempt_Info
 	resp, e := run_once(cl, &spec, &info)

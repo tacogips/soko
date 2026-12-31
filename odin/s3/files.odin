@@ -250,16 +250,16 @@ stage_length :: proc(stage: ^Stage) -> (u64, Error) {
 }
 
 // The caller has checked the stage length. It owns the descriptor throughout
-// the read. Invalid_Input signals cancellation.
+// the read and keeps the signal and options alive. Invalid_Input signals cancellation.
 @(private)
-stage_sha256 :: proc(stage: ^Stage, length: u64, opts: ^Parallel_Options) -> ([64]u8, Error) {
+stage_sha256 :: proc(stage: ^Stage, length: u64, opts: ^Parallel_Options, cancel: ^Cancel = nil) -> ([64]u8, Error) {
 	buffer: [SCRATCH_BYTES]u8
 	hash: sigv4.Sha256
 	sigv4.sha256_init(&hash)
 	next_poll: u64
 	for offset := u64(0); offset < length; {
 		if offset >= next_poll {
-			if download_cancelled(opts) { return {}, .Invalid_Input }
+			if cancel_requested(cancel) || download_cancelled(nil, opts) { return {}, .Invalid_Input }
 			next_poll = offset + (1 << 20)
 		}
 		count := min(u64(len(buffer)), length - offset, next_poll - offset)

@@ -92,7 +92,7 @@ never changes. `reader_fetch` (`reader.odin`) takes one buffer for each span on 
 a `Part_Group` whose pieces are the spans. They differ in length, so `Finish` counts 1 for each, and
 `parts.complete` is asked about a span of as many bytes as there are requests. A repeat begins at byte 0 of
 the buffer. The buffers move into `Ranges`, to the caller or into the reader only after every join.
-If one worker is enough and there is no `cancel`, the calling thread does the work itself.
+If one reader worker is enough and there is no cancellation callback, the calling thread does the work itself and passes the client signal to HTTP. The coordinator passes an owned group signal to threaded range requests and requests it after recording the first stop cause.
 
 `replay_reader` runs each trace of `specs/reader.qnt` as the life of one reader. It has its own table of the
 calls and refuses a trace that states other ranges or requests.
@@ -156,6 +156,16 @@ call of the hook was told only when the next one ended, unless a `cancel` hook w
 `replay_bytes` answers a request only when exactly those wait that the trace says and the hook
 has heard exactly what it says. After a failed part it waits until the worker frees the URI of
 that part, which happens after the client has recorded the failure.
+
+## Request cancellation
+
+`run` checks the effective signal before the next attempt and passes it in
+`http.Limits` for every exchange. It records write evidence before reporting
+a cut request. A signal requested during a retry wait prevents the reserved
+repeat from counting as an attempt or a retry. With a client signal, wait
+slices are at most 10 ms. Successful HTTP responses and definitive errors
+that settled first keep their verdict. The file stage checks the signal
+during whole-file digest and again before publication.
 
 ## Files
 

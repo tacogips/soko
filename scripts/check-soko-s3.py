@@ -29,6 +29,16 @@ def package_tests(mode, out):
             "odin", "test", str(package), "-vet", f"-o:{mode}", "-keep-executable",
             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{binary}", env=dict(os.environ, RAVEN_OUTPUT_DIR=scratch),
         )
+        # Counts descriptors and threads of the whole process, so it runs alone.
+        run(
+            str(binary), "-tests:s3.test_cancel_leaves_nothing",
+            env=dict(os.environ, RAVEN_OUTPUT_DIR=scratch, S3_CANCEL_LEAKS="1"),
+        )
+        # Measure cancellation without the other package tests running beside it.
+        run(
+            str(binary), "-tests:s3.test_cancel_is_prompt",
+            env=dict(os.environ, RAVEN_OUTPUT_DIR=scratch, S3_CANCEL_ALONE="1"),
+        )
 
 
 def tls_fixture(mode, out):

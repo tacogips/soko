@@ -17,6 +17,7 @@ RUNS := [?]string {
 	"idle_cancel_complete_run", "cancel_retryable_complete_run", "cancel_commit_wins_run", "serial_probe_run",
 	"end_input_run", "read_failed_run", "bad_reader_run", "only_exists_run", "only_own_run", "only_spent_run",
 	"only_cancel_run", "only_single_run", "only_made_run", "bytes_run",
+	"cut_create_run", "cut_create_unsent_run", "cut_complete_run", "cut_complete_unsent_run", "cut_single_run",
 }
 
 load :: proc(t: ^testing.T, name: string) -> string {
@@ -105,6 +106,11 @@ no_retries :: proc(s: ^State, act: Action) -> bool {
 	return ok && apply_init(s, cfg)
 }
 
+// The controller is not told that the signal ended the request.
+cut_is_plain :: proc(s: ^State, act: Action) -> bool {
+	return swapped(s, act, proc(ev: ^s3.Ctl_Event) { if ev.op == .Complete_Result { ev.flag = false } })
+}
+
 // Every part is counted twice.
 acked_twice :: proc(s: ^State, act: Action) -> bool {
 	before := s.c.acked_bytes
@@ -134,6 +140,7 @@ test_wrong_executors_are_caught :: proc(t: ^testing.T) {
 		{"no_retries", "retry_run", no_retries, apply_step, 3, "phase"},
 		{"abort_is_done", "abort_failed_run", apply_init, abort_is_done, 11, "abort"},
 		{"acked_twice", "reverse_run", apply_init, acked_twice, 6, "acked_bytes"},
+		{"cut_is_plain", "cut_complete_run", apply_init, cut_is_plain, 10, "cause"},
 		{"not_create_only", "only_own_run", not_create_only, apply_step, 0, "create_only"},
 	}
 	for c in cases {

@@ -24,7 +24,7 @@ Pages of 3/3/1 objects under a prefix and eight objects without one are in `test
 ## Supplemental trust and parallel downloads
 
 `mise run --jobs 2 verify:soko-s3` runs the native tests of this package and
-four loopback TLS cases. The [slice design](../../docs/migration/port-soko-s3.md)
+five loopback TLS cases. The [slice design](../../docs/migration/port-soko-s3.md)
 lists the mutation controls of this part.
 
 - `test_ca_bundle_validation` covers valid PEM and file input, malformed or empty bundles, mixed block labels, ambiguous config and file bounds.
@@ -33,6 +33,9 @@ lists the mutation controls of this part.
 - `tests/s3_tls` checks that only the peer with the configured CA and matching host receives an HTTP request.
 - `test_parallel_download_transfer` covers out-of-order writes, the worker cap, the wire precondition, signed and anonymous requests, digest verification, small objects and a conditional 304.
 - `test_parallel_download_retry_and_rollback` covers per-part retries, rollback of a full-length but incomplete stage, changed tags, ignored or invalid ranges, missing objects, digest mismatch and cancellation during streaming or backoff.
+- `cancel_test.odin` checks signal forwarding, retry and publication, loopback cancellation during connect, TLS and range requests, and multipart effects and aborts. `verify:soko-s3` checks cancellation on the second dial with supplemental TLS trust.
+- `verify:soko-s3` runs `test_cancel_leaves_nothing` alone with `S3_CANCEL_LEAKS=1` so its process-wide descriptor and thread counts cover only its own cases.
+- `verify:soko-s3` runs `test_cancel_is_prompt` alone with `S3_CANCEL_ALONE=1` to measure five cancellation samples per mode without contention from other package tests. It measures scheduler lateness before and after each batch and requires a median below 100 ms for every measured mode.
 - `test_stage_digest_of_a_long_file` reads a stage of more than 2 MiB back: every block counts, cancel is asked for each 1 MiB, and a short file is an error.
 - `test_parallel_download_validation` checks invalid options and immediate cancellation before the HEAD, and the byte limit before the GET.
 

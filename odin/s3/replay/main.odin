@@ -139,12 +139,14 @@ replay_rows :: proc(rows: []Row, mutation: Mutation) -> (field: string, at: int)
 	if s3.client_init(&c, cfg, hooks) != .None { return "client", 0 }
 	defer s3.client_destroy(&c)
 	c.stage_fault = &s.fault // lifetime: `s` outlives the client
+	c.cancel = &s.signal // lifetime: `s` outlives the client
+	hear(&s) // the signal may come before the call
 
 	call := make_call(&c, start.op, dest)
 	defer call_destroy(&call, &c)
 	check_end(&s, &call, dest)
 	if s.field != "" { return s.field, s.at }
-	for row, i in rows { if row.act == "exchange" && i > s.at { return "sends", i } }
+	for row, i in rows { if (row.act == "exchange" || row.act == "cancel") && i > s.at { return "sends", i } }
 	return "", 0
 }
 
@@ -167,7 +169,7 @@ read_rows :: proc(path: string) -> (rows: []Row, problem: string, at: int) {
 		case "refuse":
 			prev.act, prev.phase, prev.err = "refuse", "done", "Policy_Denied"
 			if i != 1 || row.cfg.allowed || row != prev { return nil, "state", i }
-		case "exchange":
+		case "exchange", "cancel":
 			if prev.phase != "running" || !row.cfg.allowed { return nil, "state", i }
 		}
 		// A row outlives the trace: choice returned constants, so nothing is borrowed from it.
@@ -175,7 +177,7 @@ read_rows :: proc(path: string) -> (rows: []Row, problem: string, at: int) {
 	}
 	first := out[0]
 	request := "head" if first.cfg.op == "file" else "get" if first.cfg.op == "bytes" else "page"
-	if first != (Row{cfg = first.cfg, act = "init", request = request, stage = "none", phase = "running"}) {
+	if first != (Row{cfg = first.cfg, act = "init", request = request, stage = "none", heard = NOT_YET, phase = "running"}) {
 		return nil, "initial state", 0
 	}
 	return out, "", 0

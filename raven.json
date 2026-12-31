@@ -11,7 +11,7 @@
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^(no_data_sync|no_ancestor_sync|early_success|hidden_failure)_run$"}
     ],
     "odin/s3/multipart/upload.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|bytes|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made)_run$", "verify": ["safe"]},
+      {"samples": 1000, "traces": 300, "steps": 20, "seed": 12345, "runs": "^(single|carry|reverse|bytes|cap|overflow|denied|changed|retry|exhausted|cancel|lost_create|lost_complete|abort_failed|commit_local|commit_local_single|idle_cancel_create|idle_cancel_single|idle_cancel_complete|cancel_retryable_complete|cancel_commit_wins|serial_probe|end_input|read_failed|bad_reader|only_exists|only_own|only_spent|only_cancel|only_single|only_made|cut_create|cut_create_unsent|cut_complete|cut_complete_unsent|cut_single)_run$", "verify": ["safe"]},
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_[a-z_]+_run$"}
     ],
     "odin/s3/specs/batch.qnt": [
@@ -55,8 +55,8 @@
       {"samples": 1, "steps": 20, "seed": 12345, "runs": "^wrong_(blind|nameless|stuck|forgets)_run$"}
     ],
     "odin/s3/specs/s3.qnt": [
-      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)?run$", "verify": ["safe"]},
-      {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats_412|any_head|endless|unchecked)_run$"}
+      {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(bytes|file|list|denied)_([a-z]+_)*run$", "verify": ["safe"]},
+      {"samples": 1, "steps": 12, "seed": 12345, "runs": "^wrong_(repeats_412|repeats_stopped|deaf|any_head|endless|unchecked)_run$"}
     ],
     "odin/s3/specs/stream.qnt": [
       {"samples": 1000, "traces": 300, "steps": 12, "seed": 12345, "runs": "^(whole|fresh|cut|cut_last|spent|garbled|garbled_early|short|large|range|range_other|changed|gone|same|trust|stop|stop_last|refuse|unsized|empty|empty_refuse)_run$", "verify": ["safe"]},

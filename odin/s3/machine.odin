@@ -33,6 +33,8 @@ Request_Spec :: struct {
 	// call, and is not called for any other.
 	read_body: proc(user: rawptr, r: ^http.Response) -> Body_Answer,
 	body_user: rawptr,
+	cancel: ^Cancel, // lifetime: the caller of the exchange owns it until it has returned. nil: that of the client
+	limit: time.Duration, // zero: the limits of the client; else no single limit is longer
 }
 
 // Body_Answer is what a 2xx answer means. Only `Done` is a success; `err` is the error of the
@@ -256,6 +258,8 @@ build_fields :: proc(
 @(private)
 send_once :: proc(c: ^Client, s: ^Request_Spec, now: ^i64) -> (resp: http.Response, hf: http.Failure, sent: bool, err: Error) {
 	if !(required_capabilities(s.op) <= c.caps) { return {}, {}, false, .Policy_Denied }
+	signal := request_signal(c, s)
+	if cancel_requested(signal) { return {}, {err = .Cancelled, phase = .Dial}, true, .None }
 	reading, clock_ok := now_unix(c)
 	if !clock_ok { return {}, {}, false, .Clock }
 	now^ = reading
@@ -273,6 +277,10 @@ send_once :: proc(c: ^Client, s: ^Request_Spec, now: ^i64) -> (resp: http.Respon
 	if c.connect_to > 0 { lim.connect = c.connect_to }
 	if c.request_to > 0 { lim.request = c.request_to }
 	lim.idle = c.idle_to if c.idle_to > 0 else lim.request
+	if s.limit > 0 {
+		lim.connect, lim.request, lim.idle = min(lim.connect, s.limit), min(lim.request, s.limit), min(lim.idle, s.limit)
+	}
+	lim.cancel = signal
 	req := http.Request{
 		method      = s.method,
 		uri         = s.target.uri,
@@ -327,12 +335,18 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 	budget := retry_budget_init(c.retries)
 	attempts := 0
 	prev: Prev
+	signal := request_signal(c, s)
 	info^ = {}
 	// set_fail clears the struct, so the effect is added on every way out.
 	defer if err != .None && fail != nil { fail.effect = info.effect }
 	for {
 		info.attempts = attempts
 		info.retries = budget.used
+		if cancel_requested(signal) {
+			// A repeat reserved before the wait did not start.
+			info.retries = max(0, attempts - 1)
+			return {}, run_cancelled(c, s, fail, prev.status, attempts, info.retries)
+		}
 		if s.on_attempt != nil {
 			if e := s.on_attempt(s.sink, attempts); e != .None {
 				if e == .Cleanup_Failed && attempts > 0 && prev.err != .None {
@@ -351,10 +365,11 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 
 		if hf.err != .None {
 			add_reply(info, s.op, reply_of_failure(hf, s.read_body != nil))
+			if was_cut(hf, signal) { return {}, run_cancelled(c, s, fail, hf.status, attempts, budget.used) }
 			e, kind := classify_http(hf, s.gate)
 			if wait, repeat := retry_next(&budget, kind, hf.status, "", s.replayable); repeat {
 				prev_set(&prev, e, hf.status, "", "")
-				do_sleep(c, wait)
+				client_sleep(c, wait, signal)
 				continue
 			}
 			return {}, set_fail(c, fail, s.op, e, hf.status, "", "", attempts, budget.used)
@@ -382,7 +397,7 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 				if wait, repeat := retry_next(&budget, .Status, status, code, s.replayable); repeat {
 					prev_set(&prev, e, status, code, rid)
 					http.response_destroy(&r)
-					do_sleep(c, wait)
+					client_sleep(c, wait, signal)
 					continue
 				}
 			}
@@ -398,7 +413,7 @@ run :: proc(c: ^Client, s: ^Request_Spec, fail: ^Failure, info: ^Run_Info) -> (r
 			prev_set(&prev, e, status, d.code, d.rid)
 			http.response_destroy(&r)
 			details_destroy(c, &d)
-			do_sleep(c, wait)
+			client_sleep(c, wait, signal)
 			continue
 		}
 		set_fail(c, fail, s.op, e, status, d.code, d.rid, attempts, budget.used)
@@ -422,6 +437,8 @@ Attempt_Info :: struct {
 	service_code: bool, // code was parsed from a service error document
 	rid:          [128]u8,
 	rid_n:        int,
+	cut:          bool, // the signal ended the attempt
+	reached:      bool, // with cut: a byte of the request may have reached the server
 }
 
 // run_once performs exactly one signed attempt with replay disabled. On a 2xx
@@ -450,6 +467,11 @@ attempt_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (http
 		info.kind = .Local
 		return {}, se
 	}
+	if was_cut(hf, request_signal(c, s)) {
+		info.kind, info.status = .Local, hf.status
+		info.cut, info.reached = true, request_sent(hf)
+		return {}, .Invalid_Input
+	}
 	if hf.err != .None {
 		e, kind := classify_http(hf, s.gate)
 		info.kind = kind
@@ -469,12 +491,6 @@ attempt_once :: proc(c: ^Client, s: ^Request_Spec, info: ^Attempt_Info) -> (http
 	if len(d.rid) <= len(info.rid) { info.rid_n = copy(info.rid[:], transmute([]u8)d.rid) }
 	http.response_destroy(&r)
 	return {}, e
-}
-
-// client_sleep sleeps through the client's hook (real sleep when nil).
-@(private)
-client_sleep :: proc(c: ^Client, ms: u64) {
-	do_sleep(c, ms)
 }
 
 // ---------------------------------------------------------------- hooks
