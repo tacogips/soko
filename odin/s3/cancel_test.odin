@@ -24,6 +24,9 @@ CANCEL_CREATED :: `<InitiateMultipartUploadResult><Bucket>example-bucket</Bucket
 Peer_Mode :: enum { Backlog, Handshake, Busy, Part, Complete, List, Create, Single, Upload_Part, Abort_Limit }
 
 @(private = "file")
+Backlog_Dial :: enum { Idle, In_Transport, Returned, Fallback }
+
+@(private = "file")
 Peer :: struct {
 	mode:     Peer_Mode,
 	listener: net.TCP_Socket,
@@ -31,8 +34,16 @@ Peer :: struct {
 	stop:     bool, // atomic
 	at:       i64, // when the signal was requested, read after join
 	accepted, heads, gets, parts, posts, deletes: int, // read after the join
-	waiting:  bool, // atomic: client has received the 503 and entered retry sleep
+	waiting:  bool, // atomic: client entered retry sleep
 	creates: int, // read after join
+	asked:     bool, // atomic: the backlog peer has called cancel_request
+	dial:      Backlog_Dial, // atomic: transport return and fallback compete for In_Transport
+	entered:   i64, // atomic: first transport entry tick
+	view:      ^Client, // borrowed by the transport through the call
+	entries:   int, // request thread only
+	returned:  i64, // request thread only: first raw transport return tick
+	raw:       http.Failure, // request thread only: first raw transport failure
+	wait_timed_out: bool, // request thread only
 }
 
 @(private = "file")
@@ -119,8 +130,18 @@ header_body_length :: proc(head: string) -> int {
 peer_run :: proc(j: Peer_Job) {
 	p := j.p
 	if p.mode == .Backlog {
-		time.sleep(50 * time.Millisecond)
-		ask(p)
+		for !sync.atomic_load(&p.stop) {
+			if sync.atomic_load(&p.waiting) { break }
+			tick := sync.atomic_load(&p.entered)
+			if tick != 0 && time.tick_since(time.Tick{_nsec = tick}) >= 50 * time.Millisecond {
+				if _, won := sync.atomic_compare_exchange_strong(&p.dial, .In_Transport, .Fallback); won { break }
+			}
+			time.sleep(time.Millisecond)
+		}
+		if !sync.atomic_load(&p.stop) {
+			ask(p)
+			sync.atomic_store(&p.asked, true)
+		}
 		return
 	}
 	lines: [16]Line
@@ -174,7 +195,135 @@ peer_wait :: proc(user: rawptr, ms: u64) {
 }
 
 @(private = "file")
-cancel_case :: proc(t: ^testing.T, mode: Peer_Mode) -> time.Duration {
+backlog_transport :: proc(user: rawptr, req: http.Request, allocator: mem.Allocator) -> (http.Response, http.Failure) {
+	p := (^Peer)(user) // lifetime: cancel_case owns p and its view through the call
+	p.entries += 1
+	first := p.entries == 1
+	if first {
+		sync.atomic_store(&p.dial, Backlog_Dial.In_Transport)
+		sync.atomic_store(&p.entered, time.tick_now()._nsec)
+	}
+	resp, failure := client_transport(p.view, req, allocator)
+	if first {
+		p.returned = time.tick_now()._nsec
+		_, _ = sync.atomic_compare_exchange_strong(&p.dial, .In_Transport, .Returned)
+		p.raw = failure
+	}
+	return resp, failure
+}
+
+@(private = "file")
+backlog_wait :: proc(user: rawptr, ms: u64) {
+	p := (^Peer)(user) // lifetime: cancel_case owns p until the call and peer finish
+	if !sync.atomic_load(&p.waiting) {
+		start := time.tick_now()
+		sync.atomic_store(&p.waiting, true)
+		for !sync.atomic_load(&p.asked) && time.tick_since(start) < time.Second {
+			time.sleep(time.Millisecond)
+		}
+		if sync.atomic_load(&p.asked) { return }
+		p.wait_timed_out = true
+	}
+	time.sleep(time.Duration(ms) * time.Millisecond)
+}
+
+@(private = "file")
+backlog_fill :: proc(t: ^testing.T, fill: ^[16]net.Any_Socket, port: int) -> bool {
+	addr := posix.sockaddr_in{
+		sin_len = size_of(posix.sockaddr_in), sin_family = .INET,
+		sin_port = u16be(port), sin_addr = transmute(posix.in_addr)net.IP4_Loopback,
+	}
+	for &slot, i in fill^ {
+		s, socket_error := net.create_socket(.IP4, .TCP)
+		if !testing.expect(t, socket_error == nil) { return false }
+		slot = s
+		if !testing.expect(t, net.set_blocking(s, false) == nil) { return false }
+		result := posix.connect(posix.FD(s.(net.TCP_Socket)), (^posix.sockaddr)(&addr), size_of(addr))
+		connect_errno: posix.Errno
+		if result != .OK { connect_errno = posix.errno() }
+		if !testing.expectf(t, result == .OK || connect_errno == .EINPROGRESS,
+			"backlog filler %d: connect returned %v (errno %v)", i, result, connect_errno) {
+			return false
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	// These later observations are diagnostic. A kernel can reset the queued connects.
+	opened, closed, pending, unknown := 0, 0, 0, 0
+	for s in fill^ {
+		fd := posix.pollfd{fd = posix.FD(s.(net.TCP_Socket)), events = {.OUT}}
+		switch posix.poll(&fd, 1, 0) {
+		case 0:
+			pending += 1
+		case 1:
+			if .NVAL in fd.revents {
+				unknown += 1
+			} else if .HUP in fd.revents || .ERR in fd.revents {
+				closed += 1
+			} else if .OUT in fd.revents {
+				socket_error: i32
+				length := posix.socklen_t(size_of(socket_error))
+				if posix.getsockopt(fd.fd, posix.SOL_SOCKET, .ERROR, &socket_error, &length) != .OK {
+					unknown += 1
+				} else if socket_error != 0 {
+					closed += 1
+				} else {
+					opened += 1
+				}
+			} else {
+				unknown += 1
+			}
+		case:
+			unknown += 1
+		}
+	}
+	fmt.eprintf("backlog fillers: %d open, %d closed, %d pending, %d unknown\n", opened, closed, pending, unknown)
+	return true
+}
+
+@(private = "file")
+backlog_verdict :: proc(t: ^testing.T, p: ^Peer, ep: net.Endpoint, end: time.Tick, without_signal: bool) {
+	listening: i32
+	length := posix.socklen_t(size_of(listening))
+	testing.expect(t, posix.getsockopt(posix.FD(p.listener), posix.SOL_SOCKET,
+		posix.Sock_Option(posix.SO_ACCEPTCONN), &listening, &length) == .OK &&
+		length == size_of(listening) && listening != 0, "backlog listener must still be listening")
+	bound, err := net.bound_endpoint(p.listener)
+	testing.expect(t, err == nil && bound == ep, "backlog listener must keep its loopback endpoint")
+	testing.expect_value(t, p.accepted, 0)
+	testing.expect_value(t, p.entries, 1)
+	entered := sync.atomic_load(&p.entered)
+	testing.expect(t, entered != 0 && entered <= p.returned && p.returned <= end._nsec)
+	raw := p.raw
+	if !testing.expectf(t, raw.phase == .Dial && raw.status == 0 && raw.committed == 0, "raw backlog result: %v", raw) {
+		return
+	}
+	waiting := sync.atomic_load(&p.waiting)
+	asked := sync.atomic_load(&p.asked)
+	if without_signal {
+		testing.expect(t, !waiting && !asked && p.at == 0 && !cancel_requested(p.signal))
+		testing.expectf(t, raw.err == .Connect || raw.err == .Timeout, "raw backlog result without a signal: %v", raw)
+		fmt.eprintf("backlog without a signal: %v\n", raw)
+		return
+	}
+
+	testing.expect(t, asked && cancel_requested(p.signal) && p.at >= entered, "backlog peer must request the signal")
+	testing.expect(t, !p.wait_timed_out, "backlog peer must request the signal within the retry hook's wait")
+	fallback := sync.atomic_load(&p.dial) == .Fallback
+	switch {
+	case raw.err == .Connect && waiting:
+		fmt.eprintln("backlog: connect failed, cancelled in the retry wait")
+	case raw.err == .Connect && !waiting && fallback && p.returned <= p.at && p.at <= end._nsec:
+		// The fallback won arbitration but was delayed until after the raw return.
+		fmt.eprintln("backlog: connect failed, cancelled before the retry wait")
+	case raw.err == .Cancelled && !waiting && fallback && p.at <= p.returned:
+		fmt.eprintln("backlog: cancelled during the dial")
+	case:
+		testing.expectf(t, false, "unexpected raw backlog result %v (retry wait entered: %v)", raw, waiting)
+	}
+}
+
+@(private = "file")
+cancel_case :: proc(t: ^testing.T, mode: Peer_Mode, without_signal := false) -> time.Duration {
 	signal: Cancel
 	p := Peer{mode = mode, signal = &signal}
 	listener, le := net.listen_tcp({net.IP4_Loopback, 0}, 1 if mode == .Backlog else 16)
@@ -185,33 +334,25 @@ cancel_case :: proc(t: ^testing.T, mode: Peer_Mode) -> time.Duration {
 	p.listener = listener
 	fill: [16]net.Any_Socket
 	defer for s in fill { if s != nil { net.close(s) } }
-	if mode == .Backlog {
-		for &slot in fill {
-			s, socket_error := net.create_socket(.IP4, .TCP)
-			if !testing.expect(t, socket_error == nil) { return max(time.Duration) }
-			slot = s
-			if !testing.expect(t, net.set_blocking(s, false) == nil) { return max(time.Duration) }
-			a := posix.sockaddr_in{
-				sin_len = size_of(posix.sockaddr_in), sin_family = .INET,
-				sin_port = u16be(ep.port), sin_addr = transmute(posix.in_addr)net.IP4_Loopback,
-			}
-			// Nonblocking connect may succeed or stay queued. Keep every socket open.
-			_ = posix.connect(posix.FD(s.(net.TCP_Socket)), (^posix.sockaddr)(&a), size_of(a))
-			time.sleep(5 * time.Millisecond)
-		}
-	}
+	if mode == .Backlog && !backlog_fill(t, &fill, ep.port) { return max(time.Duration) }
 	cfg := test_config()
 	cfg.endpoint = fmt.tprintf("%s://127.0.0.1:%d", "https" if mode == .Handshake else "http", ep.port)
 	cfg.allow_plain_http = mode != .Handshake
 	limit := 30 * time.Second if mode == .Abort_Limit else 5 * time.Second
+	if without_signal {
+		cfg.retries = 0
+		limit = time.Second
+	}
 	cfg.connect_timeout, cfg.request_timeout, cfg.idle_timeout = limit, limit, limit
 	hooks: Hooks
 	if mode == .Busy { hooks = {user = &p, sleep = peer_wait} }
+	if mode == .Backlog { hooks = {user = &p, transport = backlog_transport, sleep = backlog_wait} }
 	c: Client
 	if !testing.expect_value(t, client_init(&c, cfg, hooks), Error.None) { return max(time.Duration) }
 	defer client_destroy(&c)
-	view := client_with_cancel(&c, &signal)
+	view := client_with_cancel(&c, nil if without_signal else &signal)
 	defer client_destroy(&view)
+	p.view = &view
 	dir, dest: string
 	if mode == .Part {
 		dir = fresh_dir("cancel-parallel")
@@ -224,8 +365,11 @@ cancel_case :: proc(t: ^testing.T, mode: Peer_Mode) -> time.Duration {
 	defer if dir != "" { os.remove_all(dir) }
 
 	// lifetime: this frame owns p and signal until worker is destroyed below.
-	worker := thread.create_and_start_with_poly_data(Peer_Job{&p}, peer_run)
-	if !testing.expect(t, worker != nil) { return max(time.Duration) }
+	worker: ^thread.Thread
+	if !without_signal {
+		worker = thread.create_and_start_with_poly_data(Peer_Job{&p}, peer_run)
+		if !testing.expect(t, worker != nil) { return max(time.Duration) }
+	}
 	f: Failure
 	defer failure_destroy(&f)
 	e: Error
@@ -266,7 +410,18 @@ cancel_case :: proc(t: ^testing.T, mode: Peer_Mode) -> time.Duration {
 	}
 
 	sync.atomic_store(&p.stop, true)
-	thread.destroy(worker)
+	if worker != nil { thread.destroy(worker) }
+	if mode == .Backlog {
+		backlog_verdict(t, &p, ep, end, without_signal)
+		testing.expect_value(t, f.status, 0)
+	}
+	if without_signal {
+		testing.expect_value(t, e, Error.Unavailable)
+		testing.expect(t, !f.cancelled)
+		testing.expect_value(t, f.attempts, 1)
+		testing.expect_value(t, f.retries, 0)
+		return 0
+	}
 	testing.expect(t, p.at != 0 && end._nsec >= p.at, "peer must cancel before the operation returns")
 	took := time.Duration(end._nsec - p.at)
 	testing.expect_value(t, e, Error.Invalid_Input)
@@ -360,6 +515,8 @@ test_cancel_is_prompt :: proc(t: ^testing.T) {
 
 @(test)
 test_cancel_full_backlog :: proc(t: ^testing.T) { cancel_case(t, .Backlog) }
+@(test)
+test_full_backlog_without_signal :: proc(t: ^testing.T) { cancel_case(t, .Backlog, without_signal = true) }
 @(test)
 test_cancel_silent_handshake :: proc(t: ^testing.T) { cancel_case(t, .Handshake) }
 @(test)
