@@ -1,7 +1,6 @@
 # Cancel a connect that is still pending
 
-Status: R and W are implemented. H and F2 are implemented, reviewed and pinned. The first gate run at `7831375` failed in both tests of R, because their listener check uses a socket option that
-this Darwin host refuses. W was not started in that run. **Step L in section 10 has design approval and is implemented. Implementation review and gate execution are pending.**
+**Status.** The Soko default-mode gate and recorded R, W and L controls passed at `c523388` on Darwin with SDK 27.3. This is an integration checkpoint. The complete HTTP trace run, formal verification and final suite remain open.
 
 Base: Soko `7831375`. It contains R (`d640ecb`) and W, and pins HTTP `c0579354d3db0e3a3a90b1030d4e0f2673722606`, which joins F2 and H. Line numbers of HTTP files refer to that commit. K1 to
 K9 and the controls of [Soko connect cancellation](soko-connect-cancel.md) stay in force.
@@ -18,12 +17,12 @@ split into two cases, and neither may be quoted for the other.
 
 | Step | Owner | State |
 | --- | --- | --- |
-| **R** (section 4) | Soko test code | `d640ecb`, source review approved. Gate runs open |
+| **R** (section 4) | Soko test code | `d640ecb`, source review approved. D1 to D3 passed at `c523388` |
 | **H** (section 5) and **F2** (section 7) | HTTP | Reviewed at `c057935`, pinned in `cc0cca0`. HTTP's complete package run and formal checks are open |
-| **W** (section 6) | Soko test code and one gate script | Implemented at `7831375`. Never started |
-| **L** (section 10), the listener check of R and W | Soko test code, one C file and one gate script | This text |
+| **W** (section 6) | Soko test code and one gate script | Implemented at `7831375`, reviewed at `be81255`. W1 to W3 passed at `c523388` |
+| **L** (section 10), the listener check of R and W | Soko test code, one C file and one gate script | Design approved, implemented and reviewed at `be81255`. The SDK layout and listener checks passed at `c523388` |
 
-Until W has landed and passed, interruption of a pending connect is an **open claim** of the S3 gate. W is an offline regression test on loopback. It is not a model, a proof or formal coverage.
+W demonstrates cancellation in HTTP's production connect loop with readiness withheld by the loopback fixture. Whether the kernel held a pending connect remains outside this checkpoint.
 
 ## 2. What the logs show
 
@@ -50,6 +49,21 @@ Later logs:
 - `sowtest249b.log`, Soko `7831375`, exit 1: in D1 of mode `none`, 333 of 335 tests passed. `test_cancel_full_backlog` and `test_full_backlog_without_signal` failed only at "backlog listener must still be
   listening". Their printed dial results were allowed shapes of section 4. The TLS fixture passed its five cases. D2, D3 and W1 to W3 were not started.
 - `soob249.log` and `solisten250.log`: `getsockopt(SO_ACCEPTCONN)` returns -1 with errno 42 (ENOPROTOOPT) for a bound socket and for a live listener alike (section 10).
+- `soltest252.log`, Soko `be81255`, exit 1: the default strict vet check stopped at `odin/s3/parallel.odin:258` with `'group.reused' is read plainly, but it is accessed atomically`. The fixture check and gate did not start.
+  `c523388` replaced the one plain read after the worker join with `res.reused = sync.atomic_load(&group.reused) // every worker has been joined`.
+
+### Integration checkpoint at `c523388`
+
+- `soltest253.log` records exit 0 for both strict vet forms, the SDK query and ABI check, D1 to D3, W1 to W3 and the five S3 TLS cases. The default mode (`-o:none`) gate exited 0 in 33 s. D1 passed all 336 tests,
+  including `s3.test_listener_check: passed`. D2 logged `descriptors 3, threads 2 before and after`. D3 logged five samples and a median below 100 ms for each of the nine modes other than `Abort_Limit` (WL-P2-1).
+  All 10 signalled R samples logged a connect failure followed by cancellation in the retry wait. The one no-signal case returned Connect / Dial / 0 / 0.
+- W logged successful states for all four selected tests, with 10 signalled and five no-signal samples. The signalled samples took three waits each. The kernel reported readiness at wait 1 or 2 with HUP or OUT.
+  W2 logged `descriptors 3, threads 2 before and after`. W3's five-sample median was 9.523166 ms.
+- `solseal255.log` and `sowseal254.log` report PASS for 30 and 28 named control results respectively. The 58 results include 53 expected exit-1 results and five expected exit-0 results: the delay after `Returned` and the four
+  inactive default guard selections. The restored socket option failed both R cases. The dropped-close leak control grew from 5 to 11 descriptors. The ABI mutation evidence covers the size and renamed-constant variants.
+- `sopkg255.log` reports PASS for `verify:packages` and all nine `test:tls` cases. The partial importer runs passed five clients in `soimpa256.log` (parallel, resume, reader, stream, writes) and five in `soimpb256.log`
+  (storage, cache, checksum, batch, buckets). The first publish attempt in `soimpa256.log` exited 1 with `Syntax Error: Path does not exist: ../../../quint-odin`. After the support package was installed, the publish-only retry in
+  `sopub256.log` exited 0 and reported PASS. These are focused importer results. Formal checks remain open.
 
 Consequences:
 
@@ -195,7 +209,7 @@ In `package_tests` of `scripts/check-soko-s3.py`, after the three present comman
 ```
 
 Modes still come from `check_modes.py`. `mise.toml`, `test:storage`, the TLS fixture and the smoke program stay as they are and never set the define. HTTP's second binary uses the same pattern, and `htdesc245.log` shows that a
-runtime `-tests:` selects a test outside the compiled `ODIN_TEST_NAMES`. How the runner ends for a name that does not exist was not checked. Section 8 has a control for it.
+runtime `-tests:` selects a test outside the compiled `ODIN_TEST_NAMES`. The misspelled W2 selector control recorded gate exit 1 in `sowseal254.log`.
 
 ### 6.5 Command sequence
 
@@ -240,17 +254,17 @@ After a failure repeat only that command, and only after its cause is known. Rep
 
 ## 7. What the gate still depends on
 
-**Policy error, HTTP F2: fixed and pinned, not yet shown at S3 level.** On Darwin the lookup errors `Connection_Closed` and `Network_Unreachable` now give Connect / Dial (`net_dialer.odin:245-258`). Unknown errors and nonloopback peers stay Policy_Denied.
+**Policy error, HTTP F2.** On Darwin the lookup errors `Connection_Closed` and `Network_Unreachable` now give Connect / Dial (`net_dialer.odin:245-258`). Unknown errors and nonloopback peers stay Policy_Denied.
 
 - Soko gets `Unavailable` for a lost peer, which it may repeat within its budget. R counts the raw result as "connect failed". That is a real-backlog result and no evidence for a pending connect.
 - Policy_Denied still fails R and its control. After the fix it is a defect to explain. Soko adds no tolerance, retry or skip.
-- D1 to D3 take 10 signalled Backlog samples for each mode (1 package, 4 leak, 5 prompt, more if a busy batch is measured again) and one control. With this pin only D1 of mode `none` was run, and it failed (section 2).
+- D1 to D3 take 10 signalled Backlog samples for each mode (1 package, 4 leak, 5 prompt, more if a busy batch is measured again) and one control. All ran in mode `none` at `c523388` with the allowed results in section 2.
 
-**Open at the HTTP pin**, by its review: one complete default package run with generated traces, `test:http` as wired, the formal checks, TLS and consumer checks. W may be developed against the pin. Gate acceptance of the joined branch needs these too.
+**Open at the HTTP pin**, by its review: one complete default package run with generated traces, `test:http` as wired, the formal checks, TLS and consumer checks. Gate acceptance of the joined branch needs these too.
 
 ## 8. Acceptance
 
-Nothing of W or L was run. The coordinator owns every build, run and verdict. Keep complete logs with exit codes.
+Section 2 records the observed default-mode run and controls. The coordinator owns every build, run and verdict. Keep complete logs with exit codes.
 
 **Unchanged:** all modes and their counts, effects, stages and file checks; 5 s client limits; 30 s and 4900 to 6500 ms for `Abort_Limit`; under 1 s for every other case; the median of five below 100 ms with its
 21-sample controls, 5 ms busy rule, 500 ms pause and 20 s cutoff; equal descriptors (0 to 4095, sockets included) and threads after a warm-up and three rounds, within 1 s; fatal bad-memory tracking;
@@ -279,7 +293,7 @@ the second TLS dial. No sample is repeated because it failed.
 
 C2 (`was_cut` returns false) is **not** caught by W. The raw result stays Cancelled and the next check in `run` ends the call with the same report. The completion case catches C2, as before.
 
-**Negative controls of R**, required by its review and without a log so far: the old 50 ms timer with a hook that does not wait for `asked` and 60 ms before `ask` (2 attempts, 1 retry); 60 ms after `Returned` is published (must still **pass**);
+**Negative controls of R**, required by its review: the old 50 ms timer with a hook that does not wait for `asked` and 60 ms before `ask` (2 attempts, 1 retry); 60 ms after `Returned` is published (must still **pass**);
 forced Policy_Denied (case and control fail); a closed listener; accepted connections (phase is not Dial); failed filler setup; failed worker start; C8.
 
 **Ownership.** The case frame owns the signal, records, client, view, listener and fillers, and joins the peer before it reads plain fields. Fields read by another thread before the join are atomic. The fixture record lives in the hook's frame through the
@@ -306,8 +320,8 @@ new formal coverage, and a pass of W must not be reported as such.
 
 F1 to F5 of the review of `0270a83` stay answered: the cause in section 2, the policy error in section 7, the fillers and the Cancelled shape in section 4, and no Darwin snapshot is used.
 
-Open: independent review of section 10; implementation and review of L; a passing gate run and all controls of R, W and L with this pin; the HTTP checks of section 7. No log shows a compiled fixture build
-(section 6.2), and the Odin and C forms of section 10 were not compiled.
+The independent implementation review approved W and L for the focused gate and controls at `be81255` (`review-wait-listener-implementation.json`). Section 2 records the results after the strict vet repair.
+The HTTP checks in section 7, Soko formal verification, final safety check and complete joined-branch suite remain open. Release mode needs its own run before release.
 
 ## 10. Step L: the listener check on Darwin
 
@@ -445,6 +459,6 @@ The test never asks about a descriptor after closing it. Other tests run in the 
 | Listener replaced after the fill by a socket that is only bound; each closed once, test run alone | R and the signalled sample of W, at the listener message |
 | Listener closed once after the fill, test run alone | The same message |
 
-Limits: the layout and the kernel answers were recorded on one host with SDK 27.3. The observation reached one queued connection. Gate evidence is still needed for the listener after the 16-connection fill, the accepted socket,
+Limits: the layout and the kernel answers were recorded on one host with SDK 27.3. The initial observation reached one queued connection. The gate at `c523388` covered the listener after the 16-connection fill, the accepted socket,
 the UDP socket, the pipe and descriptor -1. If the check fails after the fill, print the record fields and return to design. Another SDK or architecture needs its own run of the gate. L checks a test precondition and adds no
 evidence that a pending connect was interrupted.
