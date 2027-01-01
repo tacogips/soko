@@ -1,43 +1,206 @@
-# Cancel the first HEAD while TCP is still connecting
+# Cancel a connect that is still pending
 
-Design for Soko `23e61b44e5d6b76e335170c99a782ea51b658eee` with HTTP `a186f52c7cb9a7e35fd295586d376d073b1c8772`. The change belongs in Darwin test code in `odin/s3/cancel_test.odin`. Keep the K1–K9 contract and controls in [Soko connect cancellation](soko-connect-cancel.md).
+Status: proposed, not reviewed, nothing implemented or run. This revision answers F1 to F5 of the review of `0270a83`.
 
-**Invariant.** A passing Backlog sample has a full, unaccepted loopback listen queue, a distinct first request socket observed still connecting against it, one peer signal during that dial, and a real HTTP cancellation in Dial. The S3 call must return cancelled on attempt one. Missing evidence fails the case. A stalled read after successful connect exercises a different path.
+Base: Soko `f0e6980`, which joins `609835e` and `0270a83`. HTTP `8942a15` has the same production sources as the earlier pin `a186f52`; only an agent guide, the
+Quint version, the Raven gitlink and three atomic loads in one test differ. Line numbers of HTTP files below refer to those sources. K1 to K9 and the controls of
+[Soko connect cancellation](soko-connect-cancel.md) stay in force.
 
-## What failed
+## 1. Decision
 
-- Incoming `ds3nat237.log` records exit 0 for the package run, then exit 1 for isolated `S3_CANCEL_LEAKS=1`, `s3.test_cancel_leaves_nothing`. Lines 276–277 failed twice with attempts 2 and retries 1 instead of 1 and 0. Descriptors 3 and threads 2 matched before and after. Those assertions are shared by Backlog, Handshake and Busy. The native log alone cannot identify the mode.
-- `diagnostic-only.diff` prints the mode and counters after return. In `ds3stress237b.log` step 84 Backlog returned Plain_Http_Not_Allowed, uncancelled, 51.908875 ms **before** the signal. In Backlog alone (`ds3back237.log`) step 15 returned that error 49.847458 ms early, and step 17 reported 2/1 with 10.781834 ms from signal to return. Both had status, accepts and heads zero. No accept is expected even for a completed TCP handshake. Diagnostic wrapper PASS lines and the separate prompt median of 2.012792 ms in `ds3prompt237.log` cannot clear the failure.
-- The demonstrated fixture defect is unconditional signalling. `cancel_case` ignores all 16 connect results, sleeps 5 ms per socket and never checks queue occupancy. `peer_run` sleeps 50 ms from worker startup, even across an early return. Neither timer synchronizes with the HEAD. An early error can win, a retry can start, or the signal can hit preparation, backoff or response I/O. Even 1/0 and a fast return alone cannot prove connect coverage.
+One fixture cannot prove everything here, because on this Darwin host a full loopback listener **resets** a new connection. It does not leave it pending. The claim is
+split into two cases, and neither may be quoted for the other.
 
-### Two possible paths, different verdicts
+| Case | What is real | What it proves | What it does not prove |
+| --- | --- | --- | --- |
+| **Real backlog** (exists, stays) | Listener, 16 fillers, no accept, HEAD, dial, kernel verdict, retry wait | A signal ends an S3 call against a full listener with 1 attempt and 0 retries, whatever the kernel does with the connect | That a pending connect was interrupted |
+| **Connect wait** (new) | The same listener and fillers, the socket, `connect` with a genuine EINPROGRESS, the production wait loop, deadline, close and settlement, a signal from another thread | The production loop waits in bounded slices and ends with Cancelled while it waits | That the kernel held the socket in SYN_SENT. Only the readiness answer is withheld, and the report says so |
 
-`test_config`, `client_init` and `send_once` opt into literal IPv4 loopback HTTP and forward the view signal in limits. In `machine.odin`, `run` increments attempts before `send_once`. HTTP `perform_at` validates and dials once. For this address `dial_tcp` skips DNS. In the incoming HTTP `net_dialer.odin`, `connect_bounded` handles immediate success or EINPROGRESS/EINTR, polls OUT in slices capped at 10 ms with a signal, and on any positive result checks SO_ERROR before restoring blocking mode. It closes an unsuccessful socket. A nonzero socket error can yield Connect. A replayable HEAD can classify that as Transport, consume retry budget, sleep and enter attempt two before cancellation. The logs lack the first HTTP failure, so its exact cause remains unknown.
+Three steps, in this order:
 
-HTTP `uri.odin` can deny plaintext during validation. `net_dial_run` checks target policy again and, after apparent connect success, checks the actual peer. A failed peer lookup or non-loopback peer closes the socket and returns Policy_Denied. A Darwin readiness event followed by zero SO_ERROR and a disconnected peer is a hypothesis. No recorded revents, errno, peer or phase proves that sequence. HTTP `cancel.odin` preserves policy errors. S3 `classify_http` maps this to Plain_Http_Not_Allowed / Trust, terminal here. It cannot explain the retry as the same error. `was_cut` requires both HTTP Cancelled and the requested signal.
+- **R**, Soko test code only: synchronize the real case (section 4).
+- **H**, HTTP repository: a test of the wait loop and a small entry point that exists in test builds only (section 5).
+- **W**, Soko, after H is reviewed and pinned: the Connect wait case at S3 level (section 6).
 
-Keep production unchanged. If a failure persists, distinguish Validate from Dial and capture dispatch result, poll result and flags, SO_ERROR call and value, blocking restore and peer lookup error at their existing owners in a separate upstream diagnostic investigation. Never drain SO_ERROR from a second reader on the request. Require a reproducer before proposing a separate HTTP fix. Preserve fail-closed peer validation, cancellation precedence, ordinary no-signal behavior and retry policy. HTTP's own `cancel_socket_series` also uses timers and private Connect_Ops are inaccessible to S3. Neither supplies this observation.
+Soko alone cannot do W. Section 3 says why. Until W has landed, interruption of a pending connect is an **open claim** of the S3 gate.
 
-## Smallest local change
+## 2. What the logs show
 
-Keep the existing caller and peer thread. Add file-private Backlog state and a read-only Darwin socket snapshot helper under the existing test guard. Use the existing transport hook solely to delimit and record the actual call. No replacement dialer, duplicate HEAD, helper process, new package, dependency or runner option.
+56 instrumented samples of the real case. Logging changes the timing, so the rates are not rates of the plain test.
 
-1. **Prepare the queue before starting the request.** Keep fresh 127.0.0.1 port zero, listen(1), no accept and all 16 retained nonblocking filler connects. Register each descriptor for cleanup immediately. Issue one at a time, recording success or immediate errno. Only success and EINPROGRESS are ordinary setup outcomes. Fail ambiguous dispatch, including interrupted connect, without redispatch. For in-progress sockets poll OUT against a monotonic deadline. Retry interrupted polls only within the remaining budget. Reject syscall errors, ERR/HUP/NVAL, unexpected events, failed or short option reads and nonzero SO_ERROR. For immediate or writable success also require the expected connected peer and established state. First establish at least one queued connection. Once the queue fills, track outstanding fillers together in a bounded poll set, removing completed descriptors from OUT interest to prevent spinning. Always inspect returned events, including late errors on retained sockets.
-2. **Prove saturation.** Use the listener's effective positive queue limit and completed queue depth (exclude incomplete entries according to the target ABI), corroborated by live established fillers. Require depth at least the limit and at least one additional filler still SYN_SENT across a full quiet poll slice after filling. Use the existing cancellable dial slice of 10 ms as a bounded observation interval. A writable probe must be classified, never counted as pending. A readable listener, EINPROGRESS alone, zero SO_ERROR alone or a poll timeout alone proves too little. Recheck the queue and fillers before admission and at cancellation. Keep them open through operation return and peer join. Bound setup by one absolute 5 s budget shared by all slots. Exhaustion, all connected, no established filler, lost queue or reset is a hard failure. Never repopulate or try another listener.
-3. **Identify the request.** For Backlog only install a transparent `Hooks.transport` with a borrowed case record. Check HEAD, endpoint, opt-in and signal identity. Publish call number and active generation atomically just before forwarding the original request and allocator exactly once to `client_transport(&view, req, allocator)` (bypasses hook recursion). Record the raw error, phase, status and return tick before returning the untouched pair. Never retain borrowed request or response data. Latch any extra entry as failure and still forward it. Never cancel a retry as the sample. Use a bounded first-result record plus a total count. No changes to Busy hooks or other modes.
-4. **Observe the real socket.** Have the peer ready before starting HEAD using a bounded start acknowledgement. Wake it on transport entry. On Darwin use self-only libproc socket snapshots (`proc_pidinfo` LISTFDS and `proc_pidfdinfo` SOCKETINFO, `socket_fdinfo`, TCP state and local/foreign tuple, listener queue fields). Match TCP IPv4, local loopback and a distinct ephemeral source port, exact foreign loopback and listener port. Exclude listener and every retained filler by fd and tuple. Require exactly one new matching socket in active generation one. Re-read its identity and SYN_SENT across a bounded observation slice with the queue still full. Use a timed wait interruptible by return/stop between snapshots. Recheck the candidate last immediately before signalling. Never poll, change flags, read socket errors, shutdown or close a borrowed request fd. A disappearing unrelated fd during enumeration requires a fresh bounded snapshot. A lost candidate, ambiguous match, established request or changed identity fails. Reject truncated lists, invalid sizes, unknown states and unavailable inspection. Check ABI widths, byte order, structure offsets and queue semantics against the target SDK before implementation. Use checked bounded scratch storage and release it on every exit.
-5. **Signal once.** Serialize the peer's final active-generation check and `ask` with publication of transport exit. Keep socket inspection outside the critical section. Capture HTTP return time immediately before taking the lock so a late signal cannot pass. Require pending observation ≤ p.at ≤ HTTP return ≤ HEAD return, raw Cancelled / Dial with zero status and no exchange, and the original S3 assertions. Snapshot and cancel are separate operations. The raw phase and timestamps reject a race into exchange or past return. They cannot prove the exact kernel instruction at signal time. No public HTTP hook exposes that instruction.
-6. **Fail and unwind.** Use bounded waits with stop checks and monotonic remaining time, never reset a deadline on wakeup. Bound observation by the original 5 s request budget from entry. On early return publish done and wake the peer immediately. On observation failure latch failure first, wake waiters and use the real signal only for teardown if still active, without setting a qualifying p.at. Let HTTP own timeout and socket close. Preserve actual results and counters even on failure. After HEAD stamp end immediately, stop, wake, join and destroy the worker on every started path. Read peer diagnostics after join. Keep signal, case record, client/view and synchronization storage alive through their last borrower. Destroy metadata, Failure, view and client, release wait resources, close each owned filler and listener exactly once, reporting cleanup errors. No timing sample from a failed case can make the test pass.
+| Observation | `dsdiag239b`, 32 samples | `dslow239`, 24 samples |
+| --- | --- | --- |
+| Filler connects | 512, all EINPROGRESS (36) | 384, all EINPROGRESS |
+| Filler states after the fill | first established, other 15 closed, in every sample | the same |
+| HEAD dispatches | 33, all EINPROGRESS, TCP state 2 (SYN_SENT) right after dispatch | 24, all EINPROGRESS |
+| First poll of HEAD | always ready, HUP or OUT, logged 15 to 45 µs after dispatch | always ready on the first poll |
+| SO_ERROR | 54 (ECONNRESET) in all 33 | 54 in 23, **0 in one** |
+| Result of each dial | Connect / Dial, before any signal | 23 Connect / Dial, one Policy_Denied / Dial |
+| Test verdict | 31 pass, step 5 fails with 2 attempts and 1 retry | 23 pass, step 9 fails with `Plain_Http_Not_Allowed` 50.8 ms before the signal |
 
-A setup preflight should confirm the Darwin adapter can see known filler tuples and state. Prefer existing bindings, otherwise isolate the minimum SDK binding in Darwin test code. The shared algorithm needs queue, identity and TCP state observations. A future Linux fixture could use self fd socket inode correlation with kernel TCP diagnostics and listen queue counters, with the same negative controls. POSIX poll alone cannot identify the hidden HTTP socket. If reliable snapshots are unavailable, fail explicitly and seek a separately reviewed upstream observation point in the real connect poll loop. Do not silently substitute a timer, simulated transport or accepted silent connection.
+Consequences:
 
-## Acceptance evidence for the coordinator
+1. **No sample cancelled a connect.** In the 54 passing samples the dial had already failed. The signal then ended the wait before attempt two, and `run` reports
+   `attempts - 1`, so 0 retries. Counters, `cancelled` and a fast return look the same as for a cut connect.
+2. **Cause of 2/1.** The first backoff is 50 ms (`BACKOFF_BASE_MS`) and the peer signals 50 ms after its thread starts. These two timers race. In step 5 the second
+   dispatch came 50.4 ms after the first. The same race explains `ds3back237.log` step 17 and fits `ds3nat237.log`, whose log does not name the mode.
+3. **Cause of the early errors.** `ds3back237.log` steps 7, 10, 11, 13 and 15, `ds3stress237b.log` step 84 and `dslow239` step 9 return the policy error about 50 ms before the
+   signal. No change of the signal can prevent them. Section 7 has the owner.
+4. The earlier text named the signal timer as *the* defect. That was wrong. It causes only the 2/1 failures, and it hides that the pending path is not exercised.
 
-Record stage, monotonic offsets, effective queue depth/limit, established and pending counts, slot, errno/revents, candidate state and identity, entry count, first HTTP result and S3 counters. Never dump signed headers. Separate pre-dispatch setup failures (zero HEAD calls) from post-dispatch failures (report all real calls). Both must fail the gate. Retain complete logs and terminal exit codes.
+`soko-connect-cancel.md` measured 2.95 s without a signal on this fixture, so a dial was held there. That host and its OS version are not recorded. Do not assume either
+behavior. Linux usually drops the SYN instead of resetting, which is not tested here, and the test file builds for Darwin only.
 
-- Force invalid filler fd, refusal, nonzero SO_ERROR, no saturation, short snapshot, deadline expiry and worker-start failure. Require explicit setup failure, no measured signal and full cleanup. Exercise interrupted poll without extending the deadline.
-- Delay dispatch, supply only filler or unrelated sockets, drain the queue, reuse the candidate fd or let HEAD connect and wait for a response. No qualifying signal or passing sample. Force early Policy_Denied and retryable Connect separately. Preserve the first verdict without late cancellation and detect a second entry even if final cancellation is fast. Drop signal forwarding or delay return by 150 ms to exercise cancellation and median controls. Keep all existing mutation controls.
-- Require standalone full backlog and package coverage, then the existing isolated prompt and leak gates. Preserve 5 s connect/request/idle limits, nonzero ordered signal, Invalid_Input and cancelled, 1 attempt and 0 retries for Backlog, Handshake and Busy, and under 1 s for each non-Abort_Limit case. Keep all Handshake, Busy/503, Part, Complete, List, Create, Single, Upload_Part and Abort_Limit checks including counts, file preservation, effects, stages and abort outcomes. Keep 30 s outer limits and inclusive 4900–6500 ms silent abort window.
-- Keep S3_CANCEL_ALONE median of five strictly below 100 ms per eligible mode, both 21-sample controls, existing >5 ms busy rule, 500 ms pause and 20 s cutoff only for the existing scheduler case. No retries for readiness or assertion failures. Preserve S3_CANCEL_LEAKS all-mode warmup then three full rounds, exact fd equality (0–4095 including sockets) and exact thread equality within the existing 1 s / 10 ms checks. Preserve allocator tracking and ODIN_TEST_FAIL_ON_BAD_MEMORY, upload descriptor checks, TLS second dial, ordinary requests and all other gates. Exercise failed setup and failed observation cleanup against baseline too.
+## 3. Why Soko cannot do it alone
 
-This is source analysis only. Darwin snapshot availability, queue behavior under pressure and native timing remain unverified.
+- On loopback nothing observed holds a connect: HEAD and 15 of 16 fillers were closed in all 56 samples. A held SYN would need a packet filter, a changed kernel setting
+  or a silent host. System changes and traffic off the host are excluded. Repeating until one sample stalls is excluded too, and would prove nothing repeatable.
+- The loop is `connect_bounded` (`net_dialer.odin:306`). Its seams `Connect_Ops` and `Dial_Hooks`, and `perform_at`, which accepts them, are `@(private)` in package `http`.
+- S3 reaches HTTP through `Hooks.transport`, `http.perform` and `http.perform_with` with a public `Dialer`. `net_dial` takes no seam. A dialer written in Soko
+  would replace the loop under test and prove only itself.
+- Darwin socket snapshots (the former design) would observe a state that lasts some tens of microseconds. They are dropped, with the libproc binding, its preflight and the queue
+  counters. Nothing below needs them.
+
+## 4. Step R: the real case, without the timer race
+
+Only `odin/s3/cancel_test.odin`. Keep `listen(1)` on `127.0.0.1` port 0, 16 retained nonblocking fillers 5 ms apart, no accept, all limits, and every present assertion.
+
+1. **Fillers.** Record the result and errno of each connect. A failed socket, a failed nonblocking call, or an errno other than success or EINPROGRESS fails setup, as in HTTP's
+   own fixture. After the fill, poll each filler once with timeout 0 and print how many are open, closed or pending. These later remote outcomes are **diagnostics and never a
+   verdict**: 15 of 16 resets are normal here.
+2. **Transport hook.** Backlog installs a hook that counts the entry, stores its tick, forwards the unchanged request once to `client_transport(&view, req, allocator)`, which does
+   not call hooks, and records the first raw error, phase, status and committed count. It returns the pair untouched.
+3. **Sleep hook.** On its first call it publishes `waiting`, then waits at most 1 s, in 1 ms steps, until the peer has requested the signal. Then it returns. `client_sleep` sees the
+   signal and `run` ends before attempt two. After 1 s without a signal it sleeps the requested time, so a second attempt starts and the case fails.
+4. **Peer.** Wait in 1 ms steps for the first of: `stop`, then return without a signal; `waiting`, then `ask`; 50 ms after transport entry, then `ask`. The last branch serves a
+   kernel that holds the connect. Publish `asked` after `cancel_request` has returned.
+5. **Verdict.** One transport entry, and exactly one of these shapes: Connect / Dial / status 0 / committed 0 with `waiting` set (*reset, cancelled in the wait*), or Cancelled / Dial /
+   status 0 / committed 0 without it (*cancelled during the dial*). Print which. Everything else fails: Policy_Denied, Timeout, another phase, a second entry. An early return leaves
+   `p.at` unset or later than the end, which the present assertion rejects.
+
+Both shapes still require `Invalid_Input`, `cancelled`, 1 attempt, 0 retries and the time limits. This is stricter than today and tolerates no failure seen so far. The shape
+*cancelled during the dial* is **not** evidence of an interrupted wait: `dial_settle` turns a Connect or a success that lands just before its read of the signal into the same
+Cancelled / Dial. That window cannot be seen from outside, so this case makes no claim about it.
+
+**Control without a signal**, `test_full_backlog_without_signal`: same listener and fillers, no signal, `retries = 0`, connect and request limits 1 s. Require `Unavailable`, not cancelled, 1
+attempt, 0 retries, one entry, and a raw Connect or Timeout in Dial. It shows what the kernel does when nobody cancels and that Cancelled never appears by itself.
+
+## 5. Step H: smallest provider step
+
+Owner: the HTTP repository, with its own review and commit. The production path does not change.
+
+**Test in package `http`** (`cancel_test.odin`; the private seams suffice). Call `perform_at` with `net_dialer()` against a real `listen(1)` with 16 fillers. Setup, dispatch, peer check
+and close stay real. Only `Connect_Ops.poll` is supplied:
+
+- It records the entry tick, the descriptor and the requested time.
+- It polls a **copy** of the descriptor entry with timeout 0 and records the first wait at which the kernel was ready, with the flags. It never reads SO_ERROR.
+- It sleeps the requested time and returns 0, "not ready yet".
+
+A separate thread requests the signal once the third wait has begun, so two full slices have passed. The seam never requests it itself. This differs from the present `.Poll` row, where
+dispatch is scripted and the poll function sets the signal.
+
+| Variant | Expected |
+| --- | --- |
+| Signal after the third wait began | Cancelled / Dial / 0 / 0, under 1 s, one dispatch with EINPROGRESS, one close, every requested wait 1 to 10 ms |
+| Signal present, never requested, connect limit 250 ms | Timeout / Dial, waits still at most 10 ms, one close |
+| No signal pointer, connect limit 250 ms | Timeout / Dial, waits up to 100 ms, one close |
+| The seam passes the real poll result through, no signal | The kernel's own verdict, never Cancelled, one close |
+
+**Entry point for other packages**, beside the existing TLS stall fixture in `net_dialer.odin`:
+
+```odin
+when #config(HTTP_CONNECT_WAIT_FIXTURE, false) {
+	// Test builds only. Everything except the readiness answer is the production dial.
+	Connect_Wait :: struct {
+		user: rawptr, // lifetime: the caller owns it until the call returns
+		poll: proc(user: rawptr, pfd: posix.pollfd, ms: libc.int) -> libc.int,
+		dispatch_errno: posix.Errno, // set by the entry point
+		dispatches, closes: int, // counted by the entry point
+	}
+	perform_connect_wait_fixture :: proc(req: Request, w: ^Connect_Wait, allocator: mem.Allocator) -> (Response, Failure)
+}
+```
+
+It calls `perform_at` with `net_dialer()` and `Dial_Hooks` whose `dispatch` and `close` forward to the real ones and count, and whose `poll` passes `pfd` by value. No `setup`, `connect` or
+`connected_peer` override. A nil `w` or `w.poll` returns Invalid_Input / Validate and opens nothing. Without the define neither name exists, and ordinary builds keep their public API and code.
+
+**Related finding for the same owner.** `test_cancel_connect_full_backlog` in HTTP also signals after 50 ms, and one `perform` has no retry wait to hide a reset. By source it must fail when its
+dial is reset, because the call returns before the signal. No supplied log runs it. Keep its real listener, and let the new test carry the pending claim.
+
+## 6. Step W: the S3 case
+
+Add `Connect_Wait` to `Peer_Mode`, compiled in when `HTTP_CONNECT_WAIT_FIXTURE` is set. It shares the listener, fillers, limits and verdict code of Backlog. Its transport hook
+calls `http.perform_connect_wait_fixture` with the request exactly as S3 built it, including `limits.cancel`. Its wait function is the one of section 5. Its peer calls `ask` when the third wait has begun,
+or returns on `stop`.
+
+Required in every sample:
+
+- All Backlog assertions: `Invalid_Input`, `cancelled`, 1 attempt, 0 retries, status 0, no accept, `p.at` set and not after the end, under 1 s.
+- One transport entry, one dispatch with EINPROGRESS, one close. Immediate success, a refusal or EINTR means the case did not run as intended, and it fails without a second try.
+- Raw Cancelled / Dial / 0 / 0. The seam never reports ready, so `dial_settle` has no Connect or success to rewrite. It could rewrite only Timeout, at the 5 s limit, and the 1 s limit excludes that.
+- At least three waits, each of 1 to 10 ms. **At most one** wait begins after `asked`: the loop may have read the signal just before the request, and its next read must end it. This
+  replaces a bound on a snapshot-to-signal gap.
+- Print the wait count, the signal-to-return time, and `kernel ready at wait N, flags F`. On this host N should be 1. The line keeps a reader from taking the case for a stalled SYN.
+
+Gate wiring in `scripts/check-soko-s3.py`: add `-define:HTTP_CONNECT_WAIT_FIXTURE=true` to the one `odin test` command of `package_tests`. The number of builds and runs stays the same.
+`test_cancel_leaves_nothing` and `test_cancel_is_prompt` iterate over all modes, so both take the new one. When their environment variable selects them, they must first assert that the define is set.
+A gate built without it then fails instead of skipping. `test:storage`, the TLS fixture and the smoke program build without the define and stay as they are.
+
+## 7. What the gate still depends on
+
+**Policy error, HTTP F2.** The denial site is established by source and by `dslow239` step 9: the connect succeeded with SO_ERROR 0, `peer_is_loopback` ran, and its lookup failed. The two
+other denial sites depend only on the URI and the opt-in, which are constant here. In five of the 33 instrumented dials the state read 4 (established) after the poll and 0 after SO_ERROR, so a connection can
+appear and vanish in this window. The owner is the separate HTTP design `connected-peer-lookup.md`. It is not changed here.
+
+- Steps R and W **do not remove** this failure from the real case. Such a sample fails, and must. One gate takes 10 Backlog samples for each build mode (1 package, 4 leak, 5 prompt) plus the
+  control, so it cannot be relied on to pass before F2 is fixed and pinned.
+- The recorded lookup errno is **22 (EINVAL)**. It was read with `posix.errno()` after `net.peer_endpoint` had returned, so it may be stale. The F2 table treats only ENOTCONN, ECONNRESET and
+  ECONNABORTED as a lost connection. If 22 is genuine, F2 as written keeps this incident a policy error and the real case stays red. The F2 owner must settle this on the target. Soko must not add
+  a tolerance, a retry or a skip for it.
+- The Connect wait case ends before the peer lookup and does not depend on F2.
+
+## 8. Acceptance
+
+Nothing here was run. The coordinator owns every build, run and verdict. Keep complete logs with exit codes.
+
+**Unchanged:** all modes and their counts, effects, stages and file checks; 5 s client limits; 30 s and 4900 to 6500 ms for `Abort_Limit`; under 1 s for every other case; the median of five below 100 ms with its
+21-sample controls, 5 ms busy rule, 500 ms pause and 20 s cutoff; equal descriptors (0 to 4095, sockets included) and threads after a warm-up and three rounds, within 1 s; fatal bad-memory tracking;
+the second TLS dial. No sample is repeated because it failed.
+
+**Negative controls.** Apply each in a scratch copy, one log each:
+
+| Change | Must fail |
+| --- | --- |
+| C1, `lim.cancel = nil` in `send_once` | Connect wait, by the time limit. The real case does **not** catch this when the kernel resets, because the dial has failed before the signal. Handshake, part, completion and page still do |
+| No signal check inside the connect loop | Connect wait and HTTP's first variant |
+| Slice cap of 10 ms removed | Connect wait, by wait length |
+| Loop reads the signal only before every tenth wait | Connect wait, by waits after `asked` |
+| Signal requested before the dispatch | Connect wait: fewer than three waits |
+| Seam returns the real poll result | Connect wait on this host: reset instead of Cancelled |
+| Dropped or doubled close in the connect path | Close count, and the leak run for a dropped one |
+| Old 50 ms timer, and a sleep hook that does not wait for `asked`, with 60 ms added before `ask` | Real case: 2 attempts, 1 retry |
+| Forced raw Policy_Denied | Real case and its control |
+| Accept the connections, so HEAD waits for an answer | Real case: the phase is not Dial |
+| Define missing from the gate build | Leak and prompt runs, by their first assertion |
+| C8, 150 ms in `run_cancelled` | Prompt run, for both cases |
+
+Also exercise a failed filler setup and a failed worker start. Both must send no HEAD, leave `p.at` unset and close every descriptor.
+
+**Ownership.** The case frame owns the signal, records, client, view, listener and fillers, and joins the peer before it reads plain fields. Fields read by another thread before the join are atomic.
+The request thread alone runs the hooks and the seam. HTTP alone closes the request socket. The peer never touches it.
+
+**Models and proofs.** No transition changes. `http.qnt` has the cancel at the poll point, and `s3.qnt` has the cancel between exchanges. Neither covers time, sockets or threads, and this design claims no new formal coverage.
+
+**Documents at implementation.** `soko-connect-cancel.md` sections 1 and 8 and `odin/s3/tests.md` must say which case proves what, and that C1 is caught by Connect wait, not by the real backlog.
+
+## 9. Findings of the review
+
+| Finding | Answer |
+| --- | --- |
+| F1 cause | Corrected in section 2 from two diagnostic runs. Section 4 removes the timer race; section 7 names the failure that remains |
+| F2 policy error | Site established, owner named, dependency and the open errno stated in section 7. No change in this slice |
+| F3 strict fillers | Measured: 15 of 16 are reset. Only local errors fail setup; remote outcomes are diagnostics |
+| F4 Cancelled in Dial | The real case no longer claims an interrupted wait. In Connect wait the seam leaves no Connect or success to rewrite |
+| F5 Darwin inspection | Removed. No snapshot, binding or layout is needed |
+
+Open: independent review of this text; the F2 decision on errno 22; the HTTP step with its review and pin; implementation, native runs and controls. The installed compiler's handling of the `when` blocks was not tried.
