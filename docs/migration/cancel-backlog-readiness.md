@@ -1,9 +1,9 @@
 # Cancel a connect that is still pending
 
-Status: R is implemented and source-reviewed, but neither of its backlog tests has a recorded run. H and F2 are implemented, reviewed and pinned. **W is proposed here: not reviewed,
-not implemented, not run.** This revision answers the review of `9144b1e` (section 9).
+Status: R and W are implemented. H and F2 are implemented, reviewed and pinned. The first gate run at `7831375` failed in both tests of R, because their listener check uses a socket option that
+this Darwin host refuses. W was not started and has the same check. **Section 10 proposes the repair L: not reviewed, not implemented, not run.**
 
-Base: Soko `cc0cca0`. It contains R (`d640ecb`) and pins HTTP `c0579354d3db0e3a3a90b1030d4e0f2673722606`, which joins F2 and H. Line numbers of HTTP files refer to that commit. K1 to
+Base: Soko `7831375`. It contains R (`d640ecb`) and W, and pins HTTP `c0579354d3db0e3a3a90b1030d4e0f2673722606`, which joins F2 and H. Line numbers of HTTP files refer to that commit. K1 to
 K9 and the controls of [Soko connect cancellation](soko-connect-cancel.md) stay in force.
 
 ## 1. Decision
@@ -20,7 +20,8 @@ split into two cases, and neither may be quoted for the other.
 | --- | --- | --- |
 | **R** (section 4) | Soko test code | `d640ecb`, source review approved. Gate runs open |
 | **H** (section 5) and **F2** (section 7) | HTTP | Reviewed at `c057935`, pinned in `cc0cca0`. HTTP's complete package run and formal checks are open |
-| **W** (section 6) | Soko test code and one gate script | This text |
+| **W** (section 6) | Soko test code and one gate script | Implemented at `7831375`. Never started |
+| **L** (section 10), the listener check of R and W | Soko test code, one C file and one gate script | This text |
 
 Until W has landed and passed, interruption of a pending connect is an **open claim** of the S3 gate. W is an offline regression test on loopback. It is not a model, a proof or formal coverage.
 
@@ -46,6 +47,9 @@ Later logs:
 - `htdesc245.log`, HTTP `c057935`, exit 0: HTTP's own test of the entry point that W uses ended Cancelled / Dial after 3 waits of 10 ms, 9.9 ms after the signal. The kernel was ready at wait 1 or 2 in
   the six pending samples of this log. All five dials with the real answer were Connect / Dial.
 - `dsorn242.log`, Soko `d640ecb`: three cancellation tests passed. Neither backlog test is among them.
+- `sowtest249b.log`, Soko `7831375`, exit 1: in D1 of mode `none`, 333 of 335 tests passed. `test_cancel_full_backlog` and `test_full_backlog_without_signal` failed only at "backlog listener must still be
+  listening". Their printed dial results were allowed shapes of section 4. The TLS fixture passed its five cases. D2, D3 and W1 to W3 were not started.
+- `soob249.log` and `solisten250.log`: `getsockopt(SO_ACCEPTCONN)` returns -1 with errno 42 (ENOPROTOOPT) for a bound socket and for a live listener alike (section 10).
 
 Consequences:
 
@@ -69,7 +73,7 @@ So W uses the entry point that HTTP compiles in test builds only (section 5).
 
 ## 4. Step R: the real case, as implemented
 
-`odin/s3/cancel_test.odin` at `d640ecb`. **W must not change any of it**: `listen(1)` on `127.0.0.1` port 0, 16 retained nonblocking fillers 5 ms apart, no accept, 5 s limits, the default build.
+`odin/s3/cancel_test.odin` at `d640ecb`. **W must not change any of it**, and L replaces only the way in which the listener check asks the kernel: `listen(1)` on `127.0.0.1` port 0, 16 retained nonblocking fillers 5 ms apart, no accept, 5 s limits, the default build.
 
 - **Fillers.** Only a local socket, mode or connect error fails setup. Later remote outcomes are printed and are never a verdict.
 - **Signal.** The peer signals when the client enters the retry wait, or 50 ms after transport entry if the dial has not returned by then. One compare and exchange decides between return and fallback. The retry
@@ -171,6 +175,8 @@ Neither case reaches the peer lookup, so neither depends on F2.
 
 ### 6.4 Gate wiring, at implementation
 
+As designed. The implementation also requires the success line of each selected name (`selected=`), and that stays. L adds one command before the modes (section 10.3).
+
 In `package_tests` of `scripts/check-soko-s3.py`, after the three present commands, inside the same scratch directory and in sequence:
 
 ```python
@@ -216,7 +222,7 @@ For the coordinator, from a clean checkout with recursive submodules. Stop at th
    odin check odin/s3 -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -no-entry-point -define:HTTP_CONNECT_WAIT_FIXTURE=true
    ```
 
-4. **Run** `python -B scripts/check-soko-s3.py` once. For each mode `package_tests` runs, in this order:
+4. **Run** `python -B scripts/check-soko-s3.py` once. It first runs the layout check of section 10.3, once for all modes. Then, for each mode, `package_tests` runs, in this order:
 
    | | Build | Selection | Variable |
    | --- | --- | --- | --- |
@@ -238,13 +244,13 @@ After a failure repeat only that command, and only after its cause is known. Rep
 
 - Soko gets `Unavailable` for a lost peer, which it may repeat within its budget. R counts the raw result as "connect failed". That is a real-backlog result and no evidence for a pending connect.
 - Policy_Denied still fails R and its control. After the fix it is a defect to explain. Soko adds no tolerance, retry or skip.
-- D1 to D3 take 10 signalled Backlog samples for each mode (1 package, 4 leak, 5 prompt, more if a busy batch is measured again) and one control. None has been run with this pin.
+- D1 to D3 take 10 signalled Backlog samples for each mode (1 package, 4 leak, 5 prompt, more if a busy batch is measured again) and one control. With this pin only D1 of mode `none` was run, and it failed (section 2).
 
 **Open at the HTTP pin**, by its review: one complete default package run with generated traces, `test:http` as wired, the formal checks, TLS and consumer checks. W may be developed against the pin. Gate acceptance of the joined branch needs these too.
 
 ## 8. Acceptance
 
-Nothing of W was run. The coordinator owns every build, run and verdict. Keep complete logs with exit codes.
+Nothing of W or L was run. The coordinator owns every build, run and verdict. Keep complete logs with exit codes.
 
 **Unchanged:** all modes and their counts, effects, stages and file checks; 5 s client limits; 30 s and 4900 to 6500 ms for `Abort_Limit`; under 1 s for every other case; the median of five below 100 ms with its
 21-sample controls, 5 ms busy rule, 500 ms pause and 20 s cutoff; equal descriptors (0 to 4095, sockets included) and threads after a warm-up and three rounds, within 1 s; fatal bad-memory tracking;
@@ -300,4 +306,144 @@ new formal coverage, and a pass of W must not be reported as such.
 
 F1 to F5 of the review of `0270a83` stay answered: the cause in section 2, the policy error in section 7, the fillers and the Cancelled shape in section 4, and no Darwin snapshot is used.
 
-Open: independent review of this text; implementation and review of W; all native runs and controls of R and W with this pin; the HTTP checks of section 7. The Odin forms of section 6.2 were not compiled.
+Open: independent review of section 10; implementation and review of L; a passing gate run and all controls of R, W and L with this pin; the HTTP checks of section 7. No log shows a compiled fixture build
+(section 6.2), and the Odin and C forms of section 10 were not compiled.
+
+## 10. Step L: the listener check on Darwin
+
+### 10.1 Cause
+
+`backlog_verdict` and `connect_wait_verdict` ask `getsockopt(SOL_SOCKET, SO_ACCEPTCONN)`. The SDK declares the option, but the kernel of this host answered ENOPROTOOPT for every open TCP socket that was tried. So the check fails
+for a correct listener and could not tell it from a bound socket. No log shows that the listener was lost. Accepting errno 42, or relying on the endpoint alone, would drop the check: a bound socket has an endpoint too.
+
+The kernel reports the same flag through `proc_pidfdinfo`. `solisten250.c`, compiled against the SDK, read it for descriptors of its own process:
+
+| Descriptor | Bytes returned | `SO_ACCEPTCONN` in options | Queue limit | TCP state | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| Bound only | 792 | no | 0 | 0 | no listener |
+| After `listen(1)` | 792 | yes | 1 | 1 (`TSI_S_LISTEN`) | listener |
+| With one queued connection | 792 | yes | 1 | 1 | listener |
+| The connecting client | 792 | no | 0 | 4 | no listener |
+| Closed | 0, errno 9 | | | | no listener |
+
+Rejected: a second `listen`, an `accept` or a probe connect, which change the fixture; `lsof` or `netstat`, which add a process and text to parse; a C object linked into the test, because `test:storage` builds this
+package with a plain `odin test`.
+
+### 10.2 Code, only in `odin/s3/cancel_test.odin`
+
+All of it is private to the file, except the test.
+
+```odin
+LISTENER_FLAVOR :: 3 // PROC_PIDFDSOCKETINFO
+LISTENER_SIZE :: 792
+LISTENER_TYPE_AT :: 176
+LISTENER_PROTOCOL_AT :: 180
+LISTENER_FAMILY_AT :: 184
+LISTENER_OPTIONS_AT :: 188
+LISTENER_QLIMIT_AT :: 198
+LISTENER_KIND_AT :: 256
+LISTENER_STATE_AT :: 344
+LISTENER_TYPE :: 1 // SOCK_STREAM
+LISTENER_PROTOCOL :: 6 // IPPROTO_TCP
+LISTENER_FAMILY :: 2 // AF_INET
+LISTENER_OPTION :: 2 // SO_ACCEPTCONN
+LISTENER_KIND :: 2 // SOCKINFO_TCP
+LISTENER_STATE :: 1 // TSI_S_LISTEN
+
+// The fields of struct socket_fdinfo that the check reads.
+Listener_Info :: struct #align(8) {
+	before_type: [LISTENER_TYPE_AT]u8,
+	type, protocol, family: i32,
+	options: i16,
+	before_qlimit: [LISTENER_QLIMIT_AT - LISTENER_OPTIONS_AT - 2]u8,
+	qlimit: i16,
+	before_kind: [LISTENER_KIND_AT - LISTENER_QLIMIT_AT - 2]u8,
+	kind: i32,
+	before_state: [LISTENER_STATE_AT - LISTENER_KIND_AT - 4]u8,
+	state: i32,
+	rest: [LISTENER_SIZE - LISTENER_STATE_AT - 4]u8,
+}
+#assert(size_of(Listener_Info) == LISTENER_SIZE)
+// and one #assert(offset_of(Listener_Info, field) == LISTENER_<FIELD>_AT) for each of the seven fields
+
+listener_record_ok :: proc(info: Listener_Info, n: i32) -> bool {
+	return n == size_of(Listener_Info) &&
+		info.family == LISTENER_FAMILY && info.type == LISTENER_TYPE && info.protocol == LISTENER_PROTOCOL &&
+		info.kind == LISTENER_KIND && info.options & LISTENER_OPTION != 0 &&
+		info.state == LISTENER_STATE && info.qlimit > 0
+}
+
+still_listening :: proc(fd: posix.FD) -> bool {
+	info: Listener_Info
+	n := proc_pidfdinfo(i32(posix.getpid()), i32(fd), LISTENER_FLAVOR, &info, size_of(info))
+	return listener_record_ok(info, n)
+}
+```
+
+- **Binding.** One private `foreign` declaration of `proc_pidfdinfo(pid, fd, flavor, buffer, size) -> i32`, all integers 32 bits wide, from the system library that the package already links. `solisten250.c` linked it without an extra
+  library. The process asks only about itself and, in the backlog cases, only about the listener that the case owns. The observation used no special privilege.
+- **Use.** In both verdicts `still_listening(posix.FD(p.listener))` replaces the `getsockopt` expression. Place, `testing.expect` and both messages stay. The check still runs after the peer is joined and before the case closes the listener.
+  The exact endpoint, `accepted == 0` and every other assertion stay as they are.
+- **Fails closed.** An error, a short or a longer record, and any field that differs give false, so the case fails. No errno is tolerated, nothing is repeated, and there is no return to `getsockopt` or to the endpoint alone.
+- **Meaning.** The same as before, a socket on which `listen` is in force, and now also IPv4, TCP, state LISTEN and a queue limit above 0. It does not prove that the queue is full.
+- **Other systems.** The file is `#+build darwin`, so Soko has no such check for another system today, and L adds none. A later port keeps the `getsockopt` form in its own file.
+
+### 10.3 The layout is checked against the SDK
+
+`#assert` compares the Odin struct only with its own numbers. A new file `tests/s3_listener/abi.c` compares these numbers with the headers of the active SDK. It includes `<stddef.h>`, `<sys/socket.h>`, `<netinet/in.h>`,
+`<sys/proc_info.h>` and `<libproc.h>` and consists of `_Static_assert` lines and one declaration:
+
+- `sizeof(struct socket_fdinfo)` and `offsetof` of `psi.soi_type`, `soi_protocol`, `soi_family`, `soi_options`, `soi_qlimit`, `soi_kind` and `soi_proto.pri_tcp.tcpsi_state` against the `LISTENER_*` numbers;
+- a width of 2 bytes for `soi_options` and `soi_qlimit` and 4 for the other five; alignment 8 for the struct;
+- `PROC_PIDFDSOCKETINFO`, `SOCK_STREAM`, `IPPROTO_TCP`, `AF_INET`, `SO_ACCEPTCONN`, `SOCKINFO_TCP` and `TSI_S_LISTEN` against theirs;
+- `int proc_pidfdinfo(int, int, int, void *, int);`, which does not compile if the SDK has another signature.
+
+The C file repeats none of the `LISTENER_*` numbers. `check-soko-s3.py` reads them from the Odin file, so they exist once:
+
+```python
+def listener_layout():
+    source = Path("odin/s3/cancel_test.odin").read_text()
+    numbers = re.findall(r"^(LISTENER_[A-Z_]+) :: (\d+)\b", source, re.MULTILINE)
+    run("xcrun", "--show-sdk-path")
+    run(
+        "xcrun", "clang", "-std=c11", "-fsyntax-only", "-Wall", "-Werror",
+        *(f"-D{name}={value}" for name, value in numbers), "tests/s3_listener/abi.c",
+    )
+```
+
+It is called once, before the loop over the modes. A renamed or missing constant leaves an unknown name in the C file, and a changed layout breaks an assertion. Both end the gate before any test. The command compiles for the
+architecture of the host, as the Odin tests do, and links or runs nothing. Only the gate needs `xcrun clang`.
+
+`test:storage` builds the package without this command. There the `#assert` lines, the exact record length and the test below still apply, but only `verify:soko-s3` checks the layout. `mise.toml` does not change.
+
+### 10.4 Test
+
+`test_listener_check`, in the default package run, without a variable and without HTTP. The fixture build does not select it.
+
+- **Live descriptors.** False for a bound TCP socket; true after `listen(1)`; true with one queued client; false for that client and for the accepted socket; false for a UDP socket, for one end of a pipe and for descriptor -1. The
+  socket is checked between `bind` and `listen`, so `net.listen_tcp` cannot make it. The accept belongs to this test and its own listener, never to a backlog case.
+- **Changed records.** Start from the record of the live listener, which must pass. Then change one thing at a time, and each must be refused: `n` of -1, 0, size - 1 and size + 1; another family, type, protocol and kind; the
+  option bit cleared; state 0 and state 4; queue limit 0 and -1.
+
+The test never asks about a descriptor after closing it. Other tests run in the same process and may get its number. Each descriptor has one owner and is closed once.
+
+### 10.5 Acceptance
+
+1. Independent review of this section, then of the implementation. It may change only `odin/s3/cancel_test.odin`, `scripts/check-soko-s3.py`, the new `tests/s3_listener/abi.c` and the documents that name the check.
+2. Unchanged: listener, fillers, signal, hooks, limits, counts, modes, selections, the `S3_CONNECT_WAIT` guard, the HTTP pin, and every command of D1 to D3 and W1 to W3.
+3. The complete sequence of section 6.5 on the new commit. The 333 passes of `sowtest249b.log` belong to the old commit and replace no part of it. The log must show the SDK path, exit 0 of the layout check and the new test passed.
+4. Controls, each in its own scratch copy, credited only at the named place:
+
+| Change | Must fail |
+| --- | --- |
+| Any one `LISTENER_*` number, with the Odin struct still consistent | The layout check |
+| One `LISTENER_*` constant renamed everywhere in Odin | The layout check, by the unknown name |
+| The option, state and queue limit terms removed from `listener_record_ok` | `test_listener_check`: bound socket |
+| Any one term of `listener_record_ok` removed | `test_listener_check`: the record with that change |
+| `still_listening` passes a size one byte smaller | `test_listener_check`: live listener |
+| The `getsockopt` expression restored | Both tests of R at the listener message, on this host |
+| Listener replaced after the fill by a socket that is only bound; each closed once, test run alone | R and the signalled sample of W, at the listener message |
+| Listener closed once after the fill, test run alone | The same message |
+
+Limits: the layout and the kernel answers were recorded on one host with SDK 27.3. The accepted socket, UDP socket, pipe and descriptor -1 were not in that observation, so their results are expected, not recorded. Another SDK or
+architecture needs its own run of the gate. L is a test precondition. It changes no product code, model or proof and is no evidence that a pending connect was interrupted.
