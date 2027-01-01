@@ -255,7 +255,7 @@ run_parts :: proc(
 		workers = opts.workers, cancel = opts.cancel, cancel_user = opts.cancel_user,
 		tick = report_received if group.meter.call != nil else nil,
 	})
-	res.reused = group.reused // every worker has been joined
+	res.reused = sync.atomic_load(&group.reused) // every worker has been joined
 	if e := part_group_end(group, group.span, fail); e != .None { return e }
 	if e := verify_download_stage(stage, group.span.length, opts, sum, c, fail, 206, 0, 0, mismatch); e != .None { return e }
 	// Somebody removed or replaced the files by hand: what would be renamed is not what was filled.
