@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from shlex import join
@@ -12,12 +13,42 @@ from check_modes import modes
 from raven_output import output
 
 
-def run(*args, env=None):
+def successful_tests(stream):
+    successful = set()
+    for line in stream:
+        print(line, end="", flush=True)
+        match = re.search(r"\bTest #\d+ (\S+) changed state to Successful\.\s*$", line)
+        if match:
+            successful.add(match[1])
+    return successful
+
+
+def run(*args, env=None, selected=()):
     command = join(args)
     print(f"+ {command}", flush=True)
-    result = subprocess.run(args, env=env, timeout=1800)
-    print(f"exit {result.returncode} ({command})", flush=True)
-    result.check_returncode()
+    if selected:
+        # Drain both streams while the runner is active, including on failure.
+        with subprocess.Popen(
+            args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        ) as process, ThreadPoolExecutor(max_workers=1) as reader:
+            report = reader.submit(successful_tests, process.stdout)
+            try:
+                code = process.wait(timeout=1800)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                print(f"exit {process.returncode} after timeout ({command})", flush=True)
+                raise
+            successful = report.result()
+    else:
+        code = subprocess.run(args, env=env, timeout=1800).returncode
+    print(f"exit {code} ({command})", flush=True)
+    if code:
+        raise subprocess.CalledProcessError(code, args)
+    if selected:
+        missing = set(selected) - successful
+        if missing:
+            raise RuntimeError(f"Selected tests did not report success: {', '.join(sorted(missing))}")
 
 
 def package_tests(mode, out):
@@ -39,6 +70,18 @@ def package_tests(mode, out):
             str(binary), "-tests:s3.test_cancel_is_prompt",
             env=dict(os.environ, RAVEN_OUTPUT_DIR=scratch, S3_CANCEL_ALONE="1"),
         )
+        # A second build exposes HTTP's test entry point only to these tests.
+        waiting = out / f"s3-connect-wait-{mode}"
+        env = dict(os.environ, RAVEN_OUTPUT_DIR=scratch, S3_CONNECT_WAIT="1")
+        cases = ("s3.test_cancel_connect_wait", "s3.test_connect_wait_without_signal")
+        run(
+            "odin", "test", str(package), "-vet", f"-o:{mode}", "-keep-executable",
+            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_LOG_STATE_CHANGES=true",
+            "-define:HTTP_CONNECT_WAIT_FIXTURE=true", f"-define:ODIN_TEST_NAMES={','.join(cases)}",
+            f"-out:{waiting}", env=env, selected=cases,
+        )
+        for name in ("s3.test_connect_wait_leaves_nothing", "s3.test_connect_wait_is_prompt"):
+            run(str(waiting), f"-tests:{name}", env=env, selected=(name,))
 
 
 def tls_fixture(mode, out):

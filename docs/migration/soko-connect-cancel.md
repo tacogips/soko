@@ -35,6 +35,13 @@ Measured cancel to return, limits 3 s, median of three:
 
 The right column is the prototype with one line removed. The base itself was not timed.
 
+The prototype's backlog timing is historical. On the Darwin host used for the
+[backlog follow-up](cancel-backlog-readiness.md), the kernel reported readiness
+before the signal. The default build checks cancellation of the S3 call against
+a full listener, including when the signal ends the retry wait. The fixture
+build checks interruption inside HTTP's connect wait after a real EINPROGRESS.
+It withholds the readiness answer and reports when the kernel was actually ready.
+
 ## 2. User journey
 
 A user presses Stop while Bukko opens a connection to a host that does not answer. Today the operation ends with its time limit. With this slice the
@@ -172,7 +179,8 @@ and the same binary gave 2 to 10 ms in the next task. Such a median measures the
 
 | Test | Peer | Expected |
 | --- | --- | --- |
-| `test_cancel_full_backlog` | `listen(1)`, filled with 16 nonblocking connects, no accept | `Invalid_Input`, cancelled, attempts 1, retries 0 |
+| `test_cancel_full_backlog` (default build) | `listen(1)`, filled with 16 nonblocking connects, no accept | S3 call ends against the full listener with `Invalid_Input`, cancelled, attempts 1, retries 0. The kernel determines the dial outcome |
+| `test_full_backlog_without_signal` (default build) | same listener, nil signal | `Unavailable`, attempts 1, retries 0, raw Connect or Timeout in Dial |
 | `test_cancel_silent_handshake` | reads the ClientHello, stays silent | the same, 1 connection |
 | `test_cancel_between_attempts` | answers 503, then requests the signal | the same, status 503, 1 request |
 | `test_cancel_one_part` | HEAD 300 bytes; both GETs silent; signal at the second | `Invalid_Input`, cancelled; 2 GETs; old destination unchanged; no stage file |
@@ -180,6 +188,20 @@ and the same binary gave 2 to 10 ms in the next task. Such a median measures the
 | `test_cancel_create`, `test_cancel_single`, `test_cancel_upload_part` | silent to that request | `Session_Unknown` and 0 DELETE; `Commit_Unknown` and 0 DELETE; effect `None` and 1 DELETE |
 | `test_cancel_second_page` | first page complete, second silent | cancelled, 2 requests, no listing handed out |
 | `test_abort_has_its_own_limit` | silent to completion and DELETE; client limits 30 s | returns after 4.9 to 6.5 s, 1 DELETE, abort not `Succeeded`. One run |
+
+### Connect wait, fixture build
+
+`test_cancel_connect_wait` sends the S3 HEAD with the client's signal and
+requests it after the third wait starts. It requires raw Cancelled / Dial / 0 / 0
+and an S3 cancellation in one attempt with zero retries. The signal is present
+and never requested in `test_connect_wait_without_signal`, which requires raw
+Timeout / Dial / 0 / 0 at a 250 ms connect limit. Both use the real listener and
+a real EINPROGRESS, with the readiness answer withheld in HTTP's wait loop.
+
+`test_connect_wait_leaves_nothing` runs both cases in its warm-up and in each
+of three measured rounds. `test_connect_wait_is_prompt` measures batches of
+five signalled samples using the same scheduler controls and 100 ms limit as
+the default prompt test. The gate runs each of these two tests alone.
 
 ### With hooks, same file
 
@@ -207,7 +229,7 @@ attempts 1. (Measured with the prototype: passes.)
 
 ### Time from cancel to return, alone
 
-`test_cancel_is_prompt` runs only with `S3_CANCEL_ALONE=1`. It runs every mode but `Abort_Limit` five times, one after another, and prints the times. Around each
+`test_cancel_is_prompt` runs only with `S3_CANCEL_ALONE=1`. It runs every default mode but `Abort_Limit` five times, one after another, and prints the times. Around each
 batch it measures a control without any code of Soko: how late a 1 ms sleep of this process wakes (median of 21). A median below 100 ms passes. A median of 100 ms or more
 fails at once if the control is at most 5 ms. If the control is later than 5 ms, the machine cannot resolve the limit: the batch is measured again after 500 ms, and
 the test fails if 20 s have passed since it started. It never passes without a median below 100 ms.
@@ -223,7 +245,7 @@ counted by `test_cancel_leaves_nothing`.
 ### Descriptors and threads
 
 `test_cancel_leaves_nothing` runs only with `S3_CANCEL_LEAKS=1`, alone in its process. It counts open descriptors with `fcntl(fd, F_GETFD)` for 0 to 4095 and
-threads with `proc_pidinfo` with flavor `.TASKINFO` (`pti_threadnum`, in `core:sys/darwin`), runs each loopback case once as a warm-up, counts, runs each three
+threads with `proc_pidinfo` with flavor `.TASKINFO` (`pti_threadnum`, in `core:sys/darwin`), runs each default loopback mode once as a warm-up, counts, runs each three
 times, and counts again. Both counts must be equal. A joined thread can leave the kernel's count late, so ask for up to 1 s. Without the variable it returns at
 once, and the task below is what really runs it.
 
@@ -233,15 +255,21 @@ Apply each in a scratch copy, run the named test, restore.
 
 | | Change | Must fail |
 | --- | --- | --- |
-| C1 | `lim.cancel = nil` in `send_once` | backlog, handshake, part, completion, page (measured: about 3 s each at a 3 s limit) |
+| C1 | `lim.cancel = nil` in `send_once` | Connect wait, handshake, part, completion, page. A kernel reset in the real backlog case can leave only Soko's retry wait to cancel |
 | C2 | `was_cut` returns false | completion (measured: `Unavailable`, not cancelled); `retries == 0`. The backlog test alone does **not** catch it, because the loop's next check ends the call |
 | C3 | a cut completion goes through `classify`, or `cut_result` always returns `.Local` | completion (measured: effect `None`) |
 | C4 | the abort uses the client's signal | completion (measured: 0 DELETE, abort `Failed`) |
 | C5 | no `cancel_request(&group.cut)` in `give_up` | one part (measured: 3.00 s) |
-| C8 | 150 ms sleep in `run_cancelled` | `test_cancel_is_prompt` alone (measured: 153 to 158 ms, control below 0.3 ms) |
+| C8 | 150 ms sleep in `run_cancelled` | `test_cancel_is_prompt` alone (measured: 153 to 158 ms, control below 0.3 ms) and `test_connect_wait_is_prompt` alone |
 | C9 | `close_src` in `multipart.odin` returns true without `sys_close(m.fd)` | file upload descriptors (measured: 30 more after 30 uploads, all six cases) |
 | C6 | replay executors `Unheard` and `cut_is_plain` | replay tests, checked in |
 | C7 | the five wrong runs | the models, checked in |
+
+See the [backlog follow-up](cancel-backlog-readiness.md) for the remaining
+fixture controls. For the closed-listener control, close it once after the
+fill and run `test_cancel_connect_wait` alone. Credit a failure at the listener
+or dispatch errno assertion. For the control that returns raw Cancelled without
+a signal, credit the failure at the exact raw Timeout assertion.
 
 ## 9. Mise task
 
@@ -265,7 +293,10 @@ run = "python -B scripts/check-soko-s3.py"
             env=dict(os.environ, RAVEN_OUTPUT_DIR=scratch, S3_CANCEL_ALONE="1"))
 ```
 
-No second build. The models and replays run in `verify:formal`, not here.
+After the three default invocations, the script builds once with
+`HTTP_CONNECT_WAIT_FIXTURE=true` and runs the four fixture tests with
+`S3_CONNECT_WAIT=1`. It requires a per-test success line for each selected
+name, even when the runner exits zero. Models and replays run in `verify:formal`.
 
 ## 10. What Bukko changes in step 3
 
