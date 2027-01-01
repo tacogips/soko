@@ -1,7 +1,7 @@
 # Cancel a connect that is still pending
 
 Status: R and W are implemented. H and F2 are implemented, reviewed and pinned. The first gate run at `7831375` failed in both tests of R, because their listener check uses a socket option that
-this Darwin host refuses. W was not started and has the same check. **Section 10 proposes the repair L: not reviewed, not implemented, not run.**
+this Darwin host refuses. W was not started in that run. **Step L in section 10 has design approval and is implemented. Implementation review and gate execution are pending.**
 
 Base: Soko `7831375`. It contains R (`d640ecb`) and W, and pins HTTP `c0579354d3db0e3a3a90b1030d4e0f2673722606`, which joins F2 and H. Line numbers of HTTP files refer to that commit. K1 to
 K9 and the controls of [Soko connect cancellation](soko-connect-cancel.md) stay in force.
@@ -445,5 +445,6 @@ The test never asks about a descriptor after closing it. Other tests run in the 
 | Listener replaced after the fill by a socket that is only bound; each closed once, test run alone | R and the signalled sample of W, at the listener message |
 | Listener closed once after the fill, test run alone | The same message |
 
-Limits: the layout and the kernel answers were recorded on one host with SDK 27.3. The accepted socket, UDP socket, pipe and descriptor -1 were not in that observation, so their results are expected, not recorded. Another SDK or
-architecture needs its own run of the gate. L is a test precondition. It changes no product code, model or proof and is no evidence that a pending connect was interrupted.
+Limits: the layout and the kernel answers were recorded on one host with SDK 27.3. The observation reached one queued connection. Gate evidence is still needed for the listener after the 16-connection fill, the accepted socket,
+the UDP socket, the pipe and descriptor -1. If the check fails after the fill, print the record fields and return to design. Another SDK or architecture needs its own run of the gate. L checks a test precondition and adds no
+evidence that a pending connect was interrupted.

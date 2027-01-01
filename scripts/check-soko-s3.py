@@ -51,6 +51,16 @@ def run(*args, env=None, selected=()):
             raise RuntimeError(f"Selected tests did not report success: {', '.join(sorted(missing))}")
 
 
+def listener_layout():
+    source = Path("odin/s3/cancel_test.odin").read_text()
+    numbers = re.findall(r"^(LISTENER_[A-Z_]+) :: (\d+)\b", source, re.MULTILINE)
+    run("xcrun", "--show-sdk-path")
+    run(
+        "xcrun", "clang", "-std=c11", "-fsyntax-only", "-Wall", "-Werror",
+        *(f"-D{name}={value}" for name, value in numbers), "tests/s3_listener/abi.c",
+    )
+
+
 def package_tests(mode, out):
     package = Path("odin/s3").resolve()
     binary = out / f"s3-transfer-tests-{mode}"
@@ -91,6 +101,7 @@ def tls_fixture(mode, out):
 
 
 if __name__ == "__main__":
+    listener_layout()
     out = output()
     with ThreadPoolExecutor(max_workers=2) as executor:
         for mode in modes():

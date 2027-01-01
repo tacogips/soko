@@ -16,11 +16,89 @@ import "core:thread"
 import "core:time"
 import "../s3xml"
 import "../../vendor/odin-http-client/odin/http"
+
+foreign import listener_libsystem "system:System.framework"
+
 @(private = "file")
 CANCEL_CREATED :: `<InitiateMultipartUploadResult><Bucket>example-bucket</Bucket><Key>k</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>`
 
 @(private = "file")
 CONNECT_WAIT :: #config(HTTP_CONNECT_WAIT_FIXTURE, false)
+
+@(private = "file")
+LISTENER_FLAVOR :: 3 // PROC_PIDFDSOCKETINFO
+@(private = "file")
+LISTENER_SIZE :: 792
+@(private = "file")
+LISTENER_TYPE_AT :: 176
+@(private = "file")
+LISTENER_PROTOCOL_AT :: 180
+@(private = "file")
+LISTENER_FAMILY_AT :: 184
+@(private = "file")
+LISTENER_OPTIONS_AT :: 188
+@(private = "file")
+LISTENER_QLIMIT_AT :: 198
+@(private = "file")
+LISTENER_KIND_AT :: 256
+@(private = "file")
+LISTENER_STATE_AT :: 344
+@(private = "file")
+LISTENER_TYPE :: 1 // SOCK_STREAM
+@(private = "file")
+LISTENER_PROTOCOL :: 6 // IPPROTO_TCP
+@(private = "file")
+LISTENER_FAMILY :: 2 // AF_INET
+@(private = "file")
+LISTENER_OPTION :: 2 // SO_ACCEPTCONN
+@(private = "file")
+LISTENER_KIND :: 2 // SOCKINFO_TCP
+@(private = "file")
+LISTENER_STATE :: 1 // TSI_S_LISTEN
+
+// Fields of struct socket_fdinfo used by the listener check.
+@(private = "file")
+Listener_Info :: struct #align(8) {
+	before_type: [LISTENER_TYPE_AT]u8,
+	type, protocol, family: i32,
+	options: i16,
+	before_qlimit: [LISTENER_QLIMIT_AT - LISTENER_OPTIONS_AT - 2]u8,
+	qlimit: i16,
+	before_kind: [LISTENER_KIND_AT - LISTENER_QLIMIT_AT - 2]u8,
+	kind: i32,
+	before_state: [LISTENER_STATE_AT - LISTENER_KIND_AT - 4]u8,
+	state: i32,
+	rest: [LISTENER_SIZE - LISTENER_STATE_AT - 4]u8,
+}
+#assert(size_of(Listener_Info) == LISTENER_SIZE)
+#assert(offset_of(Listener_Info, type) == LISTENER_TYPE_AT)
+#assert(offset_of(Listener_Info, protocol) == LISTENER_PROTOCOL_AT)
+#assert(offset_of(Listener_Info, family) == LISTENER_FAMILY_AT)
+#assert(offset_of(Listener_Info, options) == LISTENER_OPTIONS_AT)
+#assert(offset_of(Listener_Info, qlimit) == LISTENER_QLIMIT_AT)
+#assert(offset_of(Listener_Info, kind) == LISTENER_KIND_AT)
+#assert(offset_of(Listener_Info, state) == LISTENER_STATE_AT)
+
+@(default_calling_convention = "c")
+foreign listener_libsystem {
+	@(private = "file")
+	proc_pidfdinfo :: proc(pid, fd, flavor: i32, buffer: rawptr, size: i32) -> i32 ---
+}
+
+@(private = "file")
+listener_record_ok :: proc(info: Listener_Info, n: i32) -> bool {
+	return n == size_of(Listener_Info) &&
+		info.family == LISTENER_FAMILY && info.type == LISTENER_TYPE && info.protocol == LISTENER_PROTOCOL &&
+		info.kind == LISTENER_KIND && info.options & LISTENER_OPTION != 0 &&
+		info.state == LISTENER_STATE && info.qlimit > 0
+}
+
+@(private = "file")
+still_listening :: proc(fd: posix.FD) -> bool {
+	info: Listener_Info
+	n := proc_pidfdinfo(i32(posix.getpid()), i32(fd), LISTENER_FLAVOR, &info, size_of(info))
+	return listener_record_ok(info, n)
+}
 
 // Loopback peer: one thread, one poll loop, one request for each connection.
 @(private = "file")
@@ -357,11 +435,7 @@ backlog_fill :: proc(t: ^testing.T, fill: ^[16]net.Any_Socket, port: int) -> boo
 
 @(private = "file")
 backlog_verdict :: proc(t: ^testing.T, p: ^Peer, ep: net.Endpoint, end: time.Tick, without_signal: bool) {
-	listening: i32
-	length := posix.socklen_t(size_of(listening))
-	testing.expect(t, posix.getsockopt(posix.FD(p.listener), posix.SOL_SOCKET,
-		posix.Sock_Option(posix.SO_ACCEPTCONN), &listening, &length) == .OK &&
-		length == size_of(listening) && listening != 0, "backlog listener must still be listening")
+	testing.expect(t, still_listening(posix.FD(p.listener)), "backlog listener must still be listening")
 	bound, err := net.bound_endpoint(p.listener)
 	testing.expect(t, err == nil && bound == ep, "backlog listener must keep its loopback endpoint")
 	testing.expect_value(t, p.accepted, 0)
@@ -399,11 +473,7 @@ backlog_verdict :: proc(t: ^testing.T, p: ^Peer, ep: net.Endpoint, end: time.Tic
 
 @(private = "file")
 connect_wait_verdict :: proc(t: ^testing.T, p: ^Peer, ep: net.Endpoint, end: time.Tick, without_signal: bool) {
-	listening: i32
-	length := posix.socklen_t(size_of(listening))
-	testing.expect(t, posix.getsockopt(posix.FD(p.listener), posix.SOL_SOCKET,
-		posix.Sock_Option(posix.SO_ACCEPTCONN), &listening, &length) == .OK &&
-		length == size_of(listening) && listening != 0, "connect-wait listener must still be listening")
+	testing.expect(t, still_listening(posix.FD(p.listener)), "connect-wait listener must still be listening")
 	bound, err := net.bound_endpoint(p.listener)
 	testing.expect(t, err == nil && bound == ep, "connect-wait listener must keep its loopback endpoint")
 	testing.expect_value(t, p.accepted, 0)
@@ -648,6 +718,84 @@ cancel_prompt :: proc(t: ^testing.T, connect_wait_only: bool) {
 test_cancel_full_backlog :: proc(t: ^testing.T) { cancel_case(t, .Backlog) }
 @(test)
 test_full_backlog_without_signal :: proc(t: ^testing.T) { cancel_case(t, .Backlog, without_signal = true) }
+
+@(test)
+test_listener_check :: proc(t: ^testing.T) {
+	socket, socket_error := net.create_socket(.IP4, .TCP)
+	if !testing.expect(t, socket_error == nil, "create listener socket") { return }
+	defer net.close(socket)
+	listener := socket.(net.TCP_Socket)
+	fd := posix.FD(listener)
+	addr := posix.sockaddr_in{
+		sin_len = size_of(posix.sockaddr_in), sin_family = .INET,
+		sin_addr = transmute(posix.in_addr)net.IP4_Loopback,
+	}
+	if !testing.expect(t, posix.bind(fd, (^posix.sockaddr)(&addr), size_of(addr)) == .OK, "bind listener socket") { return }
+	if !testing.expect(t, !still_listening(fd), "bound-only socket must be rejected") { return }
+	if !testing.expect(t, posix.listen(fd, 1) == .OK, "listen on bound socket") { return }
+	if !testing.expect(t, still_listening(fd), "live listener must be recognized") { return }
+
+	ep, bound_error := net.bound_endpoint(listener)
+	if !testing.expect(t, bound_error == nil, "read listener endpoint") { return }
+	addr.sin_port = u16be(ep.port)
+	client, client_error := net.create_socket(.IP4, .TCP)
+	if !testing.expect(t, client_error == nil, "create TCP client socket") { return }
+	defer net.close(client)
+	client_fd := posix.FD(client.(net.TCP_Socket))
+	if !testing.expect(t, posix.connect(client_fd, (^posix.sockaddr)(&addr), size_of(addr)) == .OK, "connect loopback client") {
+		return
+	}
+	if !testing.expect(t, still_listening(fd), "listener with a queued connection must be recognized") { return }
+	if !testing.expect(t, !still_listening(client_fd), "connected client socket must be rejected") { return }
+	accepted, _, accept_error := net.accept_tcp(listener)
+	if !testing.expect(t, accept_error == nil, "accept queued client") { return }
+	defer net.close(accepted)
+	if !testing.expect(t, !still_listening(posix.FD(accepted)), "accepted socket must be rejected") { return }
+
+	udp, udp_error := net.create_socket(.IP4, .UDP)
+	if !testing.expect(t, udp_error == nil, "create UDP socket") { return }
+	defer net.close(udp)
+	if !testing.expect(t, !still_listening(posix.FD(udp.(net.UDP_Socket))), "UDP socket must be rejected") { return }
+	pipe_fds: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&pipe_fds) == .OK, "create pipe") { return }
+	defer posix.close(pipe_fds[0])
+	defer posix.close(pipe_fds[1])
+	if !testing.expect(t, !still_listening(pipe_fds[0]), "pipe descriptor must be rejected") { return }
+	if !testing.expect(t, !still_listening(-1), "descriptor -1 must be rejected") { return }
+
+	info: Listener_Info
+	n := proc_pidfdinfo(i32(posix.getpid()), i32(fd), LISTENER_FLAVOR, &info, size_of(info))
+	if !testing.expect(t, listener_record_ok(info, n), "live listener record must be recognized") { return }
+	for length in ([?]i32{-1, 0, LISTENER_SIZE - 1, LISTENER_SIZE + 1}) {
+		if !testing.expectf(t, !listener_record_ok(info, length), "record length %d must be rejected", length) { return }
+	}
+	changed := info
+	changed.family = 30 // AF_INET6
+	if !testing.expect(t, !listener_record_ok(changed, n), "changed family must be rejected") { return }
+	changed = info
+	changed.type = 2 // SOCK_DGRAM
+	if !testing.expect(t, !listener_record_ok(changed, n), "changed type must be rejected") { return }
+	changed = info
+	changed.protocol = 17 // IPPROTO_UDP
+	if !testing.expect(t, !listener_record_ok(changed, n), "changed protocol must be rejected") { return }
+	changed = info
+	changed.kind = 1 // SOCKINFO_IN
+	if !testing.expect(t, !listener_record_ok(changed, n), "changed kind must be rejected") { return }
+	changed = info
+	changed.options &~= LISTENER_OPTION
+	if !testing.expect(t, !listener_record_ok(changed, n), "missing SO_ACCEPTCONN must be rejected") { return }
+	for state in ([?]i32{0, 4}) {
+		changed = info
+		changed.state = state
+		if !testing.expectf(t, !listener_record_ok(changed, n), "TCP state %d must be rejected", state) { return }
+	}
+	for qlimit in ([?]i16{0, -1}) {
+		changed = info
+		changed.qlimit = qlimit
+		if !testing.expectf(t, !listener_record_ok(changed, n), "queue limit %d must be rejected", qlimit) { return }
+	}
+	fmt.eprintln("s3.test_listener_check: passed")
+}
 
 @(private = "file")
 connect_wait_enabled :: proc(t: ^testing.T) -> bool {
