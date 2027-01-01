@@ -3,7 +3,7 @@ python = "3.13.18"
 odin = "dev-2026-12"
 
 [tools."github:quint-co/quint"]
-version = "0.35.0"
+version = "0.35.1"
 format = "raw"
 bin = "quint"
 
